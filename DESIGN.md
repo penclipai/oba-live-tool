@@ -4,8 +4,9 @@
 
 Reuse the application's existing Tailwind semantic colors (`background`, `card`,
 `muted`, `foreground`, `primary`, `destructive`, `border`, and `ring`), current
-font stack, and Radix/shadcn components. Preserve light/dark variants. Use
-monospace for addresses and detailed logs only.
+font stack, and Radix/shadcn components. Preserve light/dark variants across
+the application header, sidebar, and relay workspace. Use monospace for
+addresses, throughput counters, and detailed logs only.
 
 The page heading is 24px, primary form and action text is 14px or larger, and
 supporting labels are 12px. Error information includes an explicit text label
@@ -13,32 +14,37 @@ rather than color alone.
 
 ## Layout and spacing
 
-Relay uses 16px main padding, 12px separation between sections, and 8–12px
-between related controls. One bordered work area contains source configuration,
-output controls, a status strip, and the OBS destination. Internal separators
-replace stacked and nested cards.
+Relay uses 16px main padding, 10–12px separation between sections, and 8–12px
+between related controls. One bordered work area contains the three-stage
+pipeline strip (upstream source, local relay, OBS intake), source input with
+quick-switch presets, compact output controls, and the OBS destination with
+on-demand single-frame preview. Internal separators replace stacked and nested
+cards.
 
 Flexible rows wrap as the available content width shrinks. Inputs and long
 strings must shrink or wrap without pushing the main area horizontally. At
-1280×800, the default collapsed view keeps the principal controls, OBS address,
-and four status values visible together.
+1280×800 and 1024×768, the default collapsed view keeps the pipeline strip,
+principal controls, OBS address, and relay log bar visible together.
 
 ## Progressive disclosure
 
-Advanced settings, LAN addresses, and maintenance begin collapsed. Cookie input
-starts at three lines and can resize vertically. Maintenance distinguishes
-stopping output from shutting down the backend service.
+Advanced settings (including Cookie clear and local port configuration), LAN
+addresses with per-address copy actions, and maintenance begin collapsed.
+Cookie input starts at three lines and can resize vertically. Maintenance
+distinguishes stopping output from shutting down the backend service and confirms
+before disconnecting active OBS clients.
 
-Relay logs begin as a 40px summary toolbar with count, latest message, and an
-error count when relevant; the expanded list is 160px high. Application logs
+Relay logs begin as a 40px summary toolbar filtered to business events with
+count, latest message, and an error count when relevant; the expanded list is
+160px high and exposes error-only and HTTP-request filters. Application logs
 begin as a 40px toolbar on relay and expand to the existing 180px panel. Logs
 continue collecting while collapsed; expansion restores automatic scrolling when
 enabled.
 
 ## Controls
 
-Use existing buttons, input fields, selects, tooltips, popovers, and
-collapsibles. Keep the start action visually primary, stop secondary, and
-backend shutdown destructive inside maintenance. Disclosures expose expanded
-state and rotate their chevrons. Preserve visible focus and accessible names for
-icon-only controls.
+Use existing buttons, input fields, selects, tooltips, popovers, alert dialogs,
+and collapsibles. The primary action adapts cleanly to pipeline state, keeping
+stop secondary and backend shutdown destructive inside maintenance. Disclosures
+expose expanded state and rotate their chevrons. Preserve visible focus and
+accessible names for icon-only controls.

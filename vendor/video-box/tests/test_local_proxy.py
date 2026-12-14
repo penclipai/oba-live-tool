@@ -1058,6 +1058,94 @@ class RemoteControlSurfaceTests(unittest.TestCase):
             proxy.shutdown()
             proxy.server_close()
 
+    def test_ffmpeg_command_passes_proxy_and_platform_referer(self) -> None:
+        original_find_ffmpeg = server_module.find_ffmpeg
+        server_module.find_ffmpeg = lambda: "ffmpeg"
+        try:
+            settings = ProxySettings(
+                room_url="https://live.douyin.com/123456",
+                upstream_proxy="127.0.0.1:7890",
+            )
+            command = get_ffmpeg_command("https://pull.example.test/live.flv", settings)
+        finally:
+            server_module.find_ffmpeg = original_find_ffmpeg
+
+        input_index = command.index("-i")
+        self.assertIn("-http_proxy", command[:input_index])
+        self.assertEqual("http://127.0.0.1:7890", command[command.index("-http_proxy") + 1])
+        self.assertIn("Referer: https://live.douyin.com/", command[command.index("-headers") + 1])
+
+    def test_snapshot_exposes_bytes_per_sec_and_isolates_http_logs(self) -> None:
+        state = server_module.ProxyState()
+        state.log("info", "业务事件一")
+        for i in range(100):
+            state.log("http", f'"GET /hls/segment?{i} HTTP/1.1" 200 -', category="http")
+        client_id = state.register_client()
+        state.record_bytes(4096)
+        snap = state.snapshot()
+        self.assertEqual(4096, snap["bytes_per_sec"])
+        self.assertTrue(any(entry["message"] == "业务事件一" and entry["category"] == "event" for entry in snap["logs"]))
+        seqs = [entry["seq"] for entry in snap["logs"]]
+        self.assertEqual(seqs, sorted(seqs))
+        state.unregister_client(client_id)
+
+    def test_error_code_classification_covers_auth_proxy_offline_and_unsupported(self) -> None:
+        self.assertEqual(
+            "auth_required",
+            server_module.classify_resolve_error(RuntimeError("HTTP 403 Forbidden: cookie expired")),
+        )
+        self.assertEqual(
+            "proxy_required",
+            server_module.classify_resolve_error(RuntimeError("ProxyError: ConnectTimeoutError")),
+        )
+        empty_res = asyncio.run(resolve_platform_stream_async(ProxySettings(room_url="")))
+        self.assertEqual("empty_url", empty_res.error_code)
+        bad_res = asyncio.run(resolve_platform_stream_async(ProxySettings(room_url="https://unknown.invalid/room")))
+        self.assertEqual("unsupported_url", bad_res.error_code)
+
+    def test_preview_endpoint_requires_local_control_and_returns_jpeg(self) -> None:
+        proxy, proxy_base = start_server(LocalProxyHandler)
+        original_capture = server_module.capture_preview_frame
+        original_result = server_module.STATE.last_result
+        original_enabled = server_module.STATE.stream_enabled
+        try:
+            server_module.STATE.stream_enabled = True
+            server_module.STATE.last_result = ResolveResult(
+                ok=True,
+                is_live=True,
+                selected_url="http://127.0.0.1:9999/live.flv",
+                selected_type="flv",
+            )
+            server_module.capture_preview_frame = lambda url, settings: {
+                "ok": True,
+                "image_data_url": "data:image/jpeg;base64,AAAA",
+                "width": 480,
+                "height": 270,
+                "has_audio": True,
+            }
+            lan_url = f"http://127.0.0.1:{proxy_base.rsplit(':', 1)[1]}/api/preview"
+            with urlopen(lan_url, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+            self.assertEqual(480, body["width"])
+            self.assertTrue(body["has_audio"])
+
+            spoofed = Request(lan_url, headers={"Host": "192.168.1.5:5000"})
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(spoofed, timeout=5)
+            self.assertEqual(HTTPStatus.FORBIDDEN, rejected.exception.status)
+            rejected.exception.close()
+        finally:
+            server_module.capture_preview_frame = original_capture
+            server_module.STATE.last_result = original_result
+            server_module.STATE.stream_enabled = original_enabled
+            proxy.shutdown()
+            proxy.server_close()
+
+    def test_index_html_keeps_bd_quality_and_guards_empty_cookie(self) -> None:
+        self.assertIn('<option value="BD">蓝光</option>', server_module.INDEX_HTML)
+        self.assertIn("if (cookieTouched)", server_module.INDEX_HTML)
+
 
 def post_json(url: str, payload: dict[str, object]) -> dict[str, object]:
     body = json.dumps(payload).encode("utf-8")

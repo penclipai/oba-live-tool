@@ -136,8 +136,8 @@ function App() {
               data-testid="global-logs"
               className={
                 isRelayRoute && !relayLogsExpanded
-                  ? 'h-10 shrink-0 bg-white border-t shadow-inner transition-[height] duration-200 motion-reduce:transition-none'
-                  : 'h-[180px] shrink-0 bg-white border-t shadow-inner transition-[height] duration-200 motion-reduce:transition-none'
+                  ? 'h-10 shrink-0 bg-background border-t shadow-inner transition-[height] duration-200 motion-reduce:transition-none'
+                  : 'h-[180px] shrink-0 bg-background border-t shadow-inner transition-[height] duration-200 motion-reduce:transition-none'
               }
             >
               <LogDisplayer

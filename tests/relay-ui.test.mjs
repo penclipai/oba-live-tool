@@ -4,6 +4,12 @@ import path from 'node:path'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { detectRelayPlatform } from '../src/pages/Relay/platformMatcher.ts'
+import {
+  deriveRelayViewModel,
+  formatOutputModeLabel,
+  formatThroughput,
+} from '../src/pages/Relay/relayModel.ts'
 import {
   panelOpenError,
   RelayUiState,
@@ -86,6 +92,24 @@ function createRelayHarness(invoke) {
   }
   const iconStub = new Proxy({}, { get: () => () => null })
   const componentStub = new Proxy({}, { get: () => 'stub' })
+  const createZustandStub = initializer => {
+    const listeners = new Set()
+    let storeState
+    const set = partial => {
+      const next = typeof partial === 'function' ? partial(storeState) : partial
+      storeState = { ...storeState, ...next }
+      for (const listener of listeners) listener(storeState)
+    }
+    const get = () => storeState
+    storeState = initializer(set, get)
+    const useStore = selector => (selector ? selector(storeState) : storeState)
+    useStore.getState = get
+    useStore.subscribe = listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    }
+    return useStore
+  }
   const moduleCache = new Map()
   const loadTypeScript = fileName => {
     if (moduleCache.has(fileName)) return moduleCache.get(fileName).exports
@@ -105,6 +129,7 @@ function createRelayHarness(invoke) {
       if (specifier === 'react/jsx-runtime')
         return { jsx: element, jsxs: element, Fragment: 'fragment' }
       if (specifier === 'lucide-react') return iconStub
+      if (specifier === 'zustand') return { create: createZustandStub }
       if (specifier === 'shared/ipcChannels') {
         return {
           IPC_CHANNELS: {
@@ -115,6 +140,8 @@ function createRelayHarness(invoke) {
                 control: 'control',
                 shutdown: 'shutdown',
                 openPanel: 'openPanel',
+                preview: 'preview',
+                setPort: 'setPort',
               },
             },
           },
@@ -122,8 +149,21 @@ function createRelayHarness(invoke) {
       }
       if (specifier === '@/hooks/useToast')
         return { useToast: () => ({ toast: { error() {}, success() {} } }) }
+      if (specifier === '@/hooks/useAccounts')
+        return {
+          useAccounts: selector => selector({ accounts: [{ id: 'default', name: '默认账号' }] }),
+        }
+      if (specifier === '@/hooks/useRelayStore')
+        return loadTypeScript(path.join(repoRoot, 'src/hooks/useRelayStore.ts'))
       if (specifier === '@/hooks/useRelayHistory') {
-        const history = selector => selector({ urls: [], addUrl() {}, removeUrl() {} })
+        const history = selector =>
+          selector({
+            urls: [],
+            addUrl() {},
+            removeUrl() {},
+            togglePin() {},
+            setAlias() {},
+          })
         return { useRelayHistory: history }
       }
       if (specifier === '@/lib/utils')
@@ -131,15 +171,20 @@ function createRelayHarness(invoke) {
       if (specifier.startsWith('@/components/')) return componentStub
       if (specifier === './relayUiState')
         return loadTypeScript(path.join(repoRoot, 'src/pages/Relay/relayUiState.ts'))
+      if (specifier === './platformMatcher')
+        return loadTypeScript(path.join(repoRoot, 'src/pages/Relay/platformMatcher.ts'))
+      if (specifier === './relayModel')
+        return loadTypeScript(path.join(repoRoot, 'src/pages/Relay/relayModel.ts'))
       throw new Error(`Unexpected Relay dependency: ${specifier}`)
     }
     vm.runInNewContext(
       output,
       {
         clearInterval() {},
+        clearTimeout() {},
         module,
         exports: module.exports,
-        navigator: { clipboard: { writeText: async () => {} } },
+        navigator: { clipboard: { writeText: async () => {}, readText: async () => '' } },
         requestAnimationFrame(callback) {
           callback()
         },
@@ -147,12 +192,19 @@ function createRelayHarness(invoke) {
         setInterval() {
           return 1
         },
+        setTimeout() {
+          return 1
+        },
         window: {
           clearInterval() {},
+          clearTimeout() {},
           ipcRenderer: { invoke },
           setInterval(callback) {
             intervals.push(callback)
             return intervals.length
+          },
+          setTimeout() {
+            return 1
           },
         },
       },
@@ -285,7 +337,8 @@ test('Relay preserves newer room and Cookie edits while saving', async () => {
   const saveButton = harness.find(
     tree,
     node =>
-      typeof node.props?.onClick === 'function' && node.props.children?.[1] === '保存并开始转播',
+      typeof node.props?.onClick === 'function' &&
+      node.props?.['data-testid'] === 'relay-primary-action',
   )
   const saving = saveButton.props.onClick()
   harness
@@ -384,4 +437,158 @@ test('failed stop responses leave the coordinator ready for a retry', () => {
   assert.equal(state.canApply(stop, true), true)
   state.endAction('stop')
   assert.equal(state.action, null)
+})
+
+test('detectRelayPlatform identifies platform links, direct streams, and invalid formats', () => {
+  assert.deepEqual(detectRelayPlatform(''), { kind: 'empty', label: '' })
+  assert.deepEqual(detectRelayPlatform('https://live.douyin.com/123456'), {
+    kind: 'platform',
+    label: '抖音直播',
+  })
+  assert.deepEqual(detectRelayPlatform('http://127.0.0.1:9000/live.flv?token=1'), {
+    kind: 'direct_flv',
+    label: 'FLV 直链',
+  })
+  assert.deepEqual(detectRelayPlatform('https://cdn.example.com/stream.m3u8'), {
+    kind: 'direct_hls',
+    label: 'HLS 直链',
+  })
+  assert.deepEqual(detectRelayPlatform('https://unknown.example.com/live'), {
+    kind: 'unsupported',
+    label: '暂不支持该链接格式',
+  })
+})
+
+test('deriveRelayViewModel distinguishes awaiting_obs vs streaming, dirty actions, and failures', () => {
+  const idleVm = deriveRelayViewModel(null, { loadingAction: null, formDirty: false })
+  assert.equal(idleVm.phase, 'idle')
+  assert.equal(idleVm.primaryAction.label, '开始转播')
+
+  const baseStatus = makeStatus({
+    room_url: 'https://live.douyin.com/1',
+    quality: 'OD',
+    output_mode: 'auto',
+    listen_host: '0.0.0.0',
+    port: 5000,
+    cookie: 'configured',
+    upstream_proxy: '',
+    chunk_size: 16384,
+    transcode_preset: 'veryfast',
+  })
+  baseStatus.data.stream_enabled = true
+  baseStatus.data.bytes_per_sec = 2 * 1024 * 1024
+  baseStatus.data.result = {
+    ok: true,
+    platform: '抖音直播',
+    is_live: true,
+    anchor_name: '测试主播',
+    title: '直播中',
+    quality: 'OD',
+    flv_url: '',
+    m3u8_url: 'http://x/a.m3u8',
+    selected_url: 'http://x/a.m3u8',
+    selected_type: 'hls',
+    codec: 'h265',
+    hevc: true,
+    output_mode: 'auto',
+    error: '',
+    resolved_at: 1,
+  }
+
+  const awaitingVm = deriveRelayViewModel(baseStatus, { loadingAction: null, formDirty: false })
+  assert.equal(awaitingVm.phase, 'awaiting_obs')
+  assert.equal(awaitingVm.primaryAction.label, '重新解析')
+
+  const dirtyVm = deriveRelayViewModel(baseStatus, { loadingAction: null, formDirty: true })
+  assert.equal(dirtyVm.primaryAction.label, '应用并切换')
+
+  baseStatus.data.active_clients = 1
+  const streamingVm = deriveRelayViewModel(baseStatus, { loadingAction: null, formDirty: false })
+  assert.equal(streamingVm.phase, 'streaming')
+  assert.equal(formatThroughput(streamingVm.telemetry.bytesPerSec), '2.0 MB/s')
+  assert.equal(formatOutputModeLabel(streamingVm.telemetry.effectiveMode), 'HLS 代理')
+
+  baseStatus.data.result = {
+    ...baseStatus.data.result,
+    ok: false,
+    is_live: false,
+    error: 'cookie expired',
+    error_code: 'auth_required',
+  }
+  const authErrorVm = deriveRelayViewModel(baseStatus, { loadingAction: null, formDirty: false })
+  assert.equal(authErrorVm.phase, 'error')
+  assert.equal(authErrorVm.failure?.kind, 'auth_required')
+  assert.equal(authErrorVm.failure?.recovery, 'open_cookie')
+})
+
+test('Relay restores saved form values and clears saved Cookie explicitly', async () => {
+  const calls = []
+  const synced = makeStatus({
+    room_url: 'https://live.example/saved',
+    quality: 'OD',
+    output_mode: 'auto',
+    listen_host: '0.0.0.0',
+    port: 5000,
+    cookie: 'configured',
+    upstream_proxy: '',
+    chunk_size: 16384,
+    transcode_preset: 'veryfast',
+  })
+  const harness = createRelayHarness((channel, arg) => {
+    calls.push([channel, arg])
+    if (channel === 'updateSettings') {
+      return Promise.resolve({
+        ...synced,
+        data: {
+          ...synced.data,
+          settings: { ...synced.data.settings, cookie: '' },
+        },
+      })
+    }
+    return Promise.resolve(synced)
+  })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  let tree = harness.render()
+  harness.runEffects()
+  await flush()
+
+  tree = harness.render()
+  assert.equal(
+    harness.find(tree, node => node.props?.id === 'relay-room-url').props.value,
+    'https://live.example/saved',
+  )
+  harness
+    .find(tree, node => node.props?.id === 'relay-room-url')
+    .props.onChange({ target: { value: 'https://live.example/edited' } })
+  tree = harness.render()
+  assert.equal(
+    harness.find(tree, node => node.props?.id === 'relay-room-url').props.value,
+    'https://live.example/edited',
+  )
+
+  const restoreButton = harness.find(
+    tree,
+    node => typeof node.props?.onClick === 'function' && node.props.children === '还原',
+  )
+  assert.ok(restoreButton)
+  restoreButton.props.onClick()
+  tree = harness.render()
+  assert.equal(
+    harness.find(tree, node => node.props?.id === 'relay-room-url').props.value,
+    'https://live.example/saved',
+  )
+
+  const clearCookieButton = harness.find(
+    tree,
+    node =>
+      typeof node.props?.onClick === 'function' &&
+      Array.isArray(node.props.children) &&
+      node.props.children.includes('清除已存 Cookie'),
+  )
+  assert.ok(clearCookieButton)
+  await clearCookieButton.props.onClick()
+  const updateCall = calls.find(([channel]) => channel === 'updateSettings')
+  assert.ok(updateCall)
+  assert.equal(updateCall[1].cookie, '')
+  assert.equal(updateCall[1].resolve, false)
 })

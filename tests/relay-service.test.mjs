@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -97,7 +96,18 @@ function harness({
     children.push(child)
     return child
   }
-  const fsMock = { existsSync: () => true, mkdirSync() {} }
+  const files = {}
+  const fsMock = {
+    existsSync: target => target in files || String(target).endsWith('video-box.exe'),
+    mkdirSync() {},
+    readFileSync: target => {
+      if (!(target in files)) throw new Error('ENOENT')
+      return files[target]
+    },
+    writeFileSync: (target, content) => {
+      files[target] = content
+    },
+  }
   const electron = {
     app: { isPackaged: false, getPath: () => 'profile', getAppPath: () => root },
     shell: { openExternal: shellImpl },
@@ -141,6 +151,7 @@ function harness({
     Service: module.exports.VideoRelayService,
     children,
     timers,
+    files,
     get spawned() {
       return spawned
     },
@@ -320,26 +331,17 @@ test('a spoofed relay identity with malformed settings cannot receive a Cookie',
   assert.equal(posts, 0)
 })
 
-test('the invalid-service regression fails on the pre-fix implementation', async () => {
-  const legacySource = execFileSync(
-    'git',
-    ['show', 'HEAD:electron/main/services/VideoRelayService.ts'],
-    {
-      cwd: root,
-      encoding: 'utf8',
-    },
-  )
-  let posts = 0
-  const h = harness({
-    sourceText: legacySource,
-    fetchImpl: async (_url, options) => {
-      if (options?.method === 'POST') posts++
-      return response({ another_application: true })
-    },
-  })
-  const result = await new h.Service().updateSettings({ cookie: 'secret', resolve: true })
-  assert.equal(result.serviceRunning, true)
-  assert.equal(posts, 1)
+test('cleanup terminates an owned child promptly without a 1 second idle stall', async () => {
+  const h = harness({ fetchImpl: async () => refused() })
+  const owned = new EventEmitter()
+  Object.assign(owned, { exitCode: null, signalCode: null, killed: false, pid: 782 })
+  h.children.push(owned)
+  const service = new h.Service()
+  service.child = owned
+  const started = Date.now()
+  await service.cleanup()
+  assert.equal(service.child, null)
+  assert.ok(Date.now() - started < 300, 'cleanup should not wait 1000ms before terminating')
 })
 
 test('a refused idle status is a normal stopped state without a raw error', async () => {
@@ -392,4 +394,52 @@ test('open panel reports shell failures instead of reporting success', async () 
   const result = await new h.Service().openPanel()
   assert.equal(result.ok, false)
   assert.equal(result.error, 'browser unavailable')
+})
+
+test('setPort validates bounds, stops only owned child, and persists config', async () => {
+  const urls = []
+  const h = harness({
+    fetchImpl: async url => {
+      urls.push(url)
+      return refused()
+    },
+  })
+  const service = new h.Service()
+  const bad = await service.setPort(80)
+  assert.equal(bad.errorCode, 'operation')
+
+  const owned = new EventEmitter()
+  Object.assign(owned, { exitCode: null, signalCode: null, killed: false, pid: 888 })
+  h.children.push(owned)
+  service.child = owned
+
+  const switched = await service.setPort(5055)
+  assert.equal(switched.port, 5055)
+  assert.equal(switched.panelUrl, 'http://127.0.0.1:5055/')
+  assert.equal(service.child, null)
+  const iniEntry = Object.entries(h.files).find(([file]) => file.endsWith('local_proxy.ini'))
+  assert.ok(iniEntry?.[1].includes('port = 5055'))
+  assert.ok(urls.some(u => u.startsWith('http://127.0.0.1:5055/')))
+})
+
+test('preview checks service identity and maps frame response', async () => {
+  const h = harness({
+    fetchImpl: async url => {
+      if (url.endsWith('/api/preview')) {
+        return response({
+          ok: true,
+          image_data_url: 'data:image/jpeg;base64,TEST',
+          width: 480,
+          height: 270,
+          has_audio: true,
+        })
+      }
+      return response()
+    },
+  })
+  const result = await new h.Service().preview()
+  assert.equal(result.ok, true)
+  assert.equal(result.imageDataUrl, 'data:image/jpeg;base64,TEST')
+  assert.equal(result.width, 480)
+  assert.equal(result.hasAudio, true)
 })

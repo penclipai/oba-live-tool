@@ -10,9 +10,9 @@ This desktop application supports live commerce operations. The confirmed
 audience for the relay screen is a live operator who configures a source before
 a broadcast and monitors it while OBS consumes the local stream.
 
-The relay screen should make source selection, starting or stopping output,
-copying the stable OBS address, and checking stream health immediately
-understandable.
+The relay screen should make source selection, quick channel switching,
+starting or stopping output, copying the stable OBS address, on-demand visual
+verification, and diagnosing stream health immediately understandable.
 
 ## Personality
 
@@ -22,11 +22,14 @@ vocabulary rather than introduce a separate brand for relay.
 ## Design principles
 
 - Put the current workflow and its next action ahead of optional configuration.
-- Keep source, output status, and OBS destination together so their relationship
-  is visible.
+- Present the three-stage pipeline (upstream source, local relay, OBS intake)
+  together with throughput and connection health.
+- Surface quick channel presets for pinned or recent rooms and validate links
+  immediately on input.
 - Use progressive disclosure for advanced parameters, diagnostics, and
   maintenance.
-- Reduce redundant padding and panel layers before reducing text size.
+- Pair structured error summaries with direct recovery actions and denoised
+  business logs.
 - Keep errors recognizable through text as well as color.
 
 ## Accessibility and inclusion

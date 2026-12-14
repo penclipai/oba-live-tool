@@ -51,6 +51,8 @@ export const IPC_CHANNELS = {
       control: 'tasks:relay:control',
       shutdown: 'tasks:relay:shutdown',
       openPanel: 'tasks:relay:openPanel',
+      preview: 'tasks:relay:preview',
+      setPort: 'tasks:relay:setPort',
     },
   },
   config: {

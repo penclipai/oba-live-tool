@@ -26,4 +26,12 @@ export function setupRelayIpcHandlers() {
   typedIpcMainHandle(IPC_CHANNELS.tasks.relay.openPanel, () => {
     return videoRelayService.openPanel()
   })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.relay.preview, () => {
+    return videoRelayService.preview()
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.relay.setPort, (_, port) => {
+    return videoRelayService.setPort(port)
+  })
 }

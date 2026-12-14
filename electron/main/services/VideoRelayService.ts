@@ -3,19 +3,21 @@ import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { app, shell } from 'electron'
-import type { RelayServiceStatus, RelayStatusPayload } from 'shared/electron-api'
+import type {
+  RelayPreviewResult,
+  RelayServiceStatus,
+  RelayStatusPayload,
+} from 'shared/electron-api'
 
-const RELAY_PORT = 5000
-const PANEL_URL = `http://127.0.0.1:${RELAY_PORT}/`
-const STATUS_URL = `${PANEL_URL}api/status`
-const SETTINGS_URL = `${PANEL_URL}api/settings`
-const CONTROL_URL = `${PANEL_URL}api/control`
-const SHUTDOWN_URL = `${PANEL_URL}api/shutdown`
+const DEFAULT_RELAY_PORT = 5000
+const MIN_RELAY_PORT = 1024
+const MAX_RELAY_PORT = 65535
 const STATUS_TIMEOUT_MS = 1500
 const STARTUP_STATUS_TIMEOUT_MS = 800
 const SETTINGS_TIMEOUT_MS = 45000
 const CONTROL_TIMEOUT_MS = 15000
 const SHUTDOWN_TIMEOUT_MS = 5000
+const PREVIEW_TIMEOUT_MS = 8000
 
 type RelayErrorCode = NonNullable<RelayServiceStatus['errorCode']>
 
@@ -34,12 +36,81 @@ export class VideoRelayService {
   private stopPromise: Promise<{ ok: boolean; message?: string; error?: string }> | null = null
   private lastGood: RelayServiceStatus | null = null
   private startCancelled = false
+  private port: number | null = null
 
   get supported() {
     return process.platform === 'win32'
   }
   get panelUrl() {
-    return PANEL_URL
+    return `http://127.0.0.1:${this.getPort()}/`
+  }
+  private get statusUrl() {
+    return `${this.panelUrl}api/status`
+  }
+  private get settingsUrl() {
+    return `${this.panelUrl}api/settings`
+  }
+  private get controlUrl() {
+    return `${this.panelUrl}api/control`
+  }
+  private get shutdownUrl() {
+    return `${this.panelUrl}api/shutdown`
+  }
+  private get previewUrl() {
+    return `${this.panelUrl}api/preview`
+  }
+
+  private getDataDir() {
+    return path.join(app.getPath('userData'), 'video-relay')
+  }
+
+  private getConfigFilePath() {
+    return path.join(this.getDataDir(), 'config', 'local_proxy.ini')
+  }
+
+  private getPort(): number {
+    if (this.port !== null) return this.port
+    let resolved = DEFAULT_RELAY_PORT
+    try {
+      const content = fs.readFileSync(this.getConfigFilePath(), 'utf8')
+      const sectionMatch = /\[local_proxy\]([\s\S]*?)(?:\r?\n\[|$)/.exec(content)
+      if (sectionMatch) {
+        const portMatch = /^\s*port\s*=\s*(\d+)\s*$/m.exec(sectionMatch[1])
+        if (portMatch) {
+          const parsed = Number.parseInt(portMatch[1], 10)
+          if (parsed >= MIN_RELAY_PORT && parsed <= MAX_RELAY_PORT) {
+            resolved = parsed
+          }
+        }
+      }
+    } catch {
+      resolved = DEFAULT_RELAY_PORT
+    }
+    this.port = resolved
+    return resolved
+  }
+
+  private persistPort(nextPort: number) {
+    const configPath = this.getConfigFilePath()
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    let content = ''
+    try {
+      content = fs.readFileSync(configPath, 'utf8')
+    } catch {
+      content = ''
+    }
+    const clean = content.replace(/^\uFEFF/, '')
+    let updated: string
+    if (/\[local_proxy\]/.test(clean)) {
+      if (/^\s*port\s*=.*$/m.test(clean)) {
+        updated = clean.replace(/^\s*port\s*=.*$/m, `port = ${nextPort}`)
+      } else {
+        updated = clean.replace(/\[local_proxy\]\s*\r?\n?/, `[local_proxy]\nport = ${nextPort}\n`)
+      }
+    } else {
+      updated = `${clean ? `${clean.trimEnd()}\n\n` : ''}[local_proxy]\nport = ${nextPort}\n`
+    }
+    fs.writeFileSync(configPath, `\uFEFF${updated}`, 'utf8')
   }
 
   async start(): Promise<RelayServiceStatus> {
@@ -81,11 +152,12 @@ export class VideoRelayService {
         'resource-missing',
       )
 
-    const dataDir = path.join(app.getPath('userData'), 'video-relay')
+    const port = this.getPort()
+    const dataDir = this.getDataDir()
     fs.mkdirSync(dataDir, { recursive: true })
     const child = spawn(
       executable,
-      ['--no-browser', '--data-dir', dataDir, '--host', '0.0.0.0', '--port', String(RELAY_PORT)],
+      ['--no-browser', '--data-dir', dataDir, '--host', '0.0.0.0', '--port', String(port)],
       {
         cwd: dataDir,
         windowsHide: true,
@@ -112,7 +184,7 @@ export class VideoRelayService {
       }
     }
     await this.stopOwnedChild(child)
-    return this.withError('转播服务启动超时，请检查端口 5000 是否被占用。', 'startup', 'unknown')
+    return this.withError(`转播服务启动超时，请检查端口 ${port} 是否被占用。`, 'startup', 'unknown')
   }
 
   async status(
@@ -122,7 +194,7 @@ export class VideoRelayService {
     if (!this.supported) return this.unsupportedStatus()
     try {
       const data = await this.requestJson<RelayStatusPayload>(
-        resolve ? CONTROL_URL : STATUS_URL,
+        resolve ? this.controlUrl : this.statusUrl,
         resolve
           ? { method: 'POST', body: JSON.stringify({ action: 'resolve' }), timeoutMs }
           : { timeoutMs },
@@ -140,7 +212,7 @@ export class VideoRelayService {
     const running = await this.start()
     if (!running.serviceRunning || running.state !== 'running') return running
     try {
-      const data = await this.requestJson<RelayStatusPayload>(SETTINGS_URL, {
+      const data = await this.requestJson<RelayStatusPayload>(this.settingsUrl, {
         method: 'POST',
         body: JSON.stringify(settings),
         timeoutMs: settings.resolve ? SETTINGS_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
@@ -156,7 +228,7 @@ export class VideoRelayService {
     const running = action === 'start' ? await this.start() : await this.status()
     if (!running.serviceRunning || running.state !== 'running') return running
     try {
-      await this.requestJson<RelayStatusPayload>(CONTROL_URL, {
+      await this.requestJson<RelayStatusPayload>(this.controlUrl, {
         method: 'POST',
         body: JSON.stringify({ action }),
         timeoutMs: action === 'start' ? SETTINGS_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
@@ -164,6 +236,55 @@ export class VideoRelayService {
       return this.status()
     } catch (error) {
       return this.operationError(error)
+    }
+  }
+
+  async setPort(nextPort: number): Promise<RelayServiceStatus> {
+    if (!this.supported) return this.unsupportedStatus()
+    if (!Number.isInteger(nextPort) || nextPort < MIN_RELAY_PORT || nextPort > MAX_RELAY_PORT) {
+      return this.withError(
+        `端口必须为 ${MIN_RELAY_PORT} 到 ${MAX_RELAY_PORT} 之间的整数。`,
+        'operation',
+        'stopped',
+      )
+    }
+    if (this.startPromise) await this.startPromise
+    if (this.stopPromise) await this.stopPromise
+    if (nextPort === this.getPort()) return this.status()
+    if (this.child) {
+      await this.stopOwnedChild(this.child)
+    }
+    this.persistPort(nextPort)
+    this.port = nextPort
+    this.lastGood = null
+    return this.status()
+  }
+
+  async preview(): Promise<RelayPreviewResult> {
+    if (!this.supported) return { ok: false, error: '当前平台暂不支持转播服务。' }
+    const current = await this.status()
+    if (!current.serviceRunning || current.state !== 'running') {
+      return { ok: false, error: current.error ?? '转播服务未运行。' }
+    }
+    try {
+      const data = await this.requestJson<{
+        ok: boolean
+        image_data_url?: string
+        width?: number
+        height?: number
+        has_audio?: boolean
+        error?: string
+      }>(this.previewUrl, { timeoutMs: PREVIEW_TIMEOUT_MS })
+      return {
+        ok: Boolean(data.ok),
+        imageDataUrl: data.image_data_url,
+        width: data.width,
+        height: data.height,
+        hasAudio: data.has_audio,
+        error: data.error,
+      }
+    } catch (error) {
+      return { ok: false, error: this.errorMessage(error) }
     }
   }
 
@@ -193,7 +314,7 @@ export class VideoRelayService {
         : { ok: false, error: status.error ?? '无法确认转播服务状态。' }
     }
     try {
-      const response = await this.requestJson<{ ok: boolean; message?: string }>(SHUTDOWN_URL, {
+      const response = await this.requestJson<{ ok: boolean; message?: string }>(this.shutdownUrl, {
         method: 'POST',
         body: '{}',
         timeoutMs: SHUTDOWN_TIMEOUT_MS,
@@ -215,7 +336,7 @@ export class VideoRelayService {
     if (!status.serviceRunning || status.state !== 'running')
       return { ok: false, error: status.error ?? '转播服务未能启动。' }
     try {
-      await shell.openExternal(PANEL_URL)
+      await shell.openExternal(this.panelUrl)
       return { ok: true }
     } catch (error) {
       return { ok: false, error: this.errorMessage(error) }
@@ -244,7 +365,7 @@ export class VideoRelayService {
       this.clearChild(child, true)
       return true
     }
-    if (!(await this.waitForExit(child, 1000)) && child.pid) {
+    if (child.pid) {
       try {
         if (process.platform === 'win32')
           spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
@@ -320,7 +441,10 @@ export class VideoRelayService {
       try {
         return (await response.json()) as T
       } catch {
-        throw new RelayRequestError('invalid-service', '端口 5000 上的服务不是 OBA 转播服务。')
+        throw new RelayRequestError(
+          'invalid-service',
+          `端口 ${this.getPort()} 上的服务不是 OBA 转播服务。`,
+        )
       }
     } finally {
       clearTimeout(timeout)
@@ -337,6 +461,10 @@ export class VideoRelayService {
       typeof data.stream_generation !== 'number' ||
       typeof data.source_version !== 'number' ||
       typeof data.uptime_seconds !== 'number' ||
+      (data.bytes_per_sec !== undefined && typeof data.bytes_per_sec !== 'number') ||
+      (data.stream_started_at !== undefined &&
+        data.stream_started_at !== null &&
+        typeof data.stream_started_at !== 'number') ||
       typeof data.obs_url !== 'string' ||
       !Array.isArray(data.lan_urls) ||
       !data.lan_urls.every(url => typeof url === 'string') ||
@@ -346,11 +474,16 @@ export class VideoRelayService {
           log &&
           typeof log.time === 'number' &&
           typeof log.level === 'string' &&
-          typeof log.message === 'string',
+          typeof log.message === 'string' &&
+          (log.seq === undefined || typeof log.seq === 'number') &&
+          (log.category === undefined || log.category === 'event' || log.category === 'http'),
       ) ||
       (data.result !== null && !this.isResult(data.result))
     )
-      throw new RelayRequestError('invalid-service', '端口 5000 上的服务不是 OBA 转播服务。')
+      throw new RelayRequestError(
+        'invalid-service',
+        `端口 ${this.getPort()} 上的服务不是 OBA 转播服务。`,
+      )
   }
 
   private statusError(error: unknown): RelayServiceStatus {
@@ -405,16 +538,19 @@ export class VideoRelayService {
       typeof result.hevc === 'boolean' &&
       typeof result.output_mode === 'string' &&
       typeof result.error === 'string' &&
+      (result.error_code === undefined || typeof result.error_code === 'string') &&
       typeof result.resolved_at === 'number'
     )
   }
 
   private unsupportedStatus(): RelayServiceStatus {
+    const port = this.getPort()
     return {
       supported: false,
       serviceRunning: false,
       resourceReady: false,
-      panelUrl: PANEL_URL,
+      panelUrl: `http://127.0.0.1:${port}/`,
+      port,
       state: 'stopped',
       error: '转播功能当前仅支持 Windows。',
       errorCode: 'unsupported',
@@ -428,11 +564,13 @@ export class VideoRelayService {
     preserveLastGood = false,
   ): RelayServiceStatus {
     const previous = preserveLastGood ? this.lastGood : null
+    const port = this.getPort()
     return {
       supported: this.supported,
       serviceRunning: previous?.serviceRunning ?? false,
       resourceReady: this.getExecutablePath() !== null,
-      panelUrl: PANEL_URL,
+      panelUrl: `http://127.0.0.1:${port}/`,
+      port,
       state,
       ...(error ? { error } : {}),
       errorCode,
@@ -441,11 +579,13 @@ export class VideoRelayService {
   }
 
   private withData(data: RelayStatusPayload): RelayServiceStatus {
+    const port = this.getPort()
     const status: RelayServiceStatus = {
       supported: true,
       serviceRunning: true,
       resourceReady: true,
-      panelUrl: PANEL_URL,
+      panelUrl: `http://127.0.0.1:${port}/`,
+      port,
       state: 'running',
       data,
     }

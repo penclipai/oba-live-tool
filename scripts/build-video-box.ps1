@@ -63,6 +63,11 @@ function Assert-ExpectedHash([string]$Path, [string]$Expected) {
     if ($actual -ne $Expected) { throw "SHA256 mismatch for $Path. Expected $Expected, got $actual" }
 }
 
+function Expand-ZipArchive([string]$ZipPath, [string]$Destination) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $Destination)
+}
+
 if (-not (Test-Path -LiteralPath $sourceRoot)) { throw "Missing tracked video-box source: $sourceRoot" }
 if ($Clean) {
     foreach ($path in @($workRoot, $runtimeRoot, $venvRoot)) {
@@ -97,7 +102,7 @@ Invoke-Checked { & $venvPython (Join-Path $workRoot "patch_upstream_logger.py") 
 
 $ffmpegExtract = Join-Path $workRoot "ffmpeg-extract"
 Remove-BuildDirectory $ffmpegExtract
-Expand-Archive -LiteralPath $ffmpegZip -DestinationPath $ffmpegExtract -Force
+Expand-ZipArchive $ffmpegZip $ffmpegExtract
 $ffmpegBin = Get-ChildItem -Path $ffmpegExtract -Filter ffmpeg.exe -File -Recurse | Select-Object -First 1
 if ($null -eq $ffmpegBin) { throw "FFmpeg archive does not contain ffmpeg.exe" }
 $ffmpegRoot = Split-Path (Split-Path $ffmpegBin.FullName -Parent) -Parent
@@ -106,7 +111,7 @@ Copy-Item -LiteralPath $ffmpegRoot -Destination (Join-Path $workRoot "vendor\ffm
 
 $nodeExtract = Join-Path $workRoot "node-extract"
 Remove-BuildDirectory $nodeExtract
-Expand-Archive -LiteralPath $nodeZip -DestinationPath $nodeExtract -Force
+Expand-ZipArchive $nodeZip $nodeExtract
 $nodeExecutable = Get-ChildItem -Path $nodeExtract -Filter node.exe -File -Recurse | Select-Object -First 1
 if ($null -eq $nodeExecutable) { throw "Node archive does not contain node.exe" }
 Copy-Item -LiteralPath (Split-Path $nodeExecutable.FullName -Parent) -Destination (Join-Path $workRoot "vendor\node") -Recurse

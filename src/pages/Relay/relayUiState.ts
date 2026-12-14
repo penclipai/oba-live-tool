@@ -19,6 +19,10 @@ export class RelayUiState {
     return this.activeAction
   }
 
+  get dirty() {
+    return this.formDirty
+  }
+
   beginRequest(): RelayRequestToken {
     return { epoch: this.epoch, request: ++this.request }
   }
@@ -59,6 +63,12 @@ export class RelayUiState {
     if (capturedRevision !== this.formRevision) return false
     this.formDirty = false
     return true
+  }
+
+  resetDirty() {
+    this.formDirty = false
+    this.formRevision += 1
+    return this.formRevision
   }
 }
 

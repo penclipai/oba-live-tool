@@ -113,6 +113,8 @@ export interface IpcChannels {
     error?: string
   }>
   [IPC_CHANNELS.tasks.relay.openPanel]: () => Promise<{ ok: boolean; error?: string }>
+  [IPC_CHANNELS.tasks.relay.preview]: () => Promise<RelayPreviewResult>
+  [IPC_CHANNELS.tasks.relay.setPort]: (port: number) => Promise<RelayServiceStatus>
 
   // Updater
   [IPC_CHANNELS.updater.checkUpdate]: () => Promise<
@@ -184,6 +186,7 @@ export interface RelaySettings {
 
 export interface RelayResolveResult {
   ok: boolean
+  platform?: string
   is_live: boolean
   anchor_name: string
   title: string
@@ -196,12 +199,15 @@ export interface RelayResolveResult {
   hevc: boolean
   output_mode: string
   error: string
+  error_code?: string
   resolved_at: number
 }
 
 export interface RelayLogEntry {
+  seq?: number
   time: number
   level: string
+  category?: 'event' | 'http'
   message: string
 }
 
@@ -215,9 +221,20 @@ export interface RelayStatusPayload {
   stream_generation: number
   source_version: number
   uptime_seconds: number
+  bytes_per_sec?: number
+  stream_started_at?: number | null
   obs_url: string
   lan_urls: string[]
   logs: RelayLogEntry[]
+}
+
+export interface RelayPreviewResult {
+  ok: boolean
+  imageDataUrl?: string
+  width?: number
+  height?: number
+  hasAudio?: boolean
+  error?: string
 }
 
 export interface RelayServiceStatus {
@@ -225,6 +242,7 @@ export interface RelayServiceStatus {
   serviceRunning: boolean
   resourceReady: boolean
   panelUrl: string
+  port?: number
   state: 'stopped' | 'starting' | 'running' | 'stopping' | 'unknown'
   error?: string
   errorCode?:

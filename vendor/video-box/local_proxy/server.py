@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import asyncio
+import base64
 from collections import OrderedDict
 import configparser
 import copy
@@ -23,6 +24,7 @@ from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import monotonic as _monotonic_clock
 from typing import Any, cast
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
@@ -118,6 +120,7 @@ class ResolveResult:
     hevc: bool = False
     output_mode: str = "auto"
     error: str = ""
+    error_code: str = ""
     resolved_at: float = 0.0
 
 
@@ -151,7 +154,12 @@ class ProxyState:
         self.stream_generation = 0
         self.source_version = 0
         self.started_at = time.time()
+        self.stream_started_at: float | None = self.started_at
+        self.log_seq = 0
+        self.event_logs: list[dict[str, Any]] = []
+        self.http_logs: list[dict[str, Any]] = []
         self.logs: list[dict[str, Any]] = []
+        self._byte_buckets: OrderedDict[int, int] = OrderedDict()
         # URL -> monotonic expiry.  This is deliberately bounded: live HLS
         # manifests normally contain a rolling window, while signed segment
         # URLs can otherwise grow this process forever.
@@ -159,10 +167,52 @@ class ProxyState:
         self.config_version = 0
         self.lock = threading.RLock()
 
-    def log(self, level: str, message: str) -> None:
+    def log(self, level: str, message: str, category: str | None = None) -> None:
+        cat = category or ("http" if level == "http" else "event")
         with self.lock:
-            self.logs.append({"time": time.time(), "level": level, "message": message})
-            self.logs = self.logs[-120:]
+            self.log_seq += 1
+            entry = {
+                "seq": self.log_seq,
+                "time": time.time(),
+                "level": level,
+                "category": cat,
+                "message": message,
+            }
+            if cat == "http":
+                self.http_logs.append(entry)
+                self.http_logs = self.http_logs[-80:]
+            else:
+                self.event_logs.append(entry)
+                self.event_logs = self.event_logs[-160:]
+            self.logs = sorted(self.event_logs[-80:] + self.http_logs[-40:], key=lambda item: item["seq"])
+
+    def record_bytes(self, count: int) -> None:
+        if count <= 0:
+            return
+        sec = int(_monotonic_clock())
+        with self.lock:
+            self._byte_buckets[sec] = self._byte_buckets.get(sec, 0) + count
+            self._byte_buckets.move_to_end(sec)
+            cutoff = sec - 4
+            while self._byte_buckets:
+                oldest = next(iter(self._byte_buckets))
+                if oldest >= cutoff:
+                    break
+                self._byte_buckets.popitem(last=False)
+
+    def bytes_per_sec(self) -> int:
+        now = int(_monotonic_clock())
+        with self.lock:
+            if not self.stream_enabled or not self.active_clients or not self._byte_buckets:
+                return 0
+            latest = next(reversed(self._byte_buckets))
+            if latest < now - 3:
+                return 0
+            window = (now - 2, now - 1)
+            total = sum(self._byte_buckets.get(sec, 0) for sec in window)
+            if total > 0:
+                return total // 2
+            return self._byte_buckets.get(now, 0)
 
     def register_client(self) -> str:
         client_id = uuid.uuid4().hex
@@ -187,6 +237,10 @@ class ProxyState:
         with self.lock:
             current = self.last_result or self.last_resolve_error
             result = asdict(current) if current else None
+            merged_logs = sorted(
+                self.event_logs[-40:] + self.http_logs[-20:],
+                key=lambda item: item["seq"],
+            )
             return {
                 "service_id": "oba-video-relay",
                 "protocol_version": 1,
@@ -197,15 +251,19 @@ class ProxyState:
                 "stream_generation": self.stream_generation,
                 "source_version": self.source_version,
                 "uptime_seconds": int(time.time() - self.started_at),
+                "bytes_per_sec": self.bytes_per_sec(),
+                "stream_started_at": self.stream_started_at,
                 "obs_url": f"http://127.0.0.1:{self.settings.port}/live",
                 "lan_urls": get_lan_urls(self.settings.port),
-                "logs": list(self.logs[-30:]),
+                "logs": merged_logs,
             }
 
     def start_stream(self) -> None:
         with self.lock:
             self.stream_enabled = True
             self.stream_generation += 1
+            self.stream_started_at = time.time()
+            self._byte_buckets.clear()
             self.last_result = None
             self.last_resolve_error = None
             self.allowed_hls_urls.clear()
@@ -215,6 +273,8 @@ class ProxyState:
         with self.lock:
             self.stream_enabled = False
             self.stream_generation += 1
+            self.stream_started_at = None
+            self._byte_buckets.clear()
         self.log("info", "代理输出已停止，当前 OBS 连接将断开。")
 
     def current_generation(self) -> int:
@@ -386,8 +446,10 @@ MAX_RESOLVER_COMPLETED = 64
 MAX_LIVE_CLIENTS = 4
 MAX_HLS_REQUESTS = 32
 MAX_API_BODY_BYTES = 64 * 1024
+PREVIEW_TIMEOUT = 6.0
 LIVE_CLIENTS = threading.BoundedSemaphore(MAX_LIVE_CLIENTS)
 HLS_REQUESTS = threading.BoundedSemaphore(MAX_HLS_REQUESTS)
+PREVIEW_SEMAPHORE = threading.BoundedSemaphore(1)
 
 
 def get_lan_urls(port: int) -> list[str]:
@@ -687,6 +749,7 @@ def choose_stream(stream_info: dict[str, Any], output_mode: str, platform: str =
         hevc=hevc,
         output_mode=mode,
         error="" if selected_url else "没有解析到可播放的上游直播地址。",
+        error_code="" if selected_url else "no_stream",
         resolved_at=time.time(),
     )
 
@@ -996,9 +1059,39 @@ PLATFORM_RESOLVERS = (
 )
 
 
+def classify_resolve_error(exc: Exception) -> str:
+    text = f"{type(exc).__name__} {exc}".lower()
+    if any(
+        token in text
+        for token in (
+            "proxy",
+            "timeout",
+            "timed out",
+            "connection",
+            "connect",
+            "ssl",
+            "eof",
+            "name resolution",
+            "max retries",
+        )
+    ):
+        return "proxy_required"
+    if any(
+        token in text
+        for token in ("401", "403", "cookie", "login", "登录", "风控", "verify", "验证码", "captcha")
+    ):
+        return "auth_required"
+    return "resolve_failed"
+
+
 async def resolve_platform_stream_async(settings: ProxySettings) -> ResolveResult:
     if not settings.room_url:
-        return ResolveResult(ok=False, error="请先填写直播间链接。", resolved_at=time.time())
+        return ResolveResult(
+            ok=False,
+            error="请先填写直播间链接。",
+            error_code="empty_url",
+            resolved_at=time.time(),
+        )
 
     direct_info = direct_source_info(settings.room_url)
     if direct_info:
@@ -1009,6 +1102,7 @@ async def resolve_platform_stream_async(settings: ProxySettings) -> ResolveResul
         return ResolveResult(
             ok=False,
             error="暂未识别该直播平台；请确认 DouyinLiveRecorder 是否支持这个链接格式。",
+            error_code="unsupported_url",
             resolved_at=time.time(),
         )
 
@@ -1025,6 +1119,7 @@ async def resolve_platform_stream_async(settings: ProxySettings) -> ResolveResul
                 anchor_name=(stream_info or {}).get("anchor_name", ""),
                 output_mode=settings.output_mode,
                 error="直播间未开播、解析失败，或 Cookie 可能已过期。",
+                error_code="offline",
                 resolved_at=time.time(),
             )
         return choose_stream(stream_info, settings.output_mode, platform_resolver.name)
@@ -1034,6 +1129,7 @@ async def resolve_platform_stream_async(settings: ProxySettings) -> ResolveResul
             output_mode=settings.output_mode,
             platform=platform_resolver.name,
             error=f"{platform_resolver.name}解析失败：Cookie 可能已过期、需要代理/登录，或触发了平台风控。详情：{exc}",
+            error_code=classify_resolve_error(exc),
             resolved_at=time.time(),
         )
 
@@ -1276,9 +1372,50 @@ def strip_flv_header(chunk: bytes) -> bytes:
     return chunk
 
 
+PLATFORM_REFERERS = (
+    ("douyin.com", "https://live.douyin.com/"),
+    ("kuaishou.com", "https://live.kuaishou.com/"),
+    ("huya.com", "https://www.huya.com/"),
+    ("douyu.com", "https://www.douyu.com/"),
+    ("bilibili.com", "https://live.bilibili.com/"),
+    ("xiaohongshu.com", "https://www.xiaohongshu.com/"),
+    ("xhslink.com", "https://www.xiaohongshu.com/"),
+    ("twitch.tv", "https://www.twitch.tv/"),
+    ("youtube.com", "https://www.youtube.com/"),
+    ("youtu.be", "https://www.youtube.com/"),
+)
+
+
+def normalize_proxy_url(upstream_proxy: str) -> str:
+    value = (upstream_proxy or "").strip()
+    if not value:
+        return ""
+    if "://" not in value:
+        return f"http://{value}"
+    return value
+
+
+def ffmpeg_referer_headers(room_url: str) -> str:
+    lower_url = (room_url or "").lower()
+    referer = ""
+    for domain, target in PLATFORM_REFERERS:
+        if domain in lower_url:
+            referer = target
+            break
+    if not referer and room_url:
+        parsed = urlparse(room_url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            referer = f"{parsed.scheme}://{parsed.netloc}/"
+    if not referer:
+        referer = "https://live.bilibili.com/"
+    parsed_ref = urlparse(referer)
+    origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+    return f"Referer: {referer}\r\nOrigin: {origin}\r\n"
+
+
 def get_ffmpeg_command(input_url: str, settings: ProxySettings) -> list[str]:
     ffmpeg = find_ffmpeg()
-    return [
+    command = [
         ffmpeg,
         "-hide_banner",
         "-loglevel",
@@ -1294,7 +1431,12 @@ def get_ffmpeg_command(input_url: str, settings: ProxySettings) -> list[str]:
         "-user_agent",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36",
         "-headers",
-        "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+        ffmpeg_referer_headers(settings.room_url),
+    ]
+    proxy_url = normalize_proxy_url(settings.upstream_proxy)
+    if proxy_url:
+        command.extend(["-http_proxy", proxy_url])
+    command.extend([
         "-i",
         input_url,
         "-sn",
@@ -1310,7 +1452,78 @@ def get_ffmpeg_command(input_url: str, settings: ProxySettings) -> list[str]:
         "-f",
         "flv",
         "pipe:1",
+    ])
+    return command
+
+
+def capture_preview_frame(input_url: str, settings: ProxySettings) -> dict[str, Any]:
+    ffmpeg = find_ffmpeg()
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-rw_timeout",
+        "5000000",
+        "-user_agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36",
+        "-headers",
+        ffmpeg_referer_headers(settings.room_url),
     ]
+    proxy_url = normalize_proxy_url(settings.upstream_proxy)
+    if proxy_url:
+        command.extend(["-http_proxy", proxy_url])
+    command.extend([
+        "-i",
+        input_url,
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=480:-2",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-q:v",
+        "6",
+        "pipe:1",
+    ])
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if sys.platform.startswith("win"):
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 0
+        kwargs["startupinfo"] = startupinfo
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    process = cast("subprocess.Popen[bytes]", subprocess.Popen(command, **kwargs))
+    try:
+        stdout_data, stderr_data = process.communicate(timeout=PREVIEW_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        terminate_process(process)
+        return {"ok": False, "error": "画面抓取超时，请确认上游流是否正常输出。"}
+    if not stdout_data:
+        return {"ok": False, "error": "未能从当前直播流解码出画面帧。"}
+    stderr_text = stderr_data.decode("utf-8", errors="ignore")
+    width: int | None = None
+    height: int | None = None
+    match = re.search(r"Stream #.*Video:.*?(\d{2,5})x(\d{2,5})", stderr_text)
+    if match:
+        width = int(match.group(1))
+        height = int(match.group(2))
+    has_audio = bool(re.search(r"Stream #.*Audio:", stderr_text))
+    encoded = base64.b64encode(stdout_data).decode("ascii")
+    result: dict[str, Any] = {
+        "ok": True,
+        "image_data_url": f"data:image/jpeg;base64,{encoded}",
+        "has_audio": has_audio,
+    }
+    if width is not None and height is not None:
+        result["width"] = width
+        result["height"] = height
+    return result
 
 
 def find_ffmpeg() -> str:
@@ -1460,9 +1673,9 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
     server_version = "VideoBoxLocalProxy/1.0"
 
     def log_message(self, format: str, *args: Any) -> None:
-        if args and isinstance(args[0], str) and args[0].startswith("GET /api/status"):
+        if args and isinstance(args[0], str) and args[0].startswith(("GET /api/status", "GET /api/preview")):
             return
-        STATE.log("http", format % args)
+        STATE.log("http", format % args, category="http")
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -1485,6 +1698,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                 )
                 return
             self.handle_status(parsed)
+        elif parsed.path == "/api/preview":
+            self.handle_preview()
         elif parsed.path == "/hls/playlist":
             self.handle_hls_proxy(parsed, playlist=True)
         elif parsed.path == "/hls/segment":
@@ -1508,6 +1723,26 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if query.get("resolve", ["0"])[0] == "1":
             resolve_douyin_stream(STATE.settings, force=True)
         self.send_json(STATE.snapshot())
+
+    def handle_preview(self) -> None:
+        if not self.require_local_control():
+            return
+        if not STATE.stream_enabled:
+            self.send_json({"ok": False, "error": "转播输出已停止。"})
+            return
+        if not PREVIEW_SEMAPHORE.acquire(blocking=False):
+            self.send_json({"ok": False, "error": "正在抓取画面，请稍候。"})
+            return
+        try:
+            with STATE.lock:
+                result = STATE.last_result
+                settings = ProxySettings(**asdict(STATE.settings))
+            if not result or not result.ok or not result.selected_url:
+                self.send_json({"ok": False, "error": "暂无可预览的直播流。"})
+                return
+            self.send_json(capture_preview_frame(result.selected_url, settings))
+        finally:
+            PREVIEW_SEMAPHORE.release()
 
     def handle_settings(self) -> None:
         if not self.require_local_control():
@@ -1546,6 +1781,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             STATE.update_settings(settings)
             if data.get("enable_stream"):
                 STATE.stream_enabled = True
+                if STATE.stream_started_at is None:
+                    STATE.stream_started_at = time.time()
             save_settings(settings)
         STATE.log("info", "配置已保存。")
         if data.get("resolve"):
@@ -1795,6 +2032,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                     if chunk:
                         self.wfile.write(chunk)
                         self.wfile.flush()
+                        STATE.record_bytes(len(chunk))
         except (BrokenPipeError, ConnectionResetError):
             return
         except (requests.RequestException, OSError) as exc:
@@ -1840,6 +2078,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                         self.wfile.write(chunk)
                         self.wfile.flush()
                         STATE.touch_client(client_id)
+                        STATE.record_bytes(len(chunk))
                 # EOF marks this stream stale.  The next OBS reconnect will
                 # resolve under the shared retry policy rather than concatenate.
                 STATE.invalidate_result(
@@ -1892,6 +2131,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(first_chunk)
             self.wfile.flush()
             STATE.touch_client(client_id)
+            STATE.record_bytes(len(first_chunk))
             last_output_at = time.monotonic()
             while STATE.should_continue_stream(generation):
                 latest_version, latest_result = STATE.current_source()
@@ -1925,6 +2165,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 STATE.touch_client(client_id)
+                STATE.record_bytes(len(chunk))
                 last_output_at = time.monotonic()
             if STATE.should_continue_stream(generation):
                 STATE.invalidate_result(
@@ -2333,6 +2574,7 @@ INDEX_HTML = r"""<!doctype html>
           <label for="quality">清晰度</label>
           <select id="quality">
             <option value="OD">原画</option>
+            <option value="BD">蓝光</option>
             <option value="UHD">超清</option>
             <option value="HD">高清</option>
             <option value="SD">标清</option>
@@ -2400,6 +2642,7 @@ INDEX_HTML = r"""<!doctype html>
     const $ = (id) => document.getElementById(id);
     let formDirty = false;
     let formHydrated = false;
+    let cookieTouched = false;
     let shuttingDown = false;
     const editableIds = ['roomUrl', 'outputMode', 'quality', 'cookie', 'proxy', 'preset'];
     function fmtTime(ts) { return new Date(ts * 1000).toLocaleTimeString(); }
@@ -2439,12 +2682,17 @@ INDEX_HTML = r"""<!doctype html>
       $('logs').appendChild(line);
     }
     function hydrateForm(settings, force=false) {
+      $('cookie').placeholder = settings.cookie ? '已配置 Cookie；留空不会覆盖' : '需要登录态的平台可在此填写 Cookie';
       if (!force && (formDirty || formHydrated)) return;
       $('roomUrl').value = settings.room_url || '';
       $('outputMode').value = settings.output_mode || 'auto';
       $('quality').value = settings.quality || 'OD';
       $('proxy').value = settings.upstream_proxy || '';
       $('preset').value = settings.transcode_preset || 'veryfast';
+      if (force) {
+        $('cookie').value = '';
+        cookieTouched = false;
+      }
       formHydrated = true;
       formDirty = false;
     }
@@ -2488,15 +2736,18 @@ INDEX_HTML = r"""<!doctype html>
       renderLogs(data.logs || []);
     }
     function formPayload(resolve=true) {
-      return {
+      const payload = {
         room_url: $('roomUrl').value.trim(),
         output_mode: $('outputMode').value,
         quality: $('quality').value,
-        cookie: $('cookie').value,
         upstream_proxy: $('proxy').value.trim(),
         transcode_preset: $('preset').value.trim(),
         resolve
       };
+      if (cookieTouched) {
+        payload.cookie = $('cookie').value;
+      }
+      return payload;
     }
     async function applySettings(resolve=true) {
       const payload = {
@@ -2509,6 +2760,7 @@ INDEX_HTML = r"""<!doctype html>
         body: JSON.stringify(payload)
       });
       formDirty = false;
+      cookieTouched = false;
       await status(false, true);
     }
     async function play() {
@@ -2531,7 +2783,10 @@ INDEX_HTML = r"""<!doctype html>
       $('runtimeState').className = 'pill bad';
       appendLog('后台服务正在退出。');
     }
-    editableIds.forEach(id => $(id).addEventListener('input', () => { formDirty = true; }));
+    editableIds.forEach(id => $(id).addEventListener('input', () => {
+      formDirty = true;
+      if (id === 'cookie') cookieTouched = true;
+    }));
     $('playBtn').addEventListener('click', play);
     $('shutdownBtn').addEventListener('click', shutdownServer);
     $('copyBtn').addEventListener('click', () => navigator.clipboard.writeText($('obsUrl').textContent));

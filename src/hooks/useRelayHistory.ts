@@ -5,34 +5,51 @@ import { STORAGE_KEYS } from '@/utils/storage'
 export interface RelayHistoryItem {
   url: string
   label?: string
+  alias?: string
+  platform?: string
+  pinned?: boolean
   lastUsedAt: number
 }
 
 interface RelayHistoryStore {
   urls: RelayHistoryItem[]
-  addUrl: (url: string, label?: string) => void
+  addUrl: (url: string, label?: string, platform?: string) => void
   removeUrl: (url: string) => void
+  togglePin: (url: string) => void
+  setAlias: (url: string, alias: string) => void
 }
 
 const MAX_RELAY_HISTORY = 20
+
+function sortHistory(items: RelayHistoryItem[]) {
+  return [...items].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+    if (pinDiff !== 0) return pinDiff
+    return b.lastUsedAt - a.lastUsedAt
+  })
+}
 
 export const useRelayHistory = create<RelayHistoryStore>()(
   persist(
     set => ({
       urls: [],
-      addUrl: (url, label) => {
+      addUrl: (url, label, platform) => {
         const trimmedUrl = url.trim()
         if (!trimmedUrl) return
 
         set(state => {
+          const existing = state.urls.find(item => item.url === trimmedUrl)
           const nextItem: RelayHistoryItem = {
             url: trimmedUrl,
-            label: label?.trim() || undefined,
+            label: label?.trim() || existing?.label,
+            alias: existing?.alias,
+            platform: platform?.trim() || existing?.platform,
+            pinned: existing?.pinned,
             lastUsedAt: Date.now(),
           }
-          const dedupedUrls = state.urls.filter(item => item.url !== trimmedUrl)
+          const rest = state.urls.filter(item => item.url !== trimmedUrl)
           return {
-            urls: [nextItem, ...dedupedUrls].slice(0, MAX_RELAY_HISTORY),
+            urls: sortHistory([nextItem, ...rest]).slice(0, MAX_RELAY_HISTORY),
           }
         })
       },
@@ -41,6 +58,27 @@ export const useRelayHistory = create<RelayHistoryStore>()(
         if (!trimmedUrl) return
         set(state => ({
           urls: state.urls.filter(item => item.url !== trimmedUrl),
+        }))
+      },
+      togglePin: url => {
+        const trimmedUrl = url.trim()
+        if (!trimmedUrl) return
+        set(state => ({
+          urls: sortHistory(
+            state.urls.map(item =>
+              item.url === trimmedUrl ? { ...item, pinned: !item.pinned } : item,
+            ),
+          ),
+        }))
+      },
+      setAlias: (url, alias) => {
+        const trimmedUrl = url.trim()
+        if (!trimmedUrl) return
+        const trimmedAlias = alias.trim()
+        set(state => ({
+          urls: state.urls.map(item =>
+            item.url === trimmedUrl ? { ...item, alias: trimmedAlias || undefined } : item,
+          ),
         }))
       },
     }),

@@ -215,7 +215,7 @@ async function assertCompactRelayViewport(width, height, variant = '') {
   const required = [
     page.getByRole('heading', { name: '转播', exact: true }),
     page.locator('#relay-room-url'),
-    page.getByRole('button', { name: '保存并开始转播', exact: true }),
+    page.getByTestId('relay-primary-action'),
     page.getByText('OBS 固定地址', { exact: true }),
     page.getByTestId('relay-status'),
     page.getByTestId('relay-logs'),
@@ -275,8 +275,8 @@ async function maintenance() {
 async function save(source, output = '自动') {
   await page.locator('#relay-room-url').fill(source)
   await page.getByRole('combobox', { name: '输出模式', exact: true }).click()
-  await page.getByRole('option', { name: output, exact: true }).click()
-  await page.getByRole('button', { name: '保存并开始转播', exact: true }).click()
+  await page.getByRole('option', { name: new RegExp(`^${output}`) }).click()
+  await page.getByTestId('relay-primary-action').click()
   await eventually(
     async () => {
       const data = await status()
@@ -286,8 +286,7 @@ async function save(source, output = '自动') {
     45000,
   )
   await eventually(
-    async () =>
-      !(await page.getByRole('button', { name: '保存并开始转播', exact: true }).isDisabled()),
+    async () => !(await page.getByTestId('relay-primary-action').isDisabled()),
     'save action stayed busy',
   )
 }
@@ -558,7 +557,8 @@ try {
 
   await step('initial idle state and isolated profile', async () => {
     profile = await launch()
-    await page.getByText(/服务(?:尚)?未启动。点击主按钮后会自动启动本地转播服务。/).waitFor()
+    await page.getByTestId('relay-status').getByText('服务未启动', { exact: true }).waitFor()
+    assert.equal(await page.getByTestId('relay-primary-action').textContent(), '开始转播')
     assert.equal(await page.locator('#relay-room-url').inputValue(), '')
   })
   await step('compact relay layout keeps primary controls in the first screen', async () => {
@@ -571,6 +571,10 @@ try {
     }
     await page.evaluate(() => document.documentElement.classList.add('dark'))
     try {
+      const headerBg = await page.evaluate(
+        () => getComputedStyle(document.querySelector('header')).backgroundColor,
+      )
+      assert.notEqual(headerBg, 'rgb(255, 255, 255)', 'dark mode header remained solid white')
       await assertCompactRelayViewport(1280, 800, '-dark')
     } finally {
       await page.evaluate(() => document.documentElement.classList.remove('dark'))
@@ -685,6 +689,18 @@ try {
       'utf8',
     )
     assert.ok(ini.includes(`${source}/live.flv`))
+    assert.equal(await page.getByTestId('relay-primary-action').textContent(), '重新解析')
+    await page.locator('#relay-room-url').fill(`${source}/edited.flv`)
+    assert.equal(await page.getByTestId('relay-primary-action').textContent(), '应用并切换')
+    await page.getByRole('button', { name: '还原', exact: true }).click()
+    assert.equal(await page.locator('#relay-room-url').inputValue(), `${source}/live.flv`)
+    await page.getByRole('button', { name: '预览画面', exact: true }).click()
+    const previewImg = page.locator('img[alt="当前转播画面快照"]')
+    await previewImg.waitFor({ state: 'visible' })
+    const previewSrc = await previewImg.getAttribute('src')
+    assert.ok(previewSrc?.startsWith('data:image/jpeg;base64,'), 'missing preview JPEG data URL')
+    await page.getByText('含音频轨', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
   })
   await step(
     'collapsed relay logs retain polling output, restore auto-scroll, and stay cleared',
@@ -696,6 +712,8 @@ try {
         async () => /[1-9]\d* 条记录/.test((await relayLogs.textContent()) || ''),
         'relay logs did not retain output while collapsed',
       )
+      const summaryText = (await relayLogs.textContent()) || ''
+      assert.doesNotMatch(summaryText, /POST \/api\/settings HTTP/)
       await toggle.click()
       await expectAttribute(toggle, 'aria-expanded', 'true')
       const content = page.getByTestId('relay-log-content')
@@ -758,7 +776,7 @@ try {
       .find(value => value?.family === 'IPv4' && !value.internal)
     assert.ok(adapter, 'a non-loopback adapter is required to validate LAN access')
     const lanBase = `http://${adapter.address}:5000`
-    for (const route of ['/', '/api/status', '/api/status?resolve=1']) {
+    for (const route of ['/', '/api/status', '/api/status?resolve=1', '/api/preview']) {
       const response = await fetch(`${lanBase}${route}`, { signal: AbortSignal.timeout(3000) })
       assert.equal(response.status, 403)
     }
@@ -829,8 +847,7 @@ try {
     await page.getByRole('button', { name: '关闭后台服务', exact: true }).click()
     await assertStopped()
     await eventually(
-      async () =>
-        !(await page.getByRole('button', { name: '保存并开始转播', exact: true }).isDisabled()),
+      async () => !(await page.getByTestId('relay-primary-action').isDisabled()),
       'shutdown stayed busy',
     )
     await save(`${source}/live.flv`, '转码为 FLV')

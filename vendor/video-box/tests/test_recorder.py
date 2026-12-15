@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import local_proxy.server as server_module
@@ -111,6 +112,42 @@ class _ContinuousFlvHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
+
+
+def _build_mp4_file(ffmpeg: str, target: Path, duration_sec: int = 2) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size=160x90:rate=10:duration={duration_sec}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={duration_sec}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-f",
+            "mp4",
+            str(target),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+    return target
 
 
 class RecorderInvariantTests(unittest.TestCase):
@@ -496,6 +533,184 @@ class RecorderInvariantTests(unittest.TestCase):
     async def _capture_cookie_async(settings: ProxySettings, out: list[str]) -> dict[str, object]:
         out.append(settings.cookie)
         return {"is_live": False, "anchor_name": "test"}
+
+    def test_directory_lifecycle_incremental_scan_and_offline_safety(self) -> None:
+        external_dir = self._data_dir / "external_vault"
+        nested_dir = external_dir / "抖音直播" / "主播小王"
+        sample_a = _build_mp4_file(self.ffmpeg, nested_dir / "clip_a.mp4", duration_sec=2)
+
+        assets = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        with self.assertRaises(ValueError):
+            assets.add_directory(str(self._data_dir / "recordings"))
+
+        add_res = assets.add_directory(str(external_dir), name="外置素材盘", auto_scan=True)
+        dir_id = add_res["directory"]["id"]
+        self.assertEqual(1, add_res["scan"]["added"])
+        self.assertEqual("外置素材盘", add_res["directory"]["name"])
+
+        with self.assertRaises(ValueError):
+            assets.add_directory(str(nested_dir))
+
+        rescan_unchanged = assets.scan_directories(directory_id=dir_id)
+        self.assertEqual(0, rescan_unchanged["scan"]["added"])
+        self.assertEqual(0, rescan_unchanged["scan"]["updated"])
+        self.assertEqual(1, rescan_unchanged["scan"]["unchanged"])
+
+        _build_mp4_file(self.ffmpeg, external_dir / "clip_b.mp4", duration_sec=1)
+        rescan_added = assets.scan_directories(directory_id=dir_id)
+        self.assertEqual(1, rescan_added["scan"]["added"])
+        self.assertEqual(1, rescan_added["scan"]["unchanged"])
+
+        renamed_dir = assets.update_directory(dir_id, name="主归档盘")
+        self.assertEqual("主归档盘", renamed_dir["directory"]["name"])
+
+        # Offline directory must not be pruned when temporarily unreachable
+        offline_dir = self._data_dir / "usb_drive"
+        offline_clip = _build_mp4_file(self.ffmpeg, offline_dir / "usb.mp4", duration_sec=1)
+        usb_id = assets.add_directory(str(offline_dir), name="移动硬盘")["directory"]["id"]
+        offline_clip.unlink()
+        offline_dir.rmdir()
+        offline_scan = assets.scan_directories(directory_id=usb_id)
+        self.assertEqual(1, offline_scan["scan"]["offline_directories"])
+        self.assertEqual(0, offline_scan["scan"]["removed"])
+        listed_usb = assets.list_assets(directory_id=usb_id)
+        self.assertEqual(1, len(listed_usb))
+
+        # Removing directory drops index records only and preserves disk files
+        assets.remove_directory(dir_id)
+        self.assertTrue(sample_a.is_file())
+        self.assertEqual(0, len(assets.list_assets(directory_id=dir_id)))
+
+        with self.assertRaises(ValueError):
+            assets.remove_directory("default")
+
+    def test_max_concurrent_tasks_clamps_up_to_64(self) -> None:
+        cookies = PlatformCookieStore(self._data_dir / "config")
+        assets = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        manager = RecorderManager(
+            self._data_dir,
+            assets,
+            cookies,
+            lambda _u, _q, _c, _p: None,
+            lambda: self.ffmpeg,
+            lambda _u: "自定义直播源",
+        )
+        snap64 = manager.update_settings({"max_concurrent_tasks": 64})
+        self.assertEqual(64, snap64["settings"]["max_concurrent_tasks"])
+        snap_high = manager.update_settings({"max_concurrent_tasks": 99})
+        self.assertEqual(64, snap_high["settings"]["max_concurrent_tasks"])
+        snap_low = manager.update_settings({"max_concurrent_tasks": 0})
+        self.assertEqual(1, snap_low["settings"]["max_concurrent_tasks"])
+
+    def test_subfolder_move_rename_import_thumb_prune_and_busy_guards(self) -> None:
+        proxy_srv, proxy_base = _start_server()
+        try:
+            default_save = self._data_dir / "recordings"
+            default_save.mkdir(parents=True, exist_ok=True)
+            external_src = self._data_dir / "desktop_drop" / "intro.mp4"
+            _build_mp4_file(self.ffmpeg, external_src, duration_sec=2)
+
+            sub_res = _post_json(
+                f"{proxy_base}/api/recorder/folders/create",
+                {"parent_path": str(default_save), "name": "高光合集"},
+            )
+            sub_path = Path(sub_res["folder_path"])
+            self.assertTrue(sub_path.is_dir())
+
+            imp_res = _post_json(
+                f"{proxy_base}/api/recorder/assets/import",
+                {"files": [str(external_src)], "target_dir": str(sub_path)},
+            )
+            self.assertEqual(1, len(imp_res["imported"]))
+            imported = imp_res["imported"][0]
+            imported_path = Path(imported["file_path"])
+            self.assertEqual(sub_path.resolve(), imported_path.parent.resolve())
+            self.assertEqual("imported", imported["source"])
+
+            # Tagging + facet + sort query
+            _post_json(
+                f"{proxy_base}/api/recorder/assets/batch-update",
+                {"ids": [imported["id"]], "starred": True, "add_tags": ["切片", "精选"]},
+            )
+            query = urlencode({"folder_path": str(sub_path), "tag": "切片", "sort": "size_desc"})
+            listed = _get_json(f"{proxy_base}/api/recorder/assets?{query}")
+            self.assertEqual(1, len(listed["assets"]))
+            self.assertIn("精选", listed["all_tags"])
+
+            # Rename asset file + companion srt
+            old_srt = imported_path.with_suffix(".srt")
+            old_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nmark\n\n", encoding="utf-8")
+            server_module.ASSET_STORE._assets[imported["id"]].subtitle_path = str(old_srt)
+            renamed_asset = _post_json(
+                f"{proxy_base}/api/recorder/assets/rename",
+                {"id": imported["id"], "new_name": "开场白.mp4", "sync_title": True},
+            )["asset"]
+            renamed_path = Path(renamed_asset["file_path"])
+            self.assertEqual("开场白.mp4", renamed_path.name)
+            self.assertTrue(renamed_path.is_file())
+            self.assertTrue(renamed_path.with_suffix(".srt").is_file())
+
+            # Capture thumbnail at timestamp
+            thumb_updated = _post_json(
+                f"{proxy_base}/api/recorder/assets/thumbnail",
+                {"id": imported["id"], "seek_sec": 0.8},
+            )["asset"]
+            self.assertTrue(thumb_updated["has_thumb"])
+            self.assertIn("?v=", thumb_updated["thumb_url"])
+
+            # Rename subfolder rewrites indexed paths
+            renamed_folder = _post_json(
+                f"{proxy_base}/api/recorder/folders/rename",
+                {"folder_path": str(sub_path), "new_name": "精选切片"},
+            )
+            new_sub_path = Path(renamed_folder["new_path"])
+            self.assertEqual(1, renamed_folder["updated_assets"])
+            self.assertTrue((new_sub_path / "开场白.mp4").is_file())
+
+            # Busy asset blocks subfolder delete dry_run with 409
+            server_module.ASSET_STORE._ref_counts[imported["id"]] = 1
+            try:
+                busy_req = Request(
+                    f"{proxy_base}/api/recorder/folders/delete",
+                    data=json.dumps({"folder_path": str(new_sub_path), "dry_run": True}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(HTTPError) as busy_err:
+                    urlopen(busy_req, timeout=5)
+                self.assertEqual(HTTPStatus.CONFLICT, busy_err.exception.status)
+                busy_err.exception.close()
+            finally:
+                server_module.ASSET_STORE._ref_counts.pop(imported["id"], None)
+
+            # Move asset back to root, test filename collision auto-suffix, then prune missing
+            _build_mp4_file(self.ffmpeg, default_save / "开场白.mp4", duration_sec=1)
+            moved_res = _post_json(
+                f"{proxy_base}/api/recorder/assets/move",
+                {"ids": [imported["id"]], "target_dir": str(default_save)},
+            )
+            self.assertEqual(1, len(moved_res["moved"]))
+            moved_path = Path(moved_res["moved"][0]["file_path"])
+            self.assertEqual(default_save.resolve(), moved_path.parent.resolve())
+            self.assertEqual("开场白_1.mp4", moved_path.name)
+
+            # Delete subfolder safely
+            del_sub = _post_json(
+                f"{proxy_base}/api/recorder/folders/delete",
+                {"folder_path": str(new_sub_path), "dry_run": False, "mode": "permanent"},
+            )
+            self.assertTrue(del_sub["ok"])
+            self.assertFalse(new_sub_path.exists())
+
+            # Missing file detection + reprobe + prune-missing
+            moved_path.unlink()
+            missing_list = _get_json(f"{proxy_base}/api/recorder/assets?missing=true")
+            self.assertEqual(1, len(missing_list["assets"]))
+            pruned = _post_json(f"{proxy_base}/api/recorder/assets/prune-missing", {})
+            self.assertEqual(1, pruned["removed"])
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
 
 
 if __name__ == "__main__":

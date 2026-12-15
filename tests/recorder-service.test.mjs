@@ -104,6 +104,7 @@ function loadServices({
   const notifications = []
   const trashed = []
   const revealed = []
+  const opened = []
   const existingSet = new Set(existsPaths)
 
   class NotificationMock {
@@ -131,14 +132,17 @@ function loadServices({
     Notification: NotificationMock,
     shell: {
       openExternal: async () => {},
-      openPath: async () => '',
+      openPath: async target => {
+        opened.push(target)
+        return ''
+      },
       showItemInFolder: target => {
         revealed.push(target)
         showInFolderImpl(target)
       },
       trashItem: async target => {
-        trashed.push(target)
         await trashImpl(target)
+        trashed.push(target)
       },
     },
   }
@@ -204,6 +208,7 @@ function loadServices({
     exports: recorderModule.exports,
     require: id => {
       if (id === 'node:fs') return fsMock
+      if (id === 'node:path') return path
       if (id === 'electron') return electron
       if (id === './VideoRelayService') return relayModule.exports
       throw new Error(`Unexpected recorder import: ${id}`)
@@ -222,6 +227,7 @@ function loadServices({
     notifications,
     trashed,
     revealed,
+    opened,
   }
 }
 
@@ -396,4 +402,112 @@ test('status(false) stays passive while status(true) auto-starts sidecar', async
   assert.equal(startCalls, 1)
   assert.equal(active.serviceRunning, true)
   assert.equal(active.data?.settings.format, 'ts')
+})
+
+test('deleteSubfolder respects busy dry-run 409, preserves index on OS trash error, and commits on success', async () => {
+  const folder = 'D:\\recordings\\AnchorA'
+  let busy = true
+  let failTrash = false
+  const deletePayloads = []
+
+  const h = loadServices({
+    existsPaths: [folder],
+    trashImpl: async () => {
+      if (failTrash) throw new Error('EACCES locked in Explorer')
+    },
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/folders/delete')) {
+        const body = JSON.parse(options.body || '{}')
+        deletePayloads.push(body)
+        if (body.dry_run && busy) {
+          return jsonResponse(
+            { error: '文件夹内有正在录制或后处理的素材，暂无法删除。' },
+            false,
+            409,
+          )
+        }
+        if (body.dry_run) {
+          return jsonResponse({ ok: true, folder_path: folder, affected_count: 2 })
+        }
+        return jsonResponse({ ok: true, folder_path: folder, removed_assets: 2, directories: [] })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+
+  const blocked = await recorder.deleteSubfolder(folder)
+  assert.equal(blocked.ok, false)
+  assert.equal(h.trashed.length, 0)
+
+  busy = false
+  failTrash = true
+  const osFailed = await recorder.deleteSubfolder(folder)
+  assert.equal(osFailed.ok, false)
+  assert.match(osFailed.error ?? '', /EACCES/)
+  assert.equal(
+    deletePayloads.some(p => p.dry_run === false),
+    false,
+  )
+
+  failTrash = false
+  const committed = await recorder.deleteSubfolder(folder)
+  assert.equal(committed.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.trashed)), [folder])
+  assert.equal(deletePayloads.at(-1)?.dry_run, false)
+  assert.equal(deletePayloads.at(-1)?.mode, 'record_only')
+})
+
+test('openDirectory allows only registered roots or subfolders and rejects outside paths', async () => {
+  const rootDir = 'D:\\recordings'
+  const subDir = 'D:\\recordings\\Douyin'
+  const outsideDir = 'C:\\Windows\\System32'
+  const h = loadServices({
+    existsPaths: [rootDir, subDir, outsideDir],
+    fetchImpl: async url => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/directories')) {
+        return jsonResponse({ ok: true, directories: [{ id: 'default', path: rootDir }] })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const rejected = await recorder.openDirectory(outsideDir)
+  assert.equal(rejected.ok, false)
+  assert.equal(h.opened.length, 0)
+
+  const ok = await recorder.openDirectory(subDir)
+  assert.equal(ok.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.opened)), [subDir])
+})
+
+test('batchDeleteAssets skips busy 409 items and reports partial success', async () => {
+  const a1 = 'D:\\recordings\\clip1.mp4'
+  const a2 = 'D:\\recordings\\clip2.mp4'
+  const h = loadServices({
+    existsPaths: [a1, a2],
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/assets/delete')) {
+        const body = JSON.parse(options.body || '{}')
+        if (body.id === 'busy-id') {
+          return jsonResponse({ error: '正在录制中' }, false, 409)
+        }
+        return jsonResponse({ ok: true, id: body.id, file_paths: [a2] })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const res = await recorder.batchDeleteAssets(['busy-id', 'ok-id'], true)
+  assert.equal(res.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(res.deletedIds)), ['ok-id'])
+  assert.equal(res.failed.length, 1)
+  assert.equal(res.failed[0].id, 'busy-id')
+  assert.deepEqual(JSON.parse(JSON.stringify(h.trashed)), [a2])
 })

@@ -5,13 +5,17 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import {
+  buildAssetBreadcrumbs,
+  buildFolderPickerNodes,
   deriveRecorderSummary,
   formatBitrate,
   formatBytes,
   formatDurationSec,
+  formatScanSummaryToast,
   formatTimecode,
   parseBatchRoomLines,
   parseTimecode,
+  summarizeAssets,
 } from '../src/pages/Recorder/recorderModel.ts'
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
@@ -66,6 +70,8 @@ function loadRecorderStore(invoke) {
               recorder: {
                 status: 'recorderStatus',
                 listAssets: 'recorderListAssets',
+                listDirectories: 'recorderListDirectories',
+                scanDirectories: 'recorderScanDirectories',
               },
             },
           },
@@ -231,4 +237,122 @@ test('useRecorderStore rejects stale polls started before a mutation', async () 
   await stalePoll
 
   assert.equal(useRecorderStore.getState().status.data.monitor_running, true)
+})
+
+test('asset breadcrumbs, folder picker nodes, scan toast, and store directory facets work cleanly', async () => {
+  const dirs = [
+    {
+      id: 'default',
+      name: '默认录制目录',
+      path: 'D:\\recordings',
+      is_default: true,
+      accessible: true,
+      asset_count: 3,
+      direct_count: 1,
+      missing_count: 0,
+      total_bytes: 1024,
+      created_at: 0,
+      last_scanned_at: 100,
+      subfolders: [
+        {
+          name: '抖音直播',
+          path: 'D:\\recordings\\抖音直播',
+          relative_path: '抖音直播',
+          depth: 1,
+          asset_count: 2,
+          direct_count: 1,
+          total_bytes: 512,
+        },
+        {
+          name: '主播甲',
+          path: 'D:\\recordings\\抖音直播\\主播甲',
+          relative_path: '抖音直播/主播甲',
+          depth: 2,
+          asset_count: 1,
+          direct_count: 1,
+          total_bytes: 256,
+        },
+      ],
+    },
+    {
+      id: 'ext1',
+      name: '离线移动盘',
+      path: 'E:\\archive',
+      is_default: false,
+      accessible: false,
+      asset_count: 1,
+      direct_count: 1,
+      missing_count: 0,
+      total_bytes: 2048,
+      created_at: 1,
+      last_scanned_at: 90,
+      subfolders: [],
+    },
+  ]
+
+  const crumbs = buildAssetBreadcrumbs(dirs, 'default', 'D:\\recordings\\抖音直播\\主播甲')
+  assert.deepEqual(
+    crumbs.map(c => c.label),
+    ['全部素材', '默认录制目录', '抖音直播', '主播甲'],
+  )
+  assert.equal(crumbs[2].folderPath, 'D:\\recordings\\抖音直播')
+
+  const nodes = buildFolderPickerNodes(dirs)
+  assert.equal(nodes.length, 3)
+  assert.equal(nodes[2].depth, 2)
+
+  assert.equal(
+    formatScanSummaryToast({
+      added: 2,
+      updated: 1,
+      removed: 0,
+      unchanged: 5,
+      corrupted: 0,
+      offline_directories: 1,
+      scanned_directories: 1,
+    }),
+    '刷新完成：新增 2，更新 1，1 个目录离线已跳过',
+  )
+
+  const summary = summarizeAssets([
+    { size_bytes: 1000, duration_sec: 12, file_exists: true },
+    { size_bytes: 500, duration_sec: 8, file_exists: false },
+  ])
+  assert.deepEqual(summary, { count: 2, totalBytes: 1500, totalDurationSec: 20, missingCount: 1 })
+
+  const { useRecorderStore } = loadRecorderStore(async channel => {
+    if (channel === 'recorderListDirectories') return { ok: true, directories: dirs }
+    if (channel === 'recorderListAssets') {
+      return {
+        ok: true,
+        assets: [],
+        all_tags: ['高光'],
+        all_platforms: ['抖音直播'],
+        total_bytes: 3072,
+        total_duration_sec: 45,
+        mediaBaseUrl: 'http://127.0.0.1:5000/',
+      }
+    }
+    if (channel === 'recorderScanDirectories') {
+      return {
+        ok: true,
+        scan: {
+          added: 1,
+          updated: 0,
+          removed: 0,
+          unchanged: 2,
+          corrupted: 0,
+          offline_directories: 0,
+          scanned_directories: 1,
+        },
+        directories: dirs,
+      }
+    }
+    return { ok: false }
+  })
+
+  const scan = await useRecorderStore.getState().scanDirectories()
+  assert.equal(scan?.added, 1)
+  assert.equal(useRecorderStore.getState().directories.length, 2)
+  assert.deepEqual(useRecorderStore.getState().assetFacets.tags, ['高光'])
 })

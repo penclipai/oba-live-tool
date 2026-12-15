@@ -154,6 +154,10 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.recorder.listAssets]: (filter?: RecorderAssetFilter) => Promise<{
     ok: boolean
     assets: MediaAsset[]
+    all_tags?: string[]
+    all_platforms?: string[]
+    total_bytes?: number
+    total_duration_sec?: number
     mediaBaseUrl: string
     error?: string
   }>
@@ -163,7 +167,7 @@ export interface IpcChannels {
   ) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
   [IPC_CHANNELS.tasks.recorder.batchUpdateAssets]: (
     ids: string[],
-    patch: { starred?: boolean; add_tags?: string[] },
+    patch: { starred?: boolean; add_tags?: string[]; remove_tags?: string[] },
   ) => Promise<{ ok: boolean; assets?: MediaAsset[]; error?: string }>
   [IPC_CHANNELS.tasks.recorder.trimAsset]: (payload: {
     id: string
@@ -185,6 +189,137 @@ export interface IpcChannels {
     id: string,
     trashFile?: boolean,
   ) => Promise<{ ok: boolean; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.batchDeleteAssets]: (
+    ids: string[],
+    trashFile?: boolean,
+  ) => Promise<{
+    ok: boolean
+    deletedIds: string[]
+    failed: Array<{ id: string; error: string }>
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.renameAsset]: (payload: {
+    id: string
+    new_name: string
+    sync_title?: boolean
+  }) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.moveAssets]: (payload: {
+    ids: string[]
+    target_dir: string
+  }) => Promise<{
+    ok: boolean
+    moved?: MediaAsset[]
+    skipped?: Array<{ id: string; reason: string }>
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.selectImportFiles]: () => Promise<{
+    ok: boolean
+    canceled?: boolean
+    paths?: string[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.importAssets]: (payload: {
+    files: string[]
+    target_dir?: string
+  }) => Promise<{
+    ok: boolean
+    imported?: MediaAsset[]
+    skipped?: number
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.regenerateThumbnail]: (payload: {
+    id: string
+    seek_sec?: number
+  }) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.reprobeAsset]: (
+    id: string,
+  ) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.pruneMissingAssets]: (directory_id?: string) => Promise<{
+    ok: boolean
+    removed?: number
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.listDirectories]: () => Promise<{
+    ok: boolean
+    directories: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.addDirectory]: (payload: {
+    path: string
+    name?: string
+    auto_scan?: boolean
+  }) => Promise<{
+    ok: boolean
+    directory?: AssetDirectoryInfo
+    directories?: AssetDirectoryInfo[]
+    scan?: AssetScanSummary | null
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.updateDirectory]: (
+    id: string,
+    name: string,
+  ) => Promise<{
+    ok: boolean
+    directory?: AssetDirectoryInfo
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.removeDirectory]: (id: string) => Promise<{
+    ok: boolean
+    id?: string
+    removed_assets?: number
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.scanDirectories]: (payload?: {
+    directory_id?: string
+    folder_path?: string
+    prune_missing?: boolean
+  }) => Promise<{
+    ok: boolean
+    scan?: AssetScanSummary
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.selectDirectory]: () => Promise<{
+    ok: boolean
+    canceled?: boolean
+    path?: string
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.openDirectory]: (
+    dirPath: string,
+  ) => Promise<{ ok: boolean; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.createSubfolder]: (payload: {
+    parent_path: string
+    name: string
+  }) => Promise<{
+    ok: boolean
+    folder_path?: string
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.renameSubfolder]: (payload: {
+    folder_path: string
+    new_name: string
+  }) => Promise<{
+    ok: boolean
+    old_path?: string
+    new_path?: string
+    updated_assets?: number
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.deleteSubfolder]: (folder_path: string) => Promise<{
+    ok: boolean
+    folder_path?: string
+    removed_assets?: number
+    directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
   [IPC_CHANNELS.tasks.recorder.getSubtitles]: (id: string) => Promise<{
     ok: boolean
     cues: SubtitleCue[]
@@ -435,6 +570,8 @@ export interface RecorderSnapshot {
   active_recordings: number
   active_post_processes: number
   asset_count: number
+  directory_count?: number
+  missing_asset_count?: number
   disk: RecorderDiskInfo
   settings: RecorderSettings
   shared_cookies: Record<string, boolean>
@@ -457,6 +594,56 @@ export interface RecorderServiceStatus {
 export type RecorderMutationResult<TExtra extends Record<string, unknown>> = RecorderServiceStatus &
   TExtra
 
+export interface AssetSubfolderNode {
+  name: string
+  path: string
+  relative_path: string
+  depth: number
+  asset_count: number
+  direct_count: number
+  total_bytes: number
+}
+
+export interface AssetDirectoryInfo {
+  id: string
+  name: string
+  path: string
+  is_default: boolean
+  accessible: boolean
+  asset_count: number
+  direct_count: number
+  missing_count: number
+  total_bytes: number
+  created_at: number
+  last_scanned_at: number
+  subfolders: AssetSubfolderNode[]
+}
+
+export interface AssetScanSummary {
+  added: number
+  updated: number
+  removed: number
+  unchanged: number
+  corrupted: number
+  offline_directories: number
+  scanned_directories: number
+}
+
+export type AssetSortKey =
+  | 'created_desc'
+  | 'created_asc'
+  | 'size_desc'
+  | 'size_asc'
+  | 'duration_desc'
+  | 'title_asc'
+
+export interface AssetListFacets {
+  tags: string[]
+  platforms: string[]
+  totalBytes: number
+  totalDurationSec: number
+}
+
 export interface MediaAsset {
   id: string
   room_id: string
@@ -472,6 +659,10 @@ export interface MediaAsset {
   has_subtitles: boolean
   media_url: string
   file_exists: boolean
+  directory_id: string
+  folder_path: string
+  relative_dir: string
+  file_name: string
   container: string
   codec: string
   width: number
@@ -486,16 +677,24 @@ export interface MediaAsset {
   note: string
   parent_asset_id: string
   clip_range: [number, number] | null
+  file_mtime_ns: number
+  source: 'recorded' | 'imported' | 'clip' | 'merged' | string
   created_at: number
   updated_at: number
 }
 
 export interface RecorderAssetFilter {
   room_id?: string
+  directory_id?: string
+  folder_path?: string
+  recursive?: boolean
   platform?: string
   container?: string
   starred?: boolean
   tag?: string
+  source?: string
+  missing?: boolean
+  sort?: AssetSortKey
   q?: string
 }
 

@@ -75,6 +75,78 @@ export function setupRecorderIpcHandlers() {
     return videoRecorderService.deleteAsset(id, trashFile)
   })
 
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.batchDeleteAssets, (_, ids, trashFile) => {
+    return videoRecorderService.batchDeleteAssets(ids, trashFile)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.renameAsset, (_, payload) => {
+    return videoRecorderService.renameAsset(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.moveAssets, (_, payload) => {
+    return videoRecorderService.moveAssets(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.selectImportFiles, () => {
+    return videoRecorderService.selectImportFiles()
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.importAssets, (_, payload) => {
+    return videoRecorderService.importAssets(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.regenerateThumbnail, (_, payload) => {
+    return videoRecorderService.regenerateThumbnail(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.reprobeAsset, (_, id) => {
+    return videoRecorderService.reprobeAsset(id)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.pruneMissingAssets, (_, directoryId) => {
+    return videoRecorderService.pruneMissingAssets(directoryId)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.listDirectories, () => {
+    return videoRecorderService.listDirectories()
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.addDirectory, (_, payload) => {
+    return videoRecorderService.addDirectory(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.updateDirectory, (_, id, name) => {
+    return videoRecorderService.updateDirectory(id, name)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.removeDirectory, (_, id) => {
+    return videoRecorderService.removeDirectory(id)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.scanDirectories, (_, payload) => {
+    return videoRecorderService.scanDirectories(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.selectDirectory, () => {
+    return videoRecorderService.selectDirectory()
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.openDirectory, (_, dirPath) => {
+    return videoRecorderService.openDirectory(dirPath)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.createSubfolder, (_, payload) => {
+    return videoRecorderService.createSubfolder(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.renameSubfolder, (_, payload) => {
+    return videoRecorderService.renameSubfolder(payload)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.deleteSubfolder, (_, folderPath) => {
+    return videoRecorderService.deleteSubfolder(folderPath)
+  })
+
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.getSubtitles, (_, id) => {
     return videoRecorderService.getSubtitles(id)
   })

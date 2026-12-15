@@ -51,9 +51,7 @@ The recorder screen supports operators who monitor multiple broadcast rooms,
 capture streams safely in TS, auto-remux losslessly to MP4 on completion, and
 manage or clip recorded media assets without switching apps.
 
-- Two sub-views inside `/recorder`: monitor watchlist and asset library,
-  with lossless Quick Trim, `.srt` Beijing-time seek cues, and batch segment
-  concatenation.
+- Two sub-views inside `/recorder`: monitor watchlist and a closed-loop disk-backed asset library supporting library roots (add, rename alias, refresh, remove index safely), subfolder CRUD, local media import, file rename/move, current-frame thumbnail capture, lossless Quick Trim, `.srt` Beijing-time seek cues, and batch segment concatenation.
 - Progressive disclosure via right slide-over `Sheet` drawers (per-room
   overrides, asset inspector/trimmer, and global settings including the shared
   per-platform Cookie pool shared with Relay).

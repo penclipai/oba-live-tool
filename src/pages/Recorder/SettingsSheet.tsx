@@ -482,20 +482,20 @@ export function SettingsSheet({
                     </div>
                     <div className="space-y-1.5">
                       <Label htmlFor="max-concurrent" className="text-xs">
-                        最大同时录制数（1 至 10）
+                        最大同时录制数（1 至 64）
                       </Label>
                       <Input
                         id="max-concurrent"
                         type="number"
                         min={1}
-                        max={10}
+                        max={64}
                         value={draft.max_concurrent_tasks}
                         onChange={e =>
                           setDraft({
                             ...draft,
                             max_concurrent_tasks: Math.max(
                               1,
-                              Math.min(10, Number.parseInt(e.target.value, 10) || 3),
+                              Math.min(64, Number.parseInt(e.target.value, 10) || 3),
                             ),
                           })
                         }

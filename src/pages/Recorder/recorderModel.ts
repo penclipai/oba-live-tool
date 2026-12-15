@@ -1,4 +1,8 @@
 import type {
+  AssetDirectoryInfo,
+  AssetScanSummary,
+  AssetSortKey,
+  MediaAsset,
   RecorderAddTaskInput,
   RecorderRoomState,
   RecorderRoomTask,
@@ -157,5 +161,121 @@ export function deriveRecorderSummary(status: RecorderServiceStatus | null): Rec
     diskLow: Boolean(disk?.disk_low),
     freeBytes,
     freeLabel: disk ? `剩余 ${formatBytes(freeBytes)}` : '待检测磁盘',
+  }
+}
+
+export const ASSET_SORT_OPTIONS: ReadonlyArray<{ value: AssetSortKey; label: string }> = [
+  { value: 'created_desc', label: '最新创建' },
+  { value: 'created_asc', label: '最早创建' },
+  { value: 'size_desc', label: '文件最大' },
+  { value: 'size_asc', label: '文件最小' },
+  { value: 'duration_desc', label: '时长最长' },
+  { value: 'title_asc', label: '名称排序' },
+]
+
+export interface AssetBreadcrumbItem {
+  label: string
+  directoryId?: string
+  folderPath?: string
+}
+
+export function buildAssetBreadcrumbs(
+  directories: AssetDirectoryInfo[],
+  directoryId?: string,
+  folderPath?: string,
+): AssetBreadcrumbItem[] {
+  const crumbs: AssetBreadcrumbItem[] = [{ label: '全部素材' }]
+  if (!directoryId && !folderPath) return crumbs
+
+  const targetDir =
+    directories.find(d => d.id === directoryId) ??
+    directories.find(d =>
+      folderPath ? d.subfolders.some(s => s.path === folderPath) || d.path === folderPath : false,
+    )
+  if (!targetDir) return crumbs
+
+  crumbs.push({ label: targetDir.name, directoryId: targetDir.id })
+  if (!folderPath || folderPath === targetDir.path) return crumbs
+
+  const matchedSub = targetDir.subfolders.find(s => s.path === folderPath)
+  if (!matchedSub) return crumbs
+
+  const segments = matchedSub.relative_path.split('/').filter(Boolean)
+  let accRel = ''
+  for (const seg of segments) {
+    accRel = accRel ? `${accRel}/${seg}` : seg
+    const node = targetDir.subfolders.find(s => s.relative_path === accRel)
+    crumbs.push({
+      label: seg,
+      directoryId: targetDir.id,
+      folderPath: node?.path ?? folderPath,
+    })
+  }
+  return crumbs
+}
+
+export interface FolderPickerNode {
+  path: string
+  label: string
+  depth: number
+  directoryId: string
+  isRoot: boolean
+  assetCount: number
+}
+
+export function buildFolderPickerNodes(directories: AssetDirectoryInfo[]): FolderPickerNode[] {
+  const nodes: FolderPickerNode[] = []
+  for (const dir of directories) {
+    if (!dir.accessible) continue
+    nodes.push({
+      path: dir.path,
+      label: dir.name,
+      depth: 0,
+      directoryId: dir.id,
+      isRoot: true,
+      assetCount: dir.direct_count,
+    })
+    for (const sub of dir.subfolders) {
+      nodes.push({
+        path: sub.path,
+        label: sub.name,
+        depth: sub.depth,
+        directoryId: dir.id,
+        isRoot: false,
+        assetCount: sub.direct_count,
+      })
+    }
+  }
+  return nodes
+}
+
+export function formatScanSummaryToast(scan: AssetScanSummary): string {
+  const parts: string[] = []
+  if (scan.added > 0) parts.push(`新增 ${scan.added}`)
+  if (scan.updated > 0) parts.push(`更新 ${scan.updated}`)
+  if (scan.removed > 0) parts.push(`清理失效 ${scan.removed}`)
+  if (scan.corrupted > 0) parts.push(`异常 ${scan.corrupted}`)
+  const head =
+    parts.length > 0 ? `刷新完成：${parts.join('，')}` : `目录已是最新（${scan.unchanged} 条素材）`
+  if (scan.offline_directories > 0) {
+    return `${head}，${scan.offline_directories} 个目录离线已跳过`
+  }
+  return head
+}
+
+export function summarizeAssets(assets: MediaAsset[]) {
+  let totalBytes = 0
+  let totalDurationSec = 0
+  let missingCount = 0
+  for (const item of assets) {
+    totalBytes += item.size_bytes
+    totalDurationSec += item.duration_sec
+    if (!item.file_exists) missingCount += 1
+  }
+  return {
+    count: assets.length,
+    totalBytes,
+    totalDurationSec,
+    missingCount,
   }
 }

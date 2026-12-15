@@ -57,8 +57,7 @@ accessible names for icon-only controls.
 - Room monitoring uses a single bordered list with `divide-y` operational rows
   (`tabular-nums` for timers, bitrates, and byte counters) rather than
   repetitive stacked cards.
-- Media assets default to a 16:9 thumbnail grid (with a compact list toggle)
-  and open inside a right slide-over `Sheet` drawer containing the HTML5
-  player, lossless Quick Trim bar, and `.srt` cue navigation.
+- Media assets pair a compact left directory navigation rail (`w-56` to `w-64`, stacking cleanly below `md`) with a breadcrumb location bar and 16:9 thumbnail grid or list view. Both roots and subfolders expose hover action menus and right-click context menus.
+- Library drawers open inside a right slide-over `Sheet` container containing the HTML5 player, current-frame cover picker, lossless Quick Trim bar, `.srt` cue navigation, and disk location actions.
 - Always supply explicit single-line labels inside `<SelectValue>` whenever
   `<SelectItem>` includes multi-line descriptions.

@@ -1,17 +1,24 @@
 import {
+  AlertTriangle,
   Clock,
+  Copy,
   ExternalLink,
   FileVideo,
+  FolderInput,
   FolderOpen,
+  GitBranch,
+  ImagePlus,
   Loader2,
+  Pencil,
   Save,
   Scissors,
+  SearchCheck,
   Sparkles,
   Star,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import type { MediaAsset, SubtitleCue } from 'shared/electron-api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { AssetDirectoryInfo, MediaAsset, SubtitleCue } from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import {
   AlertDialog,
@@ -38,21 +45,28 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
+import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
 import { formatBytes, formatDurationSec, formatTimecode, parseTimecode } from './recorderModel'
 
 interface AssetInspectorSheetProps {
   asset: MediaAsset | null
+  allAssets: MediaAsset[]
+  directories: AssetDirectoryInfo[]
   mediaBaseUrl: string
   onOpenChange: (open: boolean) => void
+  onSelectAsset: (asset: MediaAsset) => void
   onChanged: (nextAsset?: MediaAsset | null) => Promise<void>
 }
 
-const playbackRates = [1, 1.5, 2] as const
+const playbackRates = [0.5, 1, 1.5, 2] as const
 
 export function AssetInspectorSheet({
   asset,
+  allAssets,
+  directories,
   mediaBaseUrl,
   onOpenChange,
+  onSelectAsset,
   onChanged,
 }: AssetInspectorSheetProps) {
   const { toast } = useToast()
@@ -73,6 +87,8 @@ export function AssetInspectorSheet({
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [renameOpen, setRenameOpen] = useState(false)
+  const [moveOpen, setMoveOpen] = useState(false)
 
   useEffect(() => {
     if (!asset) {
@@ -100,7 +116,66 @@ export function AssetInspectorSheet({
     }
   }, [asset])
 
-  const activeMediaEl = () => videoRef.current ?? audioRef.current
+  const parentAsset = useMemo(
+    () =>
+      asset?.parent_asset_id
+        ? (allAssets.find(item => item.id === asset.parent_asset_id) ?? null)
+        : null,
+    [allAssets, asset?.parent_asset_id],
+  )
+
+  const childClips = useMemo(
+    () => (asset ? allAssets.filter(item => item.parent_asset_id === asset.id) : []),
+    [allAssets, asset],
+  )
+
+  const activeMediaEl = useCallback(() => videoRef.current ?? audioRef.current, [])
+
+  const markInPoint = useCallback(() => {
+    const el = activeMediaEl()
+    setTrimStartText(formatTimecode(el?.currentTime ?? 0))
+  }, [activeMediaEl])
+
+  const markOutPoint = useCallback(() => {
+    const el = activeMediaEl()
+    const t = el?.currentTime ?? (asset?.duration_sec || 10)
+    setTrimEndText(formatTimecode(t))
+  }, [activeMediaEl, asset?.duration_sec])
+
+  useEffect(() => {
+    if (!asset || asset.status !== 'ready' || !asset.file_exists) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (renameOpen || moveOpen || deleteOpen) return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+      ) {
+        return
+      }
+      const el = activeMediaEl()
+      if (!el) return
+      if (e.code === 'Space') {
+        e.preventDefault()
+        if (el.paused) void el.play().catch(() => {})
+        else el.pause()
+      } else if (e.key === '[') {
+        e.preventDefault()
+        markInPoint()
+      } else if (e.key === ']') {
+        e.preventDefault()
+        markOutPoint()
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        el.currentTime = Math.max(0, el.currentTime - 5)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        el.currentTime = Math.min(el.duration || asset.duration_sec || 0, el.currentTime + 5)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [asset, renameOpen, moveOpen, deleteOpen, activeMediaEl, markInPoint, markOutPoint])
 
   const handleRateChange = (nextRate: number) => {
     setRate(nextRate)
@@ -115,15 +190,25 @@ export function AssetInspectorSheet({
     void el.play().catch(() => {})
   }
 
-  const markInPoint = () => {
+  const handleSetCoverFrame = async () => {
+    if (!asset) return
     const el = activeMediaEl()
-    setTrimStartText(formatTimecode(el?.currentTime ?? 0))
-  }
-
-  const markOutPoint = () => {
-    const el = activeMediaEl()
-    const t = el?.currentTime ?? (asset?.duration_sec || 10)
-    setTrimEndText(formatTimecode(t))
+    const seekSec = el && Number.isFinite(el.currentTime) ? el.currentTime : 1
+    setBusyAction('cover')
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.regenerateThumbnail, {
+        id: asset.id,
+        seek_sec: seekSec,
+      })
+      if (!res.ok) {
+        toast.error(res.error || '更新封面失败')
+        return
+      }
+      toast.success(`已将 ${formatTimecode(seekSec)} 画面设为封面`)
+      await onChanged(res.asset)
+    } finally {
+      setBusyAction(null)
+    }
   }
 
   const handleSaveMeta = async () => {
@@ -202,20 +287,39 @@ export function AssetInspectorSheet({
     }
   }
 
-  const handleDelete = async () => {
+  const handleReprobe = async () => {
+    if (!asset) return
+    setBusyAction('reprobe')
+    try {
+      const res = await window.ipcRenderer.invoke(
+        IPC_CHANNELS.tasks.recorder.reprobeAsset,
+        asset.id,
+      )
+      if (!res.ok) {
+        toast.error(res.error || '重新检测失败')
+        return
+      }
+      toast.success('媒体信息已更新')
+      await onChanged(res.asset)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleDelete = async (trashFile: boolean) => {
     if (!asset) return
     setBusyAction('delete')
     try {
       const res = await window.ipcRenderer.invoke(
         IPC_CHANNELS.tasks.recorder.deleteAsset,
         asset.id,
-        true,
+        trashFile,
       )
       if (!res.ok) {
         toast.error(res.error || '删除素材失败')
         return
       }
-      toast.success('素材已移至系统回收站')
+      toast.success(trashFile ? '素材已移至系统回收站' : '已清理失效记录')
       setDeleteOpen(false)
       onOpenChange(false)
       await onChanged(null)
@@ -230,6 +334,15 @@ export function AssetInspectorSheet({
     ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
     : undefined
   const isBusyAsset = asset ? asset.status === 'writing' || asset.status === 'processing' : false
+  const extSuffix = asset?.file_name.includes('.')
+    ? `.${asset.file_name.split('.').pop()}`
+    : asset
+      ? `.${asset.container}`
+      : '.mp4'
+  const fileStem =
+    asset && extSuffix && asset.file_name.endsWith(extSuffix)
+      ? asset.file_name.slice(0, -extSuffix.length)
+      : asset?.title || asset?.file_name || ''
 
   return (
     <>
@@ -239,12 +352,16 @@ export function AssetInspectorSheet({
             <>
               <SheetHeader className="border-b px-5 py-4">
                 <div className="flex items-center gap-2 pr-8">
-                  <SheetTitle className="truncate">{asset.title || asset.anchor_name}</SheetTitle>
+                  <SheetTitle className="truncate">
+                    {asset.title || asset.anchor_name || asset.file_name}
+                  </SheetTitle>
                   <Badge variant="outline">{asset.container.toUpperCase()}</Badge>
                   {asset.codec && <Badge variant="secondary">{asset.codec.toUpperCase()}</Badge>}
                 </div>
                 <SheetDescription className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums">
-                  <span>{asset.platform || '直播录制'}</span>
+                  <span>
+                    {asset.platform || (asset.source === 'imported' ? '本地导入' : '直播录制')}
+                  </span>
                   <span>时长 {formatDurationSec(asset.duration_sec)}</span>
                   <span>大小 {formatBytes(asset.size_bytes)}</span>
                   {asset.width > 0 && asset.height > 0 && (
@@ -256,9 +373,47 @@ export function AssetInspectorSheet({
               </SheetHeader>
 
               <ScrollArea className="min-h-0 flex-1 px-5 py-4">
-                <div className="space-y-5">
+                <div className="space-y-4">
+                  {!asset.file_exists && asset.status !== 'writing' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                      <div className="flex items-center gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
+                        <span>磁盘上找不到该视频文件，可能已被外部移动或删除。</span>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleDelete(false)}
+                      >
+                        清理此记录
+                      </Button>
+                    </div>
+                  )}
+
+                  {asset.file_exists && asset.status === 'corrupted' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+                      <span>媒体校验未通过：{asset.post_error || '封装或编码可能损坏'}</span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleReprobe()}
+                      >
+                        {busyAction === 'reprobe' ? (
+                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <SearchCheck className="mr-1 h-3.5 w-3.5" />
+                        )}
+                        重新检测
+                      </Button>
+                    </div>
+                  )}
+
                   <div className="overflow-hidden rounded-lg border bg-black">
-                    {asset.status !== 'ready' || !mediaSrc ? (
+                    {asset.status !== 'ready' || !mediaSrc || !asset.file_exists ? (
                       <div className="flex aspect-video items-center justify-center text-xs text-white/70">
                         {asset.status === 'writing'
                           ? '正在录制写入中，停播或停止后可预览播放'
@@ -295,16 +450,17 @@ export function AssetInspectorSheet({
                         <track kind="captions" />
                       </video>
                     )}
+
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-zinc-950 px-3 py-2 text-xs text-zinc-300">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-zinc-400">倍速</span>
+                      <div className="flex items-center gap-1">
+                        <span className="mr-1 text-zinc-400">倍速</span>
                         {playbackRates.map(val => (
                           <button
                             key={val}
                             type="button"
                             onClick={() => handleRateChange(val)}
                             className={cn(
-                              'rounded px-2 py-0.5 font-mono transition-colors',
+                              'rounded px-1.5 py-0.5 font-mono transition-colors',
                               rate === val
                                 ? 'bg-primary text-primary-foreground'
                                 : 'hover:bg-white/10',
@@ -314,12 +470,31 @@ export function AssetInspectorSheet({
                           </button>
                         ))}
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {!isAudioOnly && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            className="h-7 px-2 text-xs"
+                            disabled={
+                              asset.status !== 'ready' || !asset.file_exists || busyAction !== null
+                            }
+                            onClick={() => void handleSetCoverFrame()}
+                            data-testid="set-cover-btn"
+                          >
+                            {busyAction === 'cover' ? (
+                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                            ) : (
+                              <ImagePlus className="mr-1 h-3 w-3" />
+                            )}
+                            设为封面
+                          </Button>
+                        )}
                         <Button
                           variant="secondary"
                           size="sm"
-                          className="h-7 px-2.5 text-xs"
-                          disabled={asset.status !== 'ready'}
+                          className="h-7 px-2 text-xs"
+                          disabled={asset.status !== 'ready' || !asset.file_exists}
                           onClick={markInPoint}
                         >
                           设为入点
@@ -327,14 +502,18 @@ export function AssetInspectorSheet({
                         <Button
                           variant="secondary"
                           size="sm"
-                          className="h-7 px-2.5 text-xs"
-                          disabled={asset.status !== 'ready'}
+                          className="h-7 px-2 text-xs"
+                          disabled={asset.status !== 'ready' || !asset.file_exists}
                           onClick={markOutPoint}
                         >
                           设为出点
                         </Button>
                       </div>
                     </div>
+                  </div>
+
+                  <div className="text-[11px] text-muted-foreground">
+                    快捷键：空格播放/暂停 · ← / → 快退快进 5 秒 · [ / ] 设入出点
                   </div>
 
                   <div className="rounded-lg border bg-card p-3.5">
@@ -378,7 +557,7 @@ export function AssetInspectorSheet({
                       </span>
                       <Button
                         size="sm"
-                        disabled={isBusyAsset || busyAction !== null}
+                        disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
                         onClick={() => void handleTrim()}
                         data-testid="trim-submit-btn"
                       >
@@ -391,6 +570,47 @@ export function AssetInspectorSheet({
                       </Button>
                     </div>
                   </div>
+
+                  {(parentAsset || childClips.length > 0) && (
+                    <div className="space-y-2 rounded-lg border p-3.5 text-xs">
+                      <div className="flex items-center gap-2 text-sm font-medium">
+                        <GitBranch className="h-4 w-4 text-muted-foreground" />
+                        素材关联链路
+                      </div>
+                      {parentAsset && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-muted-foreground">剪辑自原视频：</span>
+                          <button
+                            type="button"
+                            onClick={() => onSelectAsset(parentAsset)}
+                            className="rounded border bg-muted/50 px-2 py-0.5 font-medium hover:bg-muted"
+                          >
+                            {parentAsset.title || parentAsset.file_name}
+                          </button>
+                        </div>
+                      )}
+                      {childClips.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-muted-foreground">
+                            衍生快剪片段（{childClips.length} 条）
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {childClips.map(child => (
+                              <button
+                                key={child.id}
+                                type="button"
+                                onClick={() => onSelectAsset(child)}
+                                className="rounded border bg-muted/50 px-2 py-1 font-mono text-[11px] hover:bg-muted"
+                              >
+                                {child.title || child.file_name} ·{' '}
+                                {formatDurationSec(child.duration_sec)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {asset.has_subtitles && (
                     <div className="space-y-2 rounded-lg border p-3.5">
@@ -470,33 +690,45 @@ export function AssetInspectorSheet({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+                  <div className="space-y-2 rounded-lg border p-3.5 text-xs">
+                    <div className="text-sm font-medium">磁盘位置与文件管理</div>
+                    <div className="rounded border bg-muted/40 px-2.5 py-1.5 font-mono text-[11px] break-all text-muted-foreground">
+                      {asset.file_path}
+                    </div>
                     <div className="flex flex-wrap gap-2">
-                      {asset.container !== 'mp4' && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={isBusyAsset || busyAction !== null}
-                          onClick={() => void handleRemux(false)}
-                        >
-                          <FileVideo className="mr-1.5 h-3.5 w-3.5" />
-                          无损转 MP4
-                        </Button>
-                      )}
-                      {asset.codec === 'h265' && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={isBusyAsset || busyAction !== null}
-                          onClick={() => void handleRemux(true)}
-                        >
-                          <Sparkles className="mr-1.5 h-3.5 w-3.5" />
-                          转码 H.264 兼容
-                        </Button>
-                      )}
                       <Button
                         variant="outline"
                         size="sm"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(asset.file_path)
+                          toast.success('已复制文件路径')
+                        }}
+                      >
+                        <Copy className="mr-1.5 h-3.5 w-3.5" />
+                        复制路径
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                        onClick={() => setRenameOpen(true)}
+                      >
+                        <Pencil className="mr-1.5 h-3.5 w-3.5" />
+                        重命名文件
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                        onClick={() => setMoveOpen(true)}
+                      >
+                        <FolderInput className="mr-1.5 h-3.5 w-3.5" />
+                        移动到目录
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!asset.file_exists}
                         onClick={() =>
                           void window.ipcRenderer.invoke(
                             IPC_CHANNELS.tasks.recorder.revealAsset,
@@ -510,6 +742,7 @@ export function AssetInspectorSheet({
                       <Button
                         variant="outline"
                         size="sm"
+                        disabled={!asset.file_exists}
                         onClick={() =>
                           void window.ipcRenderer.invoke(
                             IPC_CHANNELS.tasks.recorder.openAsset,
@@ -520,6 +753,33 @@ export function AssetInspectorSheet({
                         <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
                         系统播放器打开
                       </Button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+                    <div className="flex flex-wrap gap-2">
+                      {asset.container !== 'mp4' && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                          onClick={() => void handleRemux(false)}
+                        >
+                          <FileVideo className="mr-1.5 h-3.5 w-3.5" />
+                          无损转 MP4
+                        </Button>
+                      )}
+                      {asset.codec === 'h265' && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                          onClick={() => void handleRemux(true)}
+                        >
+                          <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+                          转码 H.264 兼容
+                        </Button>
+                      )}
                     </div>
 
                     <Button
@@ -539,17 +799,85 @@ export function AssetInspectorSheet({
         </SheetContent>
       </Sheet>
 
+      <TextPromptDialog
+        open={renameOpen && asset !== null}
+        title="重命名录像文件"
+        description="同时重命名磁盘文件、素材标题及同名时间轴字幕文件"
+        label="新文件名称"
+        defaultValue={fileStem}
+        suffixBadge={extSuffix}
+        confirmText="保存"
+        busy={busyAction === 'rename'}
+        onOpenChange={setRenameOpen}
+        onSubmit={async newName => {
+          if (!asset) return
+          setBusyAction('rename')
+          try {
+            const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.renameAsset, {
+              id: asset.id,
+              new_name: newName,
+              sync_title: true,
+            })
+            if (!res.ok) {
+              toast.error(res.error || '重命名文件失败')
+              return
+            }
+            if (res.asset) setTitle(res.asset.title)
+            toast.success('文件重命名成功')
+            setRenameOpen(false)
+            await onChanged(res.asset)
+          } finally {
+            setBusyAction(null)
+          }
+        }}
+      />
+
+      <MoveAssetsDialog
+        open={moveOpen && asset !== null}
+        assetCount={1}
+        directories={directories}
+        currentFolderPath={asset?.folder_path}
+        onOpenChange={setMoveOpen}
+        onCreateSubfolder={async (parentPath, name) => {
+          const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.createSubfolder, {
+            parent_path: parentPath,
+            name,
+          })
+          if (!res.ok) {
+            toast.error(res.error || '新建子文件夹失败')
+            return null
+          }
+          await onChanged(asset)
+          return res.folder_path ?? null
+        }}
+        onConfirm={async targetDir => {
+          if (!asset) return
+          const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.moveAssets, {
+            ids: [asset.id],
+            target_dir: targetDir,
+          })
+          if (!res.ok) {
+            toast.error(res.error || '移动素材失败')
+            return
+          }
+          toast.success('已移动到目标文件夹')
+          setMoveOpen(false)
+          await onChanged(res.moved?.[0] ?? asset)
+        }}
+      />
+
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>确认将素材移至回收站？</AlertDialogTitle>
             <AlertDialogDescription>
-              将移除素材库记录并将磁盘文件「{asset?.title || asset?.anchor_name}」移入系统回收站。
+              将移除素材库记录并将磁盘文件「{asset?.title || asset?.anchor_name || asset?.file_name}
+              」移入系统回收站。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleDelete()}>确认删除</AlertDialogAction>
+            <AlertDialogAction onClick={() => void handleDelete(true)}>确认删除</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

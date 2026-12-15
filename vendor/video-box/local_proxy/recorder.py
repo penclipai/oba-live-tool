@@ -23,6 +23,7 @@ from local_proxy.cookies import PlatformCookieStore
 
 
 SUPPORTED_FORMATS = {"ts", "mp4", "flv", "mkv", "mp3", "m4a"}
+MAX_CONCURRENT_TASKS = 64
 ONLY_FLV_PLATFORMS = {"Shopee直播", "花椒直播"}
 ONLY_AUDIO_PLATFORMS = {"猫耳FM直播", "Look直播"}
 OVERSEAS_PLATFORMS = [
@@ -218,6 +219,7 @@ class RecorderManager:
         self._events: list[dict[str, Any]] = []
 
         self._load_all_locked()
+        self._assets.set_default_directory(self._effective_save_dir())
 
     def rebind(self, data_dir: Path) -> None:
         with self._lock:
@@ -234,6 +236,7 @@ class RecorderManager:
             self._logs = []
             self._events = []
             self._load_all_locked()
+            self._assets.set_default_directory(self._effective_save_dir())
 
     def _default_save_dir(self) -> Path:
         return self._data_dir / "recordings"
@@ -315,7 +318,9 @@ class RecorderManager:
         if "poll_interval_sec" in data:
             base.poll_interval_sec = _clamp_int(data["poll_interval_sec"], 60, 1, 3600)
         if "max_concurrent_tasks" in data:
-            base.max_concurrent_tasks = _clamp_int(data["max_concurrent_tasks"], 3, 1, 10)
+            base.max_concurrent_tasks = _clamp_int(
+                data["max_concurrent_tasks"], 3, 1, MAX_CONCURRENT_TASKS
+            )
         if "min_free_gb" in data:
             base.min_free_gb = _clamp_float(data["min_free_gb"], 2.0, 0.1, 500.0)
         if "proxy_address" in data:
@@ -420,10 +425,12 @@ class RecorderManager:
                 task.duration_sec = 0.0
                 task.bytes_written = 0
                 task.bitrate_bps = 0
-        return self._assets.reconcile_on_startup([save_dir])
+        self._assets.set_default_directory(save_dir)
+        return self._assets.reconcile_on_startup(self._assets.all_directory_paths())
 
     def snapshot(self) -> dict[str, Any]:
         disk = self.disk_status()
+        counts = self._assets.summary_counts()
         with self._lock:
             tasks_list = [
                 task.to_public_dict()
@@ -438,6 +445,8 @@ class RecorderManager:
                 "active_recordings": active_rec,
                 "active_post_processes": active_post,
                 "asset_count": self._assets.count(),
+                "directory_count": counts["directory_count"],
+                "missing_asset_count": counts["missing_asset_count"],
                 "disk": disk,
                 "settings": asdict(self.settings),
                 "shared_cookies": self._cookies.masked_map(),
@@ -452,6 +461,8 @@ class RecorderManager:
             next_settings = self._parse_settings_dict(merged)
             self.settings = next_settings
             self._save_settings_locked()
+            effective_dir = self._effective_save_dir()
+        self._assets.set_default_directory(effective_dir)
         self.log("info", "录制设置已保存。")
         self._monitor_wake.set()
         return self.snapshot()
@@ -1048,7 +1059,7 @@ class RecorderManager:
                 if worker.is_alive():
                     worker.join(timeout=2.0)
 
-        self._assets.purge_part_files([save_dir])
+        self._assets.purge_part_files(self._assets.all_directory_paths())
         self.log("info", "已停止所有后台录制任务。")
         return {"ok": True, "active_recordings": self.active_recording_count()}
 

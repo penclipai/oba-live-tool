@@ -104,6 +104,39 @@ async function buildFlvFixture() {
   })
 }
 
+async function buildMp4File(targetPath, durationSec = 2) {
+  await fs.mkdir(path.dirname(targetPath), { recursive: true })
+  await execFileAsync(
+    ffmpeg,
+    [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      `testsrc=size=320x180:rate=15:duration=${durationSec}`,
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=440:duration=${durationSec}`,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-f',
+      'mp4',
+      targetPath,
+    ],
+    { windowsHide: true, timeout: 20000 },
+  )
+}
+
 async function startFixtureServer() {
   flvBytes = await buildFlvFixture()
   const body = flvBytes.subarray(13)
@@ -341,7 +374,8 @@ try {
   await step(
     'media Range 206, thumbnail JPEG, subtitles, Quick Trim, and foreign Host 403',
     async () => {
-      const thumbRes = await fetch(`http://127.0.0.1:5000${readyAsset.thumb_url}`)
+      const thumbUrl = `http://127.0.0.1:5000${readyAsset.thumb_url}`
+      const thumbRes = await fetch(thumbUrl)
       assert.equal(thumbRes.status, 200)
       assert.ok((await thumbRes.arrayBuffer()).byteLength > 100)
 
@@ -363,6 +397,7 @@ try {
         .click({ force: true })
 
       await page.getByTestId('trim-start-input').waitFor({ state: 'visible' })
+      await page.getByTestId('set-cover-btn').click()
       await page.waitForTimeout(550)
       await page.screenshot({ path: path.join(reportDir, 'recorder-inspector-1280.png') })
 
@@ -397,13 +432,129 @@ try {
   )
 
   await step(
-    'app quit while recording gracefully finalizes file and exits all sidecars',
+    'closed-loop asset library: add/refresh directory, create subfolder, move, rename, responsive, safe remove',
     async () => {
       await page
         .locator('[data-slot="sheet-content"]')
         .getByRole('button', { name: 'Close' })
         .click()
       await page.locator('[data-slot="sheet-overlay"]').waitFor({ state: 'detached' })
+
+      const externalVault = path.join(scratch, 'external-vault')
+      const externalClip = path.join(externalVault, 'outer_clip.mp4')
+      await buildMp4File(externalClip, 2)
+
+      const addDirRes = await page.evaluate(
+        dirPath =>
+          window.ipcRenderer.invoke('tasks:recorder:addDirectory', {
+            path: dirPath,
+            name: '外置E2E目录',
+            auto_scan: true,
+          }),
+        externalVault,
+      )
+      assert.equal(addDirRes.ok, true)
+      const extDirId = addDirRes.directory.id
+      await page.getByTestId(`directory-item-${extDirId}`).click()
+
+      const externalAsset = await eventually(async () => {
+        const res = await fetch(
+          `http://127.0.0.1:5000/api/recorder/assets?directory_id=${encodeURIComponent(extDirId)}`,
+        )
+        const body = await res.json()
+        return body.assets.find(a => a.file_name === 'outer_clip.mp4') || false
+      }, 'external directory asset did not index cleanly')
+
+      await page.getByTestId(`asset-card-${externalAsset.id}`).waitFor({ state: 'visible' })
+
+      // Create subfolder via UI dialog
+      await page.getByTestId('asset-new-folder-btn').click()
+      await page.getByTestId('asset-text-dialog-input').fill('归档切片')
+      await page.getByTestId('asset-text-dialog-confirm').click()
+      await page.getByTestId('subfolder-item-归档切片').waitFor({ state: 'visible' })
+
+      // Move asset into subfolder via card action popover -> MoveAssetsDialog
+      await page.getByTestId(`asset-card-menu-${externalAsset.id}`).click()
+      await page.getByRole('button', { name: '移动到目录...' }).click()
+      await page.getByTestId('move-target-归档切片').click()
+      await page.getByTestId('move-assets-confirm-btn').click()
+
+      await page.getByTestId('subfolder-item-归档切片').click()
+      await eventually(async () => {
+        const res = await fetch(
+          `http://127.0.0.1:5000/api/recorder/assets?directory_id=${encodeURIComponent(extDirId)}`,
+        )
+        const body = await res.json()
+        const moved = body.assets.find(a => a.id === externalAsset.id)
+        return moved?.relative_dir === '归档切片' ? moved : false
+      }, 'asset move into subfolder did not persist')
+
+      // Rename asset disk file via UI
+      await page.getByTestId(`asset-card-menu-${externalAsset.id}`).click()
+      await page.getByRole('button', { name: '重命名文件' }).click()
+      await page.getByTestId('asset-text-dialog-input').fill('精选开场')
+      await page.getByTestId('asset-text-dialog-confirm').click()
+
+      await eventually(async () => {
+        const res = await fetch(
+          `http://127.0.0.1:5000/api/recorder/assets?directory_id=${encodeURIComponent(extDirId)}`,
+        )
+        const body = await res.json()
+        return body.assets.some(a => a.id === externalAsset.id && a.file_name === '精选开场.mp4')
+      }, 'asset disk rename did not complete')
+
+      // Drop a new MP4 on disk and verify Refresh discovers it idempotently
+      const droppedFile = path.join(externalVault, '归档切片', 'disk_drop.mp4')
+      await buildMp4File(droppedFile, 1)
+      await page.getByTestId('asset-refresh-btn').click()
+      await eventually(async () => {
+        const res = await fetch(
+          `http://127.0.0.1:5000/api/recorder/assets?directory_id=${encodeURIComponent(extDirId)}`,
+        )
+        const body = await res.json()
+        return body.assets.some(a => a.file_name === 'disk_drop.mp4')
+      }, 'disk drop asset not discovered on refresh')
+
+      // Responsive & dark mode asset library checks
+      await page.getByTestId('rail-view-all').click()
+      await page.waitForTimeout(200)
+      for (const [w, h] of [
+        [1280, 800],
+        [1024, 768],
+      ]) {
+        await setContentSize(w, h)
+        await assertNoHorizontalOverflow()
+        await page.screenshot({ path: path.join(reportDir, `recorder-assets-${w}x${h}.png`) })
+      }
+      await setContentSize(1280, 800)
+      await page.evaluate(() => document.documentElement.classList.add('dark'))
+      await page.waitForTimeout(150)
+      await assertNoHorizontalOverflow()
+      await page.screenshot({ path: path.join(reportDir, 'recorder-assets-dark-1280.png') })
+      await page.evaluate(() => document.documentElement.classList.remove('dark'))
+      await page.waitForTimeout(100)
+
+      // Delete subfolder safely, then copy another file in externalVault root and remove directory index (keeping disk file)
+      const keepOnDisk = path.join(externalVault, 'keep_after_remove.mp4')
+      await buildMp4File(keepOnDisk, 1)
+      await page.getByRole('button', { name: '操作文件夹 归档切片' }).click({ force: true })
+      await page.getByRole('button', { name: '移至回收站' }).click()
+      await page.getByRole('button', { name: '确认移至回收站' }).click()
+      await page.getByTestId('subfolder-item-归档切片').waitFor({ state: 'detached' })
+
+      await page.getByRole('button', { name: '操作 外置E2E目录' }).click({ force: true })
+      await page.getByRole('button', { name: '移出素材库（不删文件）' }).click()
+      await page.getByRole('button', { name: '确认移出' }).click()
+      await page.getByTestId(`directory-item-${extDirId}`).waitFor({ state: 'detached' })
+
+      const keepStat = await fs.stat(keepOnDisk)
+      assert.ok(keepStat.isFile(), 'Removing directory from library must keep original disk files')
+    },
+  )
+
+  await step(
+    'app quit while recording gracefully finalizes file and exits all sidecars',
+    async () => {
       await page.getByTestId('recorder-tab-monitor').click()
       const startBtn = page.getByRole('button', { name: '立即录制' }).first()
       await startBtn.click()

@@ -1,0 +1,560 @@
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  HardDrive,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Scissors,
+  Star,
+  Trash2,
+} from 'lucide-react'
+import { useState } from 'react'
+import type {
+  AssetDirectoryInfo,
+  AssetSubfolderNode,
+  RecorderAssetFilter,
+} from 'shared/electron-api'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { cn } from '@/lib/utils'
+import { formatBytes, formatDurationSec } from './recorderModel'
+
+interface DirectoryRailProps {
+  directories: AssetDirectoryInfo[]
+  filter: RecorderAssetFilter
+  totalCount: number
+  totalBytes: number
+  totalDurationSec: number
+  scanning: boolean
+  onSelectFilter: (next: RecorderAssetFilter) => void
+  onAddDirectory: () => void
+  onScan: (payload?: { directory_id?: string; folder_path?: string }) => void
+  onRenameDirectory: (dir: AssetDirectoryInfo) => void
+  onRemoveDirectory: (dir: AssetDirectoryInfo) => void
+  onOpenLocalDir: (path: string) => void
+  onCreateSubfolder: (parentPath: string) => void
+  onRenameSubfolder: (folder: AssetSubfolderNode) => void
+  onDeleteSubfolder: (folder: AssetSubfolderNode) => void
+  onPruneMissing: () => void
+}
+
+export function DirectoryRail({
+  directories,
+  filter,
+  totalCount,
+  totalBytes,
+  totalDurationSec,
+  scanning,
+  onSelectFilter,
+  onAddDirectory,
+  onScan,
+  onRenameDirectory,
+  onRemoveDirectory,
+  onOpenLocalDir,
+  onCreateSubfolder,
+  onRenameSubfolder,
+  onDeleteSubfolder,
+  onPruneMissing,
+}: DirectoryRailProps) {
+  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({})
+  const [menuKey, setMenuKey] = useState<string | null>(null)
+
+  const libraryTotalCount = directories.reduce((acc, dir) => acc + dir.asset_count, 0)
+  const totalMissing = directories.reduce((acc, dir) => acc + dir.missing_count, 0)
+  const isAllView =
+    !filter.directory_id &&
+    !filter.folder_path &&
+    !filter.starred &&
+    !filter.source &&
+    !filter.missing
+  const isStarredView = filter.starred === true && !filter.directory_id && !filter.folder_path
+  const isDerivedView = filter.source === 'derived' && !filter.directory_id && !filter.folder_path
+
+  const toggleExpand = (dirId: string) => {
+    setCollapsedDirs(prev => ({ ...prev, [dirId]: !prev[dirId] }))
+  }
+
+  return (
+    <Card
+      className="flex w-full shrink-0 flex-col gap-3 p-3 md:w-56 lg:w-64"
+      data-testid="asset-directory-rail"
+    >
+      <div className="space-y-1">
+        <div className="px-2 pb-1 text-[11px] font-medium text-muted-foreground">快速视图</div>
+        <button
+          type="button"
+          onClick={() => onSelectFilter({ sort: filter.sort, q: filter.q })}
+          data-testid="rail-view-all"
+          className={cn(
+            'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs transition-colors',
+            isAllView ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60',
+          )}
+        >
+          <span className="flex items-center gap-2">
+            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" />
+            全部素材
+          </span>
+          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+            {libraryTotalCount}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() =>
+            onSelectFilter({
+              starred: true,
+              sort: filter.sort,
+              q: filter.q,
+            })
+          }
+          data-testid="rail-view-starred"
+          className={cn(
+            'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs transition-colors',
+            isStarredView ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60',
+          )}
+        >
+          <span className="flex items-center gap-2">
+            <Star className="h-3.5 w-3.5 text-muted-foreground" />
+            已标星
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() =>
+            onSelectFilter({
+              source: 'derived',
+              sort: filter.sort,
+              q: filter.q,
+            })
+          }
+          data-testid="rail-view-derived"
+          className={cn(
+            'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs transition-colors',
+            isDerivedView ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60',
+          )}
+        >
+          <span className="flex items-center gap-2">
+            <Scissors className="h-3.5 w-3.5 text-muted-foreground" />
+            剪辑与合并
+          </span>
+        </button>
+      </div>
+
+      <div className="border-t pt-2.5">
+        <div className="mb-1.5 flex items-center justify-between px-1">
+          <span className="text-[11px] font-medium text-muted-foreground">素材目录</span>
+          <div className="flex items-center gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              aria-label="添加素材目录"
+              title="添加素材目录"
+              onClick={onAddDirectory}
+              data-testid="add-directory-btn"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              aria-label="刷新全部目录"
+              title="刷新全部目录"
+              disabled={scanning}
+              onClick={() => onScan()}
+              data-testid="scan-all-directories-btn"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} />
+            </Button>
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          {directories.map(dir => {
+            const isRootSelected = filter.directory_id === dir.id && !filter.folder_path
+            const isExpanded = !collapsedDirs[dir.id]
+            const hasSubfolders = dir.subfolders.length > 0
+            const rootMenuId = `dir:${dir.id}`
+
+            return (
+              <div key={dir.id} className="space-y-0.5">
+                <ContextMenu>
+                  <ContextMenuTrigger asChild>
+                    <div
+                      data-testid={`directory-item-${dir.id}`}
+                      className={cn(
+                        'group flex items-center gap-1 rounded-md px-1 py-1 text-xs transition-colors',
+                        isRootSelected
+                          ? 'bg-secondary font-medium text-foreground'
+                          : 'hover:bg-muted/60',
+                      )}
+                    >
+                      <button
+                        type="button"
+                        aria-label={isExpanded ? `收起 ${dir.name}` : `展开 ${dir.name}`}
+                        onClick={() => toggleExpand(dir.id)}
+                        className={cn(
+                          'flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground',
+                          !hasSubfolders && 'opacity-30',
+                        )}
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSelectFilter({
+                            ...filter,
+                            directory_id: dir.id,
+                            folder_path: undefined,
+                            source: undefined,
+                            missing: undefined,
+                          })
+                        }
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <HardDrive className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate">{dir.name}</span>
+                        {!dir.accessible && (
+                          <Badge variant="outline" className="h-4 shrink-0 px-1 text-[10px]">
+                            离线
+                          </Badge>
+                        )}
+                      </button>
+
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {dir.asset_count}
+                      </span>
+
+                      <Popover
+                        open={menuKey === rootMenuId}
+                        onOpenChange={open => setMenuKey(open ? rootMenuId : null)}
+                      >
+                        <PopoverTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`操作 ${dir.name}`}
+                            className="h-5 w-5 shrink-0 opacity-60 group-hover:opacity-100"
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" />
+                          </Button>
+                        </PopoverTrigger>
+                        <PopoverContent align="end" className="w-48 p-1 text-xs">
+                          <button
+                            type="button"
+                            className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                            onClick={() => {
+                              setMenuKey(null)
+                              onScan({ directory_id: dir.id })
+                            }}
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            刷新此目录
+                          </button>
+                          {dir.accessible && (
+                            <button
+                              type="button"
+                              className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                              onClick={() => {
+                                setMenuKey(null)
+                                onCreateSubfolder(dir.path)
+                              }}
+                            >
+                              <FolderPlus className="h-3.5 w-3.5" />
+                              新建子文件夹
+                            </button>
+                          )}
+                          {dir.accessible && (
+                            <button
+                              type="button"
+                              className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                              onClick={() => {
+                                setMenuKey(null)
+                                onOpenLocalDir(dir.path)
+                              }}
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" />
+                              打开本地目录
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                            onClick={() => {
+                              setMenuKey(null)
+                              onRenameDirectory(dir)
+                            }}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            重命名显示名称
+                          </button>
+                          {!dir.is_default && (
+                            <button
+                              type="button"
+                              className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left text-destructive hover:bg-destructive/10"
+                              onClick={() => {
+                                setMenuKey(null)
+                                onRemoveDirectory(dir)
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              移出素材库（不删文件）
+                            </button>
+                          )}
+                        </PopoverContent>
+                      </Popover>
+                    </div>
+                  </ContextMenuTrigger>
+
+                  <ContextMenuContent className="w-48">
+                    <ContextMenuItem onClick={() => onScan({ directory_id: dir.id })}>
+                      <RefreshCw className="mr-2 h-3.5 w-3.5" />
+                      刷新此目录
+                    </ContextMenuItem>
+                    {dir.accessible && (
+                      <ContextMenuItem onClick={() => onCreateSubfolder(dir.path)}>
+                        <FolderPlus className="mr-2 h-3.5 w-3.5" />
+                        新建子文件夹
+                      </ContextMenuItem>
+                    )}
+                    {dir.accessible && (
+                      <ContextMenuItem onClick={() => onOpenLocalDir(dir.path)}>
+                        <FolderOpen className="mr-2 h-3.5 w-3.5" />
+                        打开本地目录
+                      </ContextMenuItem>
+                    )}
+                    <ContextMenuItem onClick={() => onRenameDirectory(dir)}>
+                      <Pencil className="mr-2 h-3.5 w-3.5" />
+                      重命名显示名称
+                    </ContextMenuItem>
+                    {!dir.is_default && (
+                      <>
+                        <ContextMenuSeparator />
+                        <ContextMenuItem
+                          className="text-destructive focus:text-destructive"
+                          onClick={() => onRemoveDirectory(dir)}
+                        >
+                          <Trash2 className="mr-2 h-3.5 w-3.5" />
+                          移出素材库（不删文件）
+                        </ContextMenuItem>
+                      </>
+                    )}
+                  </ContextMenuContent>
+                </ContextMenu>
+
+                {isExpanded &&
+                  dir.subfolders.map(sub => {
+                    const isSubSelected = filter.folder_path === sub.path
+                    const subMenuId = `sub:${sub.path}`
+                    return (
+                      <ContextMenu key={sub.path}>
+                        <ContextMenuTrigger asChild>
+                          <div
+                            style={{ paddingLeft: `${10 + sub.depth * 12}px` }}
+                            data-testid={`subfolder-item-${sub.name}`}
+                            className={cn(
+                              'group flex items-center gap-1 rounded-md py-1 pr-1 text-xs transition-colors',
+                              isSubSelected
+                                ? 'bg-secondary font-medium text-foreground'
+                                : 'hover:bg-muted/60',
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSelectFilter({
+                                  ...filter,
+                                  directory_id: dir.id,
+                                  folder_path: sub.path,
+                                  source: undefined,
+                                  missing: undefined,
+                                })
+                              }
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                            >
+                              <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                              <span className="truncate">{sub.name}</span>
+                            </button>
+
+                            <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                              {sub.asset_count}
+                            </span>
+
+                            <Popover
+                              open={menuKey === subMenuId}
+                              onOpenChange={open => setMenuKey(open ? subMenuId : null)}
+                            >
+                              <PopoverTrigger asChild>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  aria-label={`操作文件夹 ${sub.name}`}
+                                  className="h-5 w-5 shrink-0 opacity-40 group-hover:opacity-100 focus-visible:opacity-100"
+                                >
+                                  <MoreHorizontal className="h-3.5 w-3.5" />
+                                </Button>
+                              </PopoverTrigger>
+                              <PopoverContent align="end" className="w-48 p-1 text-xs">
+                                <button
+                                  type="button"
+                                  className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                                  onClick={() => {
+                                    setMenuKey(null)
+                                    onScan({ folder_path: sub.path })
+                                  }}
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  刷新此文件夹
+                                </button>
+                                <button
+                                  type="button"
+                                  className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                                  onClick={() => {
+                                    setMenuKey(null)
+                                    onCreateSubfolder(sub.path)
+                                  }}
+                                >
+                                  <FolderPlus className="h-3.5 w-3.5" />
+                                  新建子文件夹
+                                </button>
+                                <button
+                                  type="button"
+                                  className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                                  onClick={() => {
+                                    setMenuKey(null)
+                                    onOpenLocalDir(sub.path)
+                                  }}
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                  打开本地文件夹
+                                </button>
+                                <button
+                                  type="button"
+                                  className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                                  onClick={() => {
+                                    setMenuKey(null)
+                                    onRenameSubfolder(sub)
+                                  }}
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                  重命名文件夹
+                                </button>
+                                <button
+                                  type="button"
+                                  className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left text-destructive hover:bg-destructive/10"
+                                  onClick={() => {
+                                    setMenuKey(null)
+                                    onDeleteSubfolder(sub)
+                                  }}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  移至回收站
+                                </button>
+                              </PopoverContent>
+                            </Popover>
+                          </div>
+                        </ContextMenuTrigger>
+
+                        <ContextMenuContent className="w-48">
+                          <ContextMenuItem onClick={() => onScan({ folder_path: sub.path })}>
+                            <RefreshCw className="mr-2 h-3.5 w-3.5" />
+                            刷新此文件夹
+                          </ContextMenuItem>
+                          <ContextMenuItem onClick={() => onCreateSubfolder(sub.path)}>
+                            <FolderPlus className="mr-2 h-3.5 w-3.5" />
+                            新建子文件夹
+                          </ContextMenuItem>
+                          <ContextMenuItem onClick={() => onOpenLocalDir(sub.path)}>
+                            <FolderOpen className="mr-2 h-3.5 w-3.5" />
+                            打开本地文件夹
+                          </ContextMenuItem>
+                          <ContextMenuItem onClick={() => onRenameSubfolder(sub)}>
+                            <Pencil className="mr-2 h-3.5 w-3.5" />
+                            重命名文件夹
+                          </ContextMenuItem>
+                          <ContextMenuSeparator />
+                          <ContextMenuItem
+                            className="text-destructive focus:text-destructive"
+                            onClick={() => onDeleteSubfolder(sub)}
+                          >
+                            <Trash2 className="mr-2 h-3.5 w-3.5" />
+                            移至回收站
+                          </ContextMenuItem>
+                        </ContextMenuContent>
+                      </ContextMenu>
+                    )
+                  })}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+
+      <div className="mt-auto space-y-2 border-t pt-2.5 text-xs text-muted-foreground">
+        <div className="flex items-center justify-between font-mono tabular-nums">
+          <span>当前结果 {totalCount} 条</span>
+          <span>{formatBytes(totalBytes)}</span>
+        </div>
+        <div className="font-mono text-[11px] tabular-nums">
+          累计时长 {formatDurationSec(totalDurationSec)}
+        </div>
+
+        {totalMissing > 0 && (
+          <div className="space-y-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-amber-800 dark:text-amber-200">
+            <div className="flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>{totalMissing} 条记录原文件已丢失</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={() =>
+                  onSelectFilter({
+                    missing: true,
+                    sort: filter.sort,
+                  })
+                }
+              >
+                只看失效
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={onPruneMissing}
+              >
+                一键清理
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Card>
+  )
+}

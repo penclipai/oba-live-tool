@@ -1,6 +1,9 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import { dialog, Notification, shell } from 'electron'
 import type {
+  AssetDirectoryInfo,
+  AssetScanSummary,
   MediaAsset,
   RecorderAddTaskInput,
   RecorderAssetFilter,
@@ -360,18 +363,36 @@ export class VideoRecorderService {
     }
     const params = new URLSearchParams()
     if (filter.room_id) params.set('room_id', filter.room_id)
+    if (filter.directory_id) params.set('directory_id', filter.directory_id)
+    if (filter.folder_path) params.set('folder_path', filter.folder_path)
+    if (typeof filter.recursive === 'boolean') params.set('recursive', String(filter.recursive))
     if (filter.platform) params.set('platform', filter.platform)
     if (filter.container) params.set('container', filter.container)
     if (typeof filter.starred === 'boolean') params.set('starred', String(filter.starred))
     if (filter.tag) params.set('tag', filter.tag)
+    if (filter.source) params.set('source', filter.source)
+    if (typeof filter.missing === 'boolean') params.set('missing', String(filter.missing))
+    if (filter.sort) params.set('sort', filter.sort)
     if (filter.q) params.set('q', filter.q)
     const query = params.toString()
     try {
-      const res = await videoRelayService.requestSidecarJson<{ ok: boolean; assets: MediaAsset[] }>(
-        `api/recorder/assets${query ? `?${query}` : ''}`,
-        { timeoutMs: 5000 },
-      )
-      return { ok: true, assets: res.assets, mediaBaseUrl: relayState.panelUrl }
+      const res = await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        assets: MediaAsset[]
+        all_tags?: string[]
+        all_platforms?: string[]
+        total_bytes?: number
+        total_duration_sec?: number
+      }>(`api/recorder/assets${query ? `?${query}` : ''}`, { timeoutMs: 5000 })
+      return {
+        ok: true,
+        assets: res.assets,
+        all_tags: res.all_tags ?? [],
+        all_platforms: res.all_platforms ?? [],
+        total_bytes: res.total_bytes ?? 0,
+        total_duration_sec: res.total_duration_sec ?? 0,
+        mediaBaseUrl: relayState.panelUrl,
+      }
     } catch (error) {
       return {
         ok: false,
@@ -405,7 +426,10 @@ export class VideoRecorderService {
     }
   }
 
-  async batchUpdateAssets(ids: string[], patch: { starred?: boolean; add_tags?: string[] }) {
+  async batchUpdateAssets(
+    ids: string[],
+    patch: { starred?: boolean; add_tags?: string[]; remove_tags?: string[] },
+  ) {
     const failure = await this.ensureRunning()
     if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
     try {
@@ -516,6 +540,419 @@ export class VideoRecorderService {
       return {
         ok: false,
         error: error instanceof Error ? error.message : '删除素材失败。',
+      }
+    }
+  }
+
+  async batchDeleteAssets(ids: string[], trashFile = true) {
+    const failure = await this.ensureRunning()
+    if (failure) {
+      return {
+        ok: false,
+        deletedIds: [] as string[],
+        failed: [] as Array<{ id: string; error: string }>,
+        error: failure.error ?? '录制服务未运行。',
+      }
+    }
+    const deletedIds: string[] = []
+    const failed: Array<{ id: string; error: string }> = []
+    for (const id of ids) {
+      const res = await this.deleteAsset(id, trashFile)
+      if (res.ok) {
+        deletedIds.push(id)
+      } else {
+        failed.push({ id, error: res.error || '删除失败' })
+      }
+    }
+    return { ok: true, deletedIds, failed }
+  }
+
+  async renameAsset(payload: { id: string; new_name: string; sync_title?: boolean }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{ ok: boolean; asset: MediaAsset }>(
+        'api/recorder/assets/rename',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          timeoutMs: 15000,
+        },
+      )
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '重命名素材失败。',
+      }
+    }
+  }
+
+  async moveAssets(payload: { ids: string[]; target_dir: string }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        moved: MediaAsset[]
+        skipped: Array<{ id: string; reason: string }>
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/assets/move', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: LONG_POST_PROCESS_TIMEOUT_MS,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '移动素材失败。',
+      }
+    }
+  }
+
+  async selectImportFiles() {
+    try {
+      const result = await dialog.showOpenDialog({
+        title: '选择要导入的本地音视频文件',
+        properties: ['openFile', 'multiSelections'],
+        filters: [
+          {
+            name: '音视频素材',
+            extensions: ['mp4', 'ts', 'flv', 'mkv', 'mov', 'webm', 'mp3', 'm4a'],
+          },
+        ],
+      })
+      if (result.canceled || result.filePaths.length === 0) {
+        return { ok: true, canceled: true, paths: [] as string[] }
+      }
+      return { ok: true, canceled: false, paths: result.filePaths }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '无法打开文件选择器。',
+      }
+    }
+  }
+
+  async importAssets(payload: { files: string[]; target_dir?: string }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        imported: MediaAsset[]
+        skipped: number
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/assets/import', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: LONG_POST_PROCESS_TIMEOUT_MS,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '导入本地素材失败。',
+      }
+    }
+  }
+
+  async regenerateThumbnail(payload: { id: string; seek_sec?: number }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{ ok: boolean; asset: MediaAsset }>(
+        'api/recorder/assets/thumbnail',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          timeoutMs: 30000,
+        },
+      )
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '生成封面失败。',
+      }
+    }
+  }
+
+  async reprobeAsset(id: string) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{ ok: boolean; asset: MediaAsset }>(
+        'api/recorder/assets/reprobe',
+        {
+          method: 'POST',
+          body: JSON.stringify({ id }),
+          timeoutMs: 30000,
+        },
+      )
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '重新检测素材失败。',
+      }
+    }
+  }
+
+  async pruneMissingAssets(directory_id = '') {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        removed: number
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/assets/prune-missing', {
+        method: 'POST',
+        body: JSON.stringify({ directory_id }),
+        timeoutMs: 15000,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '清理失效记录失败。',
+      }
+    }
+  }
+
+  async listDirectories() {
+    const relayState = await videoRelayService.status(false)
+    if (!relayState.supported || !relayState.serviceRunning || relayState.state !== 'running') {
+      return {
+        ok: false,
+        directories: [] as AssetDirectoryInfo[],
+        error: relayState.error,
+      }
+    }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        directories: AssetDirectoryInfo[]
+        error?: string
+      }>('api/recorder/directories', { timeoutMs: 5000 })
+    } catch (error) {
+      return {
+        ok: false,
+        directories: [] as AssetDirectoryInfo[],
+        error: error instanceof Error ? error.message : '读取素材目录失败。',
+      }
+    }
+  }
+
+  async selectDirectory() {
+    try {
+      const result = await dialog.showOpenDialog({
+        title: '选择要加入素材库的目录',
+        properties: ['openDirectory', 'createDirectory'],
+      })
+      if (result.canceled || result.filePaths.length === 0) {
+        return { ok: true, canceled: true }
+      }
+      return { ok: true, canceled: false, path: result.filePaths[0] }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '无法打开目录选择器。',
+      }
+    }
+  }
+
+  async addDirectory(payload: { path: string; name?: string; auto_scan?: boolean }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        directory: AssetDirectoryInfo
+        directories: AssetDirectoryInfo[]
+        scan: AssetScanSummary | null
+      }>('api/recorder/directories/add', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: LONG_POST_PROCESS_TIMEOUT_MS,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '添加素材目录失败。',
+      }
+    }
+  }
+
+  async updateDirectory(id: string, name: string) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        directory: AssetDirectoryInfo
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/directories/update', {
+        method: 'POST',
+        body: JSON.stringify({ id, name }),
+        timeoutMs: 10000,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '更新目录名称失败。',
+      }
+    }
+  }
+
+  async removeDirectory(id: string) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        id: string
+        removed_assets: number
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/directories/remove', {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+        timeoutMs: 15000,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '移出素材目录失败。',
+      }
+    }
+  }
+
+  async scanDirectories(
+    payload: { directory_id?: string; folder_path?: string; prune_missing?: boolean } = {},
+  ) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        scan: AssetScanSummary
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/directories/scan', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: LONG_POST_PROCESS_TIMEOUT_MS,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '刷新素材目录失败。',
+      }
+    }
+  }
+
+  private static isSameOrChildPath(targetPath: string, rootPath: string): boolean {
+    const normTarget = path.resolve(targetPath).toLowerCase()
+    const normRoot = path.resolve(rootPath).toLowerCase()
+    if (normTarget === normRoot) return true
+    const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`
+    return normTarget.startsWith(prefix)
+  }
+
+  async openDirectory(dirPath: string) {
+    const listed = await this.listDirectories()
+    if (!listed.ok) {
+      return { ok: false, error: listed.error ?? '录制服务未运行。' }
+    }
+    const allowed = listed.directories.some(dir =>
+      VideoRecorderService.isSameOrChildPath(dirPath, dir.path),
+    )
+    if (!allowed) {
+      return { ok: false, error: '只能打开已纳入素材库的目录或子文件夹。' }
+    }
+    if (!fs.existsSync(dirPath)) {
+      return { ok: false, error: '目标目录不存在或当前无法访问。' }
+    }
+    try {
+      const err = await shell.openPath(dirPath)
+      return err ? { ok: false, error: err } : { ok: true }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '无法打开目录。',
+      }
+    }
+  }
+
+  async createSubfolder(payload: { parent_path: string; name: string }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        folder_path: string
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/folders/create', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: 10000,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '新建子文件夹失败。',
+      }
+    }
+  }
+
+  async renameSubfolder(payload: { folder_path: string; new_name: string }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        old_path: string
+        new_path: string
+        updated_assets: number
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/folders/rename', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: 30000,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '重命名子文件夹失败。',
+      }
+    }
+  }
+
+  async deleteSubfolder(folder_path: string) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        folder_path: string
+        affected_count: number
+      }>('api/recorder/folders/delete', {
+        method: 'POST',
+        body: JSON.stringify({ folder_path, dry_run: true }),
+        timeoutMs: 10000,
+      })
+      if (fs.existsSync(folder_path)) {
+        await shell.trashItem(folder_path)
+      }
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        folder_path: string
+        removed_assets: number
+        directories: AssetDirectoryInfo[]
+      }>('api/recorder/folders/delete', {
+        method: 'POST',
+        body: JSON.stringify({ folder_path, dry_run: false, mode: 'record_only' }),
+        timeoutMs: 15000,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '删除子文件夹失败。',
       }
     }
   }

@@ -99,6 +99,8 @@ MEDIA_MIME_TYPES = {
     ".flv": "video/x-flv",
     ".ts": "video/mp2t",
     ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
     ".mp3": "audio/mpeg",
     ".m4a": "audio/mp4",
 }
@@ -1761,6 +1763,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             "GET /api/preview",
             "GET /api/recorder/status",
             "GET /api/recorder/assets",
+            "GET /api/recorder/directories",
             "GET /api/recorder/thumb/",
         )):
             return
@@ -1797,6 +1800,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             if not self.require_local_control():
                 return
             self.send_json(RECORDER.snapshot())
+        elif parsed.path == "/api/recorder/directories":
+            self.handle_recorder_directories_list()
         elif parsed.path == "/api/recorder/assets":
             self.handle_recorder_assets_list(parsed)
         elif parsed.path.startswith("/api/recorder/assets/") and parsed.path.endswith("/subtitles"):
@@ -1844,6 +1849,20 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_recorder_settings()
         elif parsed.path == "/api/recorder/cookies":
             self.handle_recorder_cookies()
+        elif parsed.path == "/api/recorder/directories/add":
+            self.handle_recorder_directories_add()
+        elif parsed.path == "/api/recorder/directories/update":
+            self.handle_recorder_directories_update()
+        elif parsed.path == "/api/recorder/directories/remove":
+            self.handle_recorder_directories_remove()
+        elif parsed.path == "/api/recorder/directories/scan":
+            self.handle_recorder_directories_scan()
+        elif parsed.path == "/api/recorder/folders/create":
+            self.handle_recorder_folders_create()
+        elif parsed.path == "/api/recorder/folders/rename":
+            self.handle_recorder_folders_rename()
+        elif parsed.path == "/api/recorder/folders/delete":
+            self.handle_recorder_folders_delete()
         elif parsed.path == "/api/recorder/assets/update":
             self.handle_recorder_asset_update()
         elif parsed.path == "/api/recorder/assets/batch-update":
@@ -1854,6 +1873,18 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_recorder_asset_concat()
         elif parsed.path == "/api/recorder/assets/remux":
             self.handle_recorder_asset_remux()
+        elif parsed.path == "/api/recorder/assets/rename":
+            self.handle_recorder_asset_rename()
+        elif parsed.path == "/api/recorder/assets/move":
+            self.handle_recorder_asset_move()
+        elif parsed.path == "/api/recorder/assets/import":
+            self.handle_recorder_asset_import()
+        elif parsed.path == "/api/recorder/assets/thumbnail":
+            self.handle_recorder_asset_thumbnail()
+        elif parsed.path == "/api/recorder/assets/reprobe":
+            self.handle_recorder_asset_reprobe()
+        elif parsed.path == "/api/recorder/assets/prune-missing":
+            self.handle_recorder_asset_prune_missing()
         elif parsed.path == "/api/recorder/assets/delete":
             self.handle_recorder_asset_delete()
         else:
@@ -2091,21 +2122,148 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             "shared_cookies": PLATFORM_COOKIES.masked_map(),
         })
 
+    def handle_recorder_directories_list(self) -> None:
+        if not self.require_local_control():
+            return
+        self.send_json({"ok": True, "directories": ASSET_STORE.list_directories()})
+
+    def handle_recorder_directories_add(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        raw_path = str(data.get("path", "")).strip()
+        name = str(data.get("name", "")).strip()
+        auto_scan = bool(data.get("auto_scan", True))
+        try:
+            result = ASSET_STORE.add_directory(raw_path, name=name, auto_scan=auto_scan)
+            RECORDER.log("info", f"已添加素材目录：{raw_path}")
+            self.send_json(result)
+        except (ValueError, RuntimeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_directories_update(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        dir_id = str(data.get("id", "")).strip()
+        name = str(data.get("name", "")).strip()
+        if not dir_id:
+            self.send_json({"error": "缺少目录 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            self.send_json(ASSET_STORE.update_directory(dir_id, name=name))
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_directories_remove(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        dir_id = str(data.get("id", "")).strip()
+        if not dir_id:
+            self.send_json({"error": "缺少目录 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            result = ASSET_STORE.remove_directory(dir_id)
+            RECORDER.log("info", f"已从素材库移出目录：{dir_id}")
+            self.send_json(result)
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_directories_scan(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        directory_id = str(data.get("directory_id", "")).strip()
+        folder_path = str(data.get("folder_path", "")).strip()
+        prune_missing = bool(data.get("prune_missing", True))
+        try:
+            result = ASSET_STORE.scan_directories(
+                directory_id=directory_id,
+                folder_path=folder_path,
+                prune_missing=prune_missing,
+            )
+            self.send_json(result)
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except (ValueError, RuntimeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_folders_create(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        parent_path = str(data.get("parent_path", "")).strip()
+        name = str(data.get("name", "")).strip()
+        try:
+            self.send_json(ASSET_STORE.create_subfolder(parent_path, name))
+        except (ValueError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_folders_rename(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        folder_path = str(data.get("folder_path", "")).strip()
+        new_name = str(data.get("new_name", "")).strip()
+        try:
+            self.send_json(ASSET_STORE.rename_subfolder(folder_path, new_name))
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_folders_delete(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        folder_path = str(data.get("folder_path", "")).strip()
+        dry_run = bool(data.get("dry_run", False))
+        mode = str(data.get("mode", "record_only")).strip().lower()
+        try:
+            self.send_json(
+                ASSET_STORE.delete_subfolder(
+                    folder_path,
+                    dry_run=dry_run,
+                    permanent=(mode == "permanent"),
+                )
+            )
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
     def handle_recorder_assets_list(self, parsed: Any) -> None:
         if not self.require_local_control():
             return
         query = parse_qs(parsed.query)
         starred_raw = query.get("starred", [""])[0].strip().lower()
         starred = True if starred_raw in {"1", "true"} else (False if starred_raw in {"0", "false"} else None)
-        assets = ASSET_STORE.list_assets(
+        missing_raw = query.get("missing", [""])[0].strip().lower()
+        missing = True if missing_raw in {"1", "true"} else (False if missing_raw in {"0", "false"} else None)
+        recursive_raw = query.get("recursive", ["1"])[0].strip().lower()
+        recursive = recursive_raw not in {"0", "false"}
+        listed = ASSET_STORE.list_assets_with_facets(
             room_id=query.get("room_id", [""])[0],
+            directory_id=query.get("directory_id", [""])[0],
+            folder_path=query.get("folder_path", [""])[0],
+            recursive=recursive,
             platform=query.get("platform", [""])[0],
             container=query.get("container", [""])[0],
             starred=starred,
             tag=query.get("tag", [""])[0],
+            source=query.get("source", [""])[0],
+            missing=missing,
+            sort=query.get("sort", ["created_desc"])[0],
             q=query.get("q", [""])[0],
         )
-        self.send_json({"ok": True, "assets": assets})
+        self.send_json({"ok": True, **listed})
 
     def handle_recorder_asset_update(self) -> None:
         data = self._parse_json_post()
@@ -2139,8 +2297,106 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             [str(i) for i in ids],
             starred=data["starred"] if "starred" in data else None,
             add_tags=data["add_tags"] if isinstance(data.get("add_tags"), list) else None,
+            remove_tags=data["remove_tags"] if isinstance(data.get("remove_tags"), list) else None,
         )
         self.send_json({"ok": True, "assets": updated})
+
+    def handle_recorder_asset_rename(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        asset_id = str(data.get("id", "")).strip()
+        new_name = str(data.get("new_name", "")).strip()
+        sync_title = bool(data.get("sync_title", True))
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            asset = ASSET_STORE.rename_asset(asset_id, new_name, sync_title=sync_title)
+            self.send_json({"ok": True, "asset": asset})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_move(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        ids = data.get("ids")
+        target_dir = str(data.get("target_dir", "")).strip()
+        if not isinstance(ids, list):
+            self.send_json({"error": "请提供要移动的素材 ID 列表。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            self.send_json(ASSET_STORE.move_assets([str(i) for i in ids], target_dir))
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_import(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        files = data.get("files")
+        target_dir = str(data.get("target_dir", "")).strip()
+        if not isinstance(files, list):
+            self.send_json({"error": "请提供要导入的文件路径列表。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            self.send_json(ASSET_STORE.import_files([str(p) for p in files], target_dir=target_dir))
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_thumbnail(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        asset_id = str(data.get("id", "")).strip()
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        seek_raw = data.get("seek_sec")
+        seek_sec = float(seek_raw) if seek_raw is not None else None
+        try:
+            asset = ASSET_STORE.regenerate_thumbnail(asset_id, seek_sec=seek_sec)
+            self.send_json({"ok": True, "asset": asset})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, RuntimeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_reprobe(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        asset_id = str(data.get("id", "")).strip()
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            asset = ASSET_STORE.reprobe_asset(asset_id)
+            self.send_json({"ok": True, "asset": asset})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, RuntimeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_prune_missing(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        directory_id = str(data.get("directory_id", "")).strip()
+        self.send_json(ASSET_STORE.prune_missing_assets(directory_id=directory_id))
 
     def handle_recorder_asset_trim(self) -> None:
         data = self._parse_json_post()

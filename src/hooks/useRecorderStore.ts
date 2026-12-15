@@ -1,4 +1,11 @@
-import type { MediaAsset, RecorderAssetFilter, RecorderServiceStatus } from 'shared/electron-api'
+import type {
+  AssetDirectoryInfo,
+  AssetListFacets,
+  AssetScanSummary,
+  MediaAsset,
+  RecorderAssetFilter,
+  RecorderServiceStatus,
+} from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { create } from 'zustand'
 
@@ -7,10 +14,14 @@ const RECORDER_POLL_INTERVAL_MS = 2500
 interface RecorderStoreState {
   status: RecorderServiceStatus | null
   assets: MediaAsset[]
+  directories: AssetDirectoryInfo[]
+  assetFacets: AssetListFacets
+  scanning: boolean
   mediaBaseUrl: string
   assetFilter: RecorderAssetFilter
   setStatus: (status: RecorderServiceStatus | null) => void
-  setAssets: (assets: MediaAsset[], mediaBaseUrl?: string) => void
+  setAssets: (assets: MediaAsset[], mediaBaseUrl?: string, facets?: AssetListFacets) => void
+  setDirectories: (directories: AssetDirectoryInfo[]) => void
   setAssetFilter: (filter: RecorderAssetFilter) => void
   beginMutation: () => number
   commitMutation: (epoch: number, status: RecorderServiceStatus) => boolean
@@ -18,6 +29,12 @@ interface RecorderStoreState {
   ensureReady: () => Promise<RecorderServiceStatus | null>
   pollOnce: () => Promise<RecorderServiceStatus | null>
   refreshAssets: (overrideFilter?: RecorderAssetFilter) => Promise<MediaAsset[]>
+  refreshDirectories: () => Promise<AssetDirectoryInfo[]>
+  scanDirectories: (payload?: {
+    directory_id?: string
+    folder_path?: string
+    prune_missing?: boolean
+  }) => Promise<AssetScanSummary | null>
   acquirePolling: () => void
   releasePolling: () => void
 }
@@ -29,6 +46,13 @@ let activeMutations = 0
 let pollSeq = 0
 let lastAssetFingerprint = ''
 let ensurePromise: Promise<RecorderServiceStatus | null> | null = null
+
+const EMPTY_FACETS: AssetListFacets = {
+  tags: [],
+  platforms: [],
+  totalBytes: 0,
+  totalDurationSec: 0,
+}
 
 function stopTimer() {
   if (timer !== null) {
@@ -48,12 +72,15 @@ function ensureTimer(getState: () => RecorderStoreState) {
 function assetFingerprint(status: RecorderServiceStatus | null): string {
   const data = status?.data
   if (!data) return ''
-  return `${data.asset_count}:${data.active_post_processes}:${data.active_recordings}`
+  return `${data.asset_count}:${data.active_post_processes}:${data.active_recordings}:${data.directory_count ?? 0}:${data.missing_asset_count ?? 0}`
 }
 
 export const useRecorderStore = create<RecorderStoreState>((set, get) => ({
   status: null,
   assets: [],
+  directories: [],
+  assetFacets: EMPTY_FACETS,
+  scanning: false,
   mediaBaseUrl: 'http://127.0.0.1:5000/',
   assetFilter: {},
   setStatus: next => {
@@ -65,11 +92,15 @@ export const useRecorderStore = create<RecorderStoreState>((set, get) => ({
       stopTimer()
     }
   },
-  setAssets: (assets, mediaBaseUrl) => {
+  setAssets: (assets, mediaBaseUrl, facets) => {
     set(state => ({
       assets,
       mediaBaseUrl: mediaBaseUrl || state.mediaBaseUrl,
+      assetFacets: facets ?? state.assetFacets,
     }))
+  },
+  setDirectories: directories => {
+    set({ directories })
   },
   setAssetFilter: filter => {
     set({ assetFilter: filter })
@@ -88,12 +119,46 @@ export const useRecorderStore = create<RecorderStoreState>((set, get) => ({
   endMutation: () => {
     activeMutations = Math.max(0, activeMutations - 1)
   },
+  refreshDirectories: async () => {
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.listDirectories)
+      if (res.ok) {
+        get().setDirectories(res.directories)
+        return res.directories
+      }
+    } catch {}
+    return get().directories
+  },
+  scanDirectories: async payload => {
+    set({ scanning: true })
+    try {
+      const res = await window.ipcRenderer.invoke(
+        IPC_CHANNELS.tasks.recorder.scanDirectories,
+        payload,
+      )
+      if (res.ok) {
+        if (res.directories) {
+          get().setDirectories(res.directories)
+        }
+        await get().refreshAssets()
+        return res.scan ?? null
+      }
+      return null
+    } finally {
+      set({ scanning: false })
+    }
+  },
   refreshAssets: async overrideFilter => {
     const filter = overrideFilter ?? get().assetFilter
     try {
       const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.listAssets, filter)
       if (res.ok) {
-        get().setAssets(res.assets, res.mediaBaseUrl)
+        get().setAssets(res.assets, res.mediaBaseUrl, {
+          tags: res.all_tags ?? [],
+          platforms: res.all_platforms ?? [],
+          totalBytes: res.total_bytes ?? 0,
+          totalDurationSec: res.total_duration_sec ?? 0,
+        })
         return res.assets
       }
     } catch {}
@@ -113,6 +178,7 @@ export const useRecorderStore = create<RecorderStoreState>((set, get) => ({
       if (next.serviceRunning && fp !== lastAssetFingerprint) {
         lastAssetFingerprint = fp
         void get().refreshAssets()
+        void get().refreshDirectories()
       }
       return next
     } catch {
@@ -131,6 +197,7 @@ export const useRecorderStore = create<RecorderStoreState>((set, get) => ({
         if (get().commitMutation(epoch, next) && next.serviceRunning) {
           lastAssetFingerprint = assetFingerprint(next)
           void get().refreshAssets()
+          void get().refreshDirectories()
         }
         return next
       } catch {

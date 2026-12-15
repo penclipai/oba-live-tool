@@ -133,6 +133,9 @@ export default function Recorder() {
   const { toast } = useToast()
   const status = useRecorderStore(state => state.status)
   const assets = useRecorderStore(state => state.assets)
+  const directories = useRecorderStore(state => state.directories)
+  const assetFacets = useRecorderStore(state => state.assetFacets)
+  const scanning = useRecorderStore(state => state.scanning)
   const mediaBaseUrl = useRecorderStore(state => state.mediaBaseUrl)
   const assetFilter = useRecorderStore(state => state.assetFilter)
   const setAssetFilter = useRecorderStore(state => state.setAssetFilter)
@@ -142,6 +145,8 @@ export default function Recorder() {
   const ensureReady = useRecorderStore(state => state.ensureReady)
   const pollOnce = useRecorderStore(state => state.pollOnce)
   const refreshAssets = useRecorderStore(state => state.refreshAssets)
+  const refreshDirectories = useRecorderStore(state => state.refreshDirectories)
+  const scanDirectories = useRecorderStore(state => state.scanDirectories)
   const acquirePolling = useRecorderStore(state => state.acquirePolling)
   const releasePolling = useRecorderStore(state => state.releasePolling)
 
@@ -343,14 +348,17 @@ export default function Recorder() {
           <TabsContent value="assets" className="mt-0 space-y-3">
             <AssetLibrary
               assets={assets}
+              directories={directories}
+              facets={assetFacets}
               mediaBaseUrl={mediaBaseUrl}
               filter={assetFilter}
+              scanning={scanning}
               onFilterChange={setAssetFilter}
               onSelectAsset={asset => setInspectedAssetId(asset.id)}
               onRefresh={async () => {
-                await refreshAssets()
-                await pollOnce()
+                await Promise.all([refreshAssets(), refreshDirectories(), pollOnce()])
               }}
+              onScan={scanDirectories}
             />
           </TabsContent>
         </Tabs>
@@ -375,13 +383,15 @@ export default function Recorder() {
 
       <AssetInspectorSheet
         asset={inspectedAsset}
+        allAssets={assets}
+        directories={directories}
         mediaBaseUrl={mediaBaseUrl}
         onOpenChange={open => {
           if (!open) setInspectedAssetId(null)
         }}
+        onSelectAsset={next => setInspectedAssetId(next.id)}
         onChanged={async next => {
-          await refreshAssets()
-          await pollOnce()
+          await Promise.all([refreshAssets(), refreshDirectories(), pollOnce()])
           if (next === null) {
             setInspectedAssetId(null)
           } else if (next) {

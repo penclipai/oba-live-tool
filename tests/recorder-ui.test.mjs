@@ -415,7 +415,7 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   s1.setPlaybackRate(1.5)
   s1.setLogExpanded(true)
   s1.setLogOnlyErrors(true)
-  s1.setSettingsTab('cookies')
+  s1.setSettingsTab('notify')
   s1.setSelectedCookiePlatform('B站直播')
   s1.setAssetFilter({
     directory_id: 'missing-dir',
@@ -438,7 +438,7 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   assert.equal(s2.playbackRate, 1.5)
   assert.equal(s2.logExpanded, false)
   assert.equal(s2.logOnlyErrors, true)
-  assert.equal(s2.settingsTab, 'cookies')
+  assert.equal(s2.settingsTab, 'notify')
   assert.equal(s2.selectedCookiePlatform, 'B站直播')
   assert.equal(s2.assetFilter.directory_id, 'missing-dir')
   assert.equal(s2.assetFilter.starred, true)

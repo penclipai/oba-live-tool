@@ -158,4 +158,32 @@ export function setupRecorderIpcHandlers() {
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.openAsset, (_, id) => {
     return videoRecorderService.openAsset(id)
   })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.getNotifyConfig, () => {
+    return videoRecorderService.getNotifyConfig()
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.updateNotifyConfig, (_, patch) => {
+    return videoRecorderService.updateNotifyConfig(patch)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.testNotify, (_, override) => {
+    return videoRecorderService.testNotify(override)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.getNotifyHistory, () => {
+    return videoRecorderService.getNotifyHistory()
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.retryNotify, (_, id) => {
+    return videoRecorderService.retryNotify(id)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.clearNotifyHistory, () => {
+    return videoRecorderService.clearNotifyHistory()
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.resetNotifyCircuit, () => {
+    return videoRecorderService.resetNotifyCircuit()
+  })
 }

@@ -57,3 +57,4 @@ manage or clip recorded media assets without switching apps.
   per-platform Cookie pool shared with Relay).
 - Explicit safety states: disk space guard badge, processing lock indicator on
   busy assets, and Recycle Bin deletion only after backend lock verification.
+- PushPlus live-start notifications: independent per-room `自动录制` and `开播通知` switches (supporting notify-only rooms even when disk is low or recording concurrency is full), persistent `notify_state.json` restart idempotency, 2-check offline re-arming, 3s multi-room burst merge, 4/min rate limit, and automatic circuit breaking on PushPlus error codes `900`/`905`/`888`.

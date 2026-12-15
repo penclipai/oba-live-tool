@@ -18,8 +18,11 @@ from urllib.request import Request, urlopen
 import local_proxy.server as server_module
 from local_proxy.assets import AssetBusyError, AssetStore
 from local_proxy.cookies import PlatformCookieStore
+from local_proxy.notifier import PushPlusNotifier, is_in_quiet_hours, mask_token, render_template_safe
 from local_proxy.recorder import RecorderManager
 from local_proxy.server import LocalProxyHandler, ProxySettings
+import datetime
+import os
 
 
 def _post_json(url: str, payload: dict[str, object]) -> dict[str, object]:
@@ -711,6 +714,266 @@ class RecorderInvariantTests(unittest.TestCase):
         finally:
             proxy_srv.shutdown()
             proxy_srv.server_close()
+
+
+class PushPlusNotifierTests(unittest.TestCase):
+    def _start_mock_pushplus(self) -> tuple[ThreadingHTTPServer, str, list[dict[str, object]], dict[str, object]]:
+        requests_log: list[dict[str, object]] = []
+        mock_state: dict[str, object] = {"code": 200, "msg": "ok"}
+
+        class _MockHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                requests_log.append(body)
+                resp_payload = {"code": mock_state["code"], "msg": mock_state["msg"]}
+                encoded = json.dumps(resp_payload).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}/send", requests_log, mock_state
+
+    def test_notifier_edge_debounce_burst_circuit_and_restart_idempotency(self) -> None:
+        mock_srv, mock_url, sent, mock_state = self._start_mock_pushplus()
+        prev_override = os.environ.get("VIDEO_BOX_PUSHPLUS_URL")
+        os.environ["VIDEO_BOX_PUSHPLUS_URL"] = mock_url
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg_dir = root / "config"
+                notifier = PushPlusNotifier(
+                    root,
+                    cfg_dir,
+                    burst_merge_sec=0.12,
+                    rate_limit_max=4,
+                    rate_limit_window_sec=1.0,
+                    circuit_cooldown_sec=60.0,
+                )
+                try:
+                    # Observing live while unconfigured must NOT consume notified_current_live
+                    unconfigured = notifier.observe_room_status(
+                        room_id="r1",
+                        is_live=True,
+                        anchor="主播一号",
+                        platform="抖音直播",
+                        url="https://live.douyin.com/111",
+                        title="试播",
+                        notify_enabled=True,
+                    )
+                    self.assertEqual("skipped:not_configured", unconfigured)
+
+                    updated = notifier.update_config({
+                        "enabled": True,
+                        "token": "secret_pushplus_token_1234",
+                        "channel": "wechat",
+                        "cooldown_sec": 0,
+                        "title_template": "【开播】{anchor} - {title}",
+                    })
+                    pub = updated["config"]
+                    self.assertTrue(pub["token_configured"])
+                    self.assertEqual("secr****1234", pub["token_preview"])
+                    self.assertNotIn("token", pub)
+
+                    # Updating non-token field with empty token keeps existing token intact
+                    keep_res = notifier.update_config({"token": "", "channel": "webhook"})
+                    self.assertTrue(keep_res["config"]["token_configured"])
+                    self.assertEqual("webhook", keep_res["config"]["channel"])
+
+                    # Stray braces in title should not crash template formatting
+                    rendered = render_template_safe("【开播】{anchor} {title}", {"anchor": "A", "title": "{raw_json}"})
+                    self.assertEqual("【开播】A {raw_json}", rendered)
+
+                    # Quiet hours overnight span
+                    self.assertTrue(is_in_quiet_hours(datetime.datetime(2026, 1, 1, 23, 30), "23:00", "08:00"))
+                    self.assertFalse(is_in_quiet_hours(datetime.datetime(2026, 1, 1, 12, 0), "23:00", "08:00"))
+
+                    # 1) Transition to live pushes once
+                    r1 = notifier.observe_room_status(
+                        room_id="r1",
+                        is_live=True,
+                        anchor="主播一号",
+                        platform="抖音直播",
+                        url="https://live.douyin.com/111",
+                        title="{限时活动}",
+                        notify_enabled=True,
+                    )
+                    self.assertEqual("queued:live_start", r1)
+                    time.sleep(0.35)
+                    self.assertEqual(1, len(sent))
+                    self.assertIn("主播一号", str(sent[0]["title"]))
+
+                    # 2) Duplicate live + transient resolve error + single offline check must NOT re-push
+                    self.assertIsNone(
+                        notifier.observe_room_status(
+                            room_id="r1", is_live=True, anchor="主播一号", platform="抖音直播", url="https://live.douyin.com/111", notify_enabled=True
+                        )
+                    )
+                    self.assertIsNone(
+                        notifier.observe_room_status(
+                            room_id="r1", is_live=None, anchor="主播一号", platform="抖音直播", url="https://live.douyin.com/111", notify_enabled=True, resolve_error="timeout"
+                        )
+                    )
+                    self.assertEqual(
+                        "debouncing:offline",
+                        notifier.observe_room_status(
+                            room_id="r1", is_live=False, anchor="主播一号", platform="抖音直播", url="https://live.douyin.com/111", notify_enabled=True
+                        ),
+                    )
+                    self.assertEqual(1, len(sent))
+
+                    # Restart idempotency: fresh instance sees r1 is already notified & live
+                    notifier.stop()
+                    notifier2 = PushPlusNotifier(root, cfg_dir, burst_merge_sec=0.12)
+                    try:
+                        self.assertIsNone(
+                            notifier2.observe_room_status(
+                                room_id="r1", is_live=True, anchor="主播一号", platform="抖音直播", url="https://live.douyin.com/111", notify_enabled=True
+                            )
+                        )
+                        time.sleep(0.25)
+                        self.assertEqual(1, len(sent))
+
+                        # Two offline checks re-arm r1, then live pushes again
+                        notifier2.observe_room_status(room_id="r1", is_live=False, anchor="主播一号", platform="抖音直播", url="https://live.douyin.com/111", notify_enabled=True)
+                        rearmed = notifier2.observe_room_status(room_id="r1", is_live=False, anchor="主播一号", platform="抖音直播", url="https://live.douyin.com/111", notify_enabled=True)
+                        self.assertEqual("rearmed:offline", rearmed)
+
+                        # Burst merge r1 + r2 in one PushPlus message
+                        notifier2.observe_room_status(room_id="r1", is_live=True, anchor="主播一号", platform="抖音直播", url="https://live.douyin.com/111", notify_enabled=True)
+                        notifier2.observe_room_status(room_id="r2", is_live=True, anchor="主播二号", platform="B站直播", url="https://live.bilibili.com/222", notify_enabled=True)
+                        time.sleep(0.35)
+                        self.assertEqual(2, len(sent))
+                        self.assertIn("2 个直播间", str(sent[1]["title"]))
+
+                        # Circuit breaker on PushPlus code 905
+                        mock_state["code"] = 905
+                        mock_state["msg"] = "未实名认证"
+                        test_fail = notifier2.send_test()
+                        self.assertFalse(test_fail["ok"])
+                        self.assertTrue(notifier2.get_summary()["circuit_open"])
+                        self.assertEqual("905", notifier2.get_summary()["circuit_code"])
+
+                        # Saving new token automatically resets circuit breaker
+                        mock_state["code"] = 200
+                        mock_state["msg"] = "ok"
+                        notifier2.update_config({"token": "new_verified_token_9999"})
+                        self.assertFalse(notifier2.get_summary()["circuit_open"])
+                        test_ok = notifier2.send_test()
+                        self.assertTrue(test_ok["ok"])
+                    finally:
+                        notifier2.stop()
+                finally:
+                    notifier.stop()
+        finally:
+            if prev_override is None:
+                os.environ.pop("VIDEO_BOX_PUSHPLUS_URL", None)
+            else:
+                os.environ["VIDEO_BOX_PUSHPLUS_URL"] = prev_override
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_notify_only_room_runs_even_on_low_disk_and_http_routes(self) -> None:
+        mock_srv, mock_url, sent, _ = self._start_mock_pushplus()
+        prev_override = os.environ.get("VIDEO_BOX_PUSHPLUS_URL")
+        os.environ["VIDEO_BOX_PUSHPLUS_URL"] = mock_url
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                assets = AssetStore(root, lambda: "", lambda: "")
+                cookies = PlatformCookieStore(root / "config")
+                notifier = PushPlusNotifier(root, root / "config", burst_merge_sec=0.05)
+                notifier.update_config({"enabled": True, "token": "notify_only_tok_5678"})
+
+                resolve_calls = 0
+
+                def fake_resolve(url: str, quality: str, cookie: str, proxy_addr: str) -> SimpleNamespace:
+                    nonlocal resolve_calls
+                    resolve_calls += 1
+                    return SimpleNamespace(
+                        ok=True,
+                        is_live=True,
+                        platform="抖音直播",
+                        anchor_name="只通知不录制主播",
+                        title="夜间杂谈",
+                        codec="H264",
+                        selected_type="flv",
+                    )
+
+                low_disk = lambda _p: SimpleNamespace(total=100 * 1024**3, used=99.9 * 1024**3, free=100 * 1024**2)
+                manager = RecorderManager(
+                    root,
+                    assets,
+                    cookies,
+                    fake_resolve,
+                    lambda: "nonexistent-ffmpeg-should-not-spawn",
+                    lambda _u: "抖音直播",
+                    disk_usage_fn=low_disk,
+                    notifier=notifier,
+                )
+                try:
+                    added = manager.add_tasks([{
+                        "room_url": "https://live.douyin.com/notifyonly",
+                        "monitor_enabled": False,
+                        "notify_enabled": True,
+                    }])
+                    self.assertEqual(1, added["added"])
+                    manager.set_monitor(True)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not sent:
+                        time.sleep(0.05)
+                    self.assertEqual(1, len(sent))
+                    self.assertEqual(1, resolve_calls)
+                    self.assertEqual(0, manager.active_recording_count())
+                    snap = manager.snapshot()
+                    self.assertTrue(snap["tasks"][0]["last_notified_at"])
+                finally:
+                    manager.stop_all(wait=True, timeout=1.0, shutdown=True)
+
+            # Verify HTTP routes against LocalProxyHandler
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                server_module.configure_data_dir(root)
+                proxy_srv, proxy_base = _start_server()
+                try:
+                    cfg_get = _get_json(f"{proxy_base}/api/recorder/notify/config")
+                    self.assertTrue(cfg_get["ok"])
+                    self.assertFalse(cfg_get["config"]["token_configured"])
+
+                    cfg_post = _post_json(
+                        f"{proxy_base}/api/recorder/notify/config",
+                        {"enabled": True, "token": "http_route_tok_4321", "channel": "wechat"},
+                    )
+                    self.assertTrue(cfg_post["config"]["token_configured"])
+                    self.assertEqual("http****4321", cfg_post["config"]["token_preview"])
+
+                    test_res = _post_json(f"{proxy_base}/api/recorder/notify/test", {})
+                    self.assertTrue(test_res["ok"])
+                    hist = _get_json(f"{proxy_base}/api/recorder/notify/history")
+                    self.assertGreaterEqual(len(hist["history"]), 1)
+
+                    cleared = _post_json(f"{proxy_base}/api/recorder/notify/clear-history", {})
+                    self.assertTrue(cleared["ok"])
+                    self.assertEqual(0, len(cleared["history"]))
+                finally:
+                    proxy_srv.shutdown()
+                    proxy_srv.server_close()
+                    server_module.RECORDER.stop_all(wait=True, timeout=1.0, shutdown=False)
+        finally:
+            if prev_override is None:
+                os.environ.pop("VIDEO_BOX_PUSHPLUS_URL", None)
+            else:
+                os.environ["VIDEO_BOX_PUSHPLUS_URL"] = prev_override
+            mock_srv.shutdown()
+            mock_srv.server_close()
 
 
 if __name__ == "__main__":

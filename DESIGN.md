@@ -61,3 +61,4 @@ accessible names for icon-only controls.
 - Library drawers open inside a right slide-over `Sheet` container containing the HTML5 player, current-frame cover picker, lossless Quick Trim bar, `.srt` cue navigation, and disk location actions.
 - Always supply explicit single-line labels inside `<SelectValue>` whenever
   `<SelectItem>` includes multi-line descriptions.
+- Live-start PushPlus alerts live inside `/recorder` with a per-room bell toggle and `仅通知` outline badge (sky accent for notify-only polling), plus a fifth `开播推送` tab in the settings `Sheet` displaying masked tokens, delivery diagnostics, and circuit-breaker banners.

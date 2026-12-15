@@ -155,6 +155,7 @@ export default function Recorder() {
 
   const activeTab = useRecorderStore(state => state.activeTab)
   const setActiveTab = useRecorderStore(state => state.setActiveTab)
+  const setSettingsTab = useRecorderStore(state => state.setSettingsTab)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [inspectedRoomId, setInspectedRoomId] = useState<string | null>(null)
   const [inspectedAssetId, setInspectedAssetId] = useState<string | null>(null)
@@ -233,6 +234,22 @@ export default function Recorder() {
       }),
     )
   }
+
+  const handleToggleRoomNotify = async (task: RecorderRoomTask, enabled: boolean) => {
+    const res = await runMutation(() =>
+      window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateTask, task.id, {
+        notify_enabled: enabled,
+      }),
+    )
+    if (res?.serviceRunning) {
+      toast.success(enabled ? '已开启该房间的开播推送' : '已关闭该房间的开播推送')
+    }
+  }
+
+  const handleOpenNotifySettings = useCallback(() => {
+    setSettingsTab('notify')
+    setSettingsOpen(true)
+  }, [setSettingsTab])
 
   const handleControlTask = async (task: RecorderRoomTask, action: 'start' | 'stop') => {
     const res = await runMutation(() =>
@@ -317,9 +334,16 @@ export default function Recorder() {
             disabled={isUnsupported}
             onClick={() => setSettingsOpen(true)}
             data-testid="recorder-settings-btn"
+            className="relative"
           >
             <Settings className="mr-1.5 h-4 w-4" />
             录制设置
+            {data?.notify?.circuit_open && (
+              <span
+                className="ml-1.5 h-2 w-2 rounded-full bg-destructive"
+                title="PushPlus 自动推送当前处于熔断保护状态"
+              />
+            )}
           </Button>
         </div>
       </div>
@@ -340,12 +364,16 @@ export default function Recorder() {
               defaultQuality={data?.settings.quality ?? 'OD'}
               diskLow={summary.diskLow}
               disabled={isUnsupported}
+              monitorRunning={monitorRunning}
+              notifySummary={data?.notify ?? null}
               onAddTasks={handleAddTasks}
               onToggleMonitor={handleToggleRoomMonitor}
+              onToggleNotify={handleToggleRoomNotify}
               onControlTask={handleControlTask}
               onDeleteTask={handleDeleteTask}
               onInspectTask={task => setInspectedRoomId(task.id)}
               onStopAll={handleStopAll}
+              onOpenNotifySettings={handleOpenNotifySettings}
             />
           </TabsContent>
 

@@ -5,6 +5,10 @@ import type {
   AssetDirectoryInfo,
   AssetScanSummary,
   MediaAsset,
+  PushHistoryEntry,
+  PushPlusConfig,
+  PushPlusSummary,
+  PushPlusUpdateConfigInput,
   RecorderAddTaskInput,
   RecorderAssetFilter,
   RecorderEventEntry,
@@ -1001,6 +1005,178 @@ export class VideoRecorderService {
     }
     const err = await shell.openPath(filePath)
     return err ? { ok: false, error: err } : { ok: true }
+  }
+
+  async getNotifyConfig() {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        config: PushPlusConfig
+        summary: PushPlusSummary
+      }>('api/recorder/notify/config', { timeoutMs: 5000 })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '读取推送配置失败。',
+      }
+    }
+  }
+
+  async updateNotifyConfig(patch: PushPlusUpdateConfigInput) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      const res = await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        config: PushPlusConfig
+        summary: PushPlusSummary
+        snapshot?: RecorderSnapshot
+      }>('api/recorder/notify/config', {
+        method: 'POST',
+        body: JSON.stringify(patch ?? {}),
+        timeoutMs: 8000,
+      })
+      if (res.snapshot) {
+        this.lastData = res.snapshot
+      }
+      return res
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '保存推送配置失败。',
+      }
+    }
+  }
+
+  async testNotify(override?: PushPlusUpdateConfigInput) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      const res = await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        entry?: PushHistoryEntry
+        history?: PushHistoryEntry[]
+        summary?: PushPlusSummary
+        snapshot?: RecorderSnapshot
+      }>('api/recorder/notify/test', {
+        method: 'POST',
+        body: JSON.stringify(override ?? {}),
+        timeoutMs: 15000,
+      })
+      if (res.snapshot) {
+        this.lastData = res.snapshot
+      }
+      return res
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '发送测试推送失败。',
+      }
+    }
+  }
+
+  async getNotifyHistory() {
+    const failure = await this.ensureRunning()
+    if (failure) {
+      return {
+        ok: false,
+        history: [] as PushHistoryEntry[],
+        error: failure.error ?? '录制服务未运行。',
+      }
+    }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        history: PushHistoryEntry[]
+        summary: PushPlusSummary
+      }>('api/recorder/notify/history', { timeoutMs: 5000 })
+    } catch (error) {
+      return {
+        ok: false,
+        history: [] as PushHistoryEntry[],
+        error: error instanceof Error ? error.message : '读取推送历史失败。',
+      }
+    }
+  }
+
+  async retryNotify(id: string) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      const res = await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        entry?: PushHistoryEntry
+        history?: PushHistoryEntry[]
+        summary?: PushPlusSummary
+        snapshot?: RecorderSnapshot
+      }>('api/recorder/notify/retry', {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+        timeoutMs: 15000,
+      })
+      if (res.snapshot) {
+        this.lastData = res.snapshot
+      }
+      return res
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '重试推送失败。',
+      }
+    }
+  }
+
+  async clearNotifyHistory() {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      const res = await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        history: PushHistoryEntry[]
+        summary: PushPlusSummary
+        snapshot?: RecorderSnapshot
+      }>('api/recorder/notify/clear-history', {
+        method: 'POST',
+        body: '{}',
+        timeoutMs: 5000,
+      })
+      if (res.snapshot) {
+        this.lastData = res.snapshot
+      }
+      return res
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '清空推送历史失败。',
+      }
+    }
+  }
+
+  async resetNotifyCircuit() {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      const res = await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        summary: PushPlusSummary
+        snapshot?: RecorderSnapshot
+      }>('api/recorder/notify/reset-circuit', {
+        method: 'POST',
+        body: '{}',
+        timeoutMs: 5000,
+      })
+      if (res.snapshot) {
+        this.lastData = res.snapshot
+      }
+      return res
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '解除推送熔断失败。',
+      }
+    }
   }
 }
 

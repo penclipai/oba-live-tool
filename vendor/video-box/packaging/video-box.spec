@@ -35,6 +35,7 @@ hiddenimports = [
     "execjs",
     "local_proxy.cookies",
     "local_proxy.assets",
+    "local_proxy.notifier",
     "local_proxy.recorder",
 ]
 

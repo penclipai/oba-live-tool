@@ -511,3 +511,115 @@ test('batchDeleteAssets skips busy 409 items and reports partial success', async
   assert.equal(res.failed[0].id, 'busy-id')
   assert.deepEqual(JSON.parse(JSON.stringify(h.trashed)), [a2])
 })
+
+test('PushPlus notify service methods forward masked config, test, retry, history, and circuit reset', async () => {
+  const seen = []
+  const summary = {
+    enabled: true,
+    token_configured: true,
+    token_preview: 'abcd****wxyz',
+    channel: 'wechat',
+    circuit_open: false,
+    circuit_open_until: 0,
+    circuit_code: '',
+    circuit_reason: '',
+    pending_count: 0,
+    history_count: 1,
+    recent_failed_count: 0,
+    last_entry: null,
+  }
+  const h = loadServices({
+    fetchImpl: async (url, options = {}) => {
+      const body = options.body ? JSON.parse(options.body) : null
+      seen.push({ url, method: options.method || 'GET', body })
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (
+        url.endsWith('/api/recorder/notify/config') &&
+        (!options.method || options.method === 'GET')
+      ) {
+        return jsonResponse({
+          ok: true,
+          config: {
+            enabled: true,
+            token_configured: true,
+            token_preview: 'abcd****wxyz',
+            channel: 'wechat',
+          },
+          summary,
+        })
+      }
+      if (url.endsWith('/api/recorder/notify/config') && options.method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          config: {
+            enabled: true,
+            token_configured: true,
+            token_preview: 'newt****8888',
+            channel: 'webhook',
+          },
+          summary: { ...summary, channel: 'webhook' },
+          snapshot: recorderSnapshot({ notify: { ...summary, channel: 'webhook' } }),
+        })
+      }
+      if (url.endsWith('/api/recorder/notify/test')) {
+        return jsonResponse({
+          ok: true,
+          entry: { id: 'h1', status: 'sent' },
+          history: [{ id: 'h1', status: 'sent' }],
+          summary,
+          snapshot: recorderSnapshot(),
+        })
+      }
+      if (url.endsWith('/api/recorder/notify/history')) {
+        return jsonResponse({ ok: true, history: [{ id: 'h1', status: 'failed' }], summary })
+      }
+      if (url.endsWith('/api/recorder/notify/retry')) {
+        return jsonResponse({
+          ok: true,
+          entry: { id: 'h2', status: 'sent' },
+          history: [{ id: 'h2', status: 'sent' }],
+          summary,
+          snapshot: recorderSnapshot(),
+        })
+      }
+      if (url.endsWith('/api/recorder/notify/clear-history')) {
+        return jsonResponse({ ok: true, history: [], summary, snapshot: recorderSnapshot() })
+      }
+      if (url.endsWith('/api/recorder/notify/reset-circuit')) {
+        return jsonResponse({ ok: true, summary, snapshot: recorderSnapshot() })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const cfg = await recorder.getNotifyConfig()
+  assert.equal(cfg.ok, true)
+  assert.equal(cfg.config.token_preview, 'abcd****wxyz')
+  assert.equal('token' in cfg.config, false)
+
+  const updated = await recorder.updateNotifyConfig({ token: 'newtok_8888', channel: 'webhook' })
+  assert.equal(updated.ok, true)
+  assert.equal(updated.config.channel, 'webhook')
+
+  const tested = await recorder.testNotify({ channel: 'wechat' })
+  assert.equal(tested.ok, true)
+  assert.equal(tested.entry.status, 'sent')
+
+  const hist = await recorder.getNotifyHistory()
+  assert.equal(hist.ok, true)
+  assert.equal(hist.history.length, 1)
+
+  const retried = await recorder.retryNotify('h1')
+  assert.equal(retried.ok, true)
+
+  const cleared = await recorder.clearNotifyHistory()
+  assert.equal(cleared.ok, true)
+
+  const reset = await recorder.resetNotifyCircuit()
+  assert.equal(reset.ok, true)
+
+  assert.ok(
+    seen.some(item => item.url.endsWith('/api/recorder/notify/retry') && item.body.id === 'h1'),
+  )
+})

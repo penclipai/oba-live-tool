@@ -22,8 +22,10 @@ const electronLaunchPreload = path.join(scratch, 'electron-e2e-preload.cjs')
 let application
 let page
 let fixtureServer
+let mockPushPlusServer
 let flvBytes = Buffer.alloc(0)
 const fixtureResponses = new Set()
+const mockPushPlusSent = []
 
 function log(message) {
   process.stdout.write(`${message}\n`)
@@ -165,6 +167,31 @@ async function startFixtureServer() {
   return `http://127.0.0.1:${addr.port}/live.flv`
 }
 
+async function startMockPushPlusServer() {
+  mockPushPlusServer = http.createServer((req, res) => {
+    if (req.method !== 'POST' || !req.url?.startsWith('/send')) {
+      res.writeHead(404)
+      res.end()
+      return
+    }
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.once('end', () => {
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}')
+        mockPushPlusSent.push(parsed)
+      } catch {}
+      const payload = JSON.stringify({ code: 200, msg: 'ok', data: 'e2e-msg-id' })
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      res.end(payload)
+    })
+  })
+  mockPushPlusServer.listen(0, '127.0.0.1')
+  await once(mockPushPlusServer, 'listening')
+  const addr = mockPushPlusServer.address()
+  return `http://127.0.0.1:${addr.port}/send`
+}
+
 async function backendProcesses() {
   const escaped = backendExe.replaceAll("'", "''")
   const command = `$procs = @(Get-CimInstance Win32_Process -Filter "Name='video-box.exe'" | Where-Object { $_.ExecutablePath -eq '${escaped}' }); ConvertTo-Json -Compress -InputObject @($procs | Select-Object ProcessId)`
@@ -218,6 +245,7 @@ await fs.mkdir(profileDir, { recursive: true })
 
 try {
   const fixtureUrl = await startFixtureServer()
+  const mockPushPlusUrl = await startMockPushPlusServer()
 
   await step('launch app and navigate to Recorder workspace', async () => {
     application = await _electron.launch({
@@ -228,7 +256,7 @@ try {
         `--user-data-dir=${profileDir}`,
       ],
       cwd: root,
-      env: { ...process.env, NODE_ENV: 'test' },
+      env: { ...process.env, NODE_ENV: 'test', VIDEO_BOX_PUSHPLUS_URL: mockPushPlusUrl },
       timeout: 45000,
     })
     page = await application.firstWindow()
@@ -601,6 +629,111 @@ try {
   )
 
   await step(
+    'PushPlus config masks secret token, sends test push, and notifies for notify-only room without recording',
+    async () => {
+      await setContentSize(1280, 800)
+      await page.getByTestId('recorder-settings-btn').click()
+      await page.getByTestId('recorder-settings-tab-notify').click()
+
+      const tokenInput = page.getByTestId('pushplus-token-input')
+      await tokenInput.waitFor({ state: 'visible', timeout: 15000 })
+      await tokenInput.fill('E2E_SECRET_PUSHPLUS_TOKEN_9999')
+      await page.getByTestId('pushplus-save-btn').click()
+
+      const cfgRes = await eventually(async () => {
+        const res = await fetch('http://127.0.0.1:5000/api/recorder/notify/config')
+        const txt = await res.text()
+        const json = JSON.parse(txt)
+        if (json.config?.token_configured) {
+          assert.equal(
+            txt.includes('E2E_SECRET_PUSHPLUS_TOKEN_9999'),
+            false,
+            'GET notify/config must never expose plaintext token',
+          )
+          return json
+        }
+        return false
+      }, 'PushPlus token save did not persist masked config')
+      assert.equal(cfgRes.config.token_preview, 'E2E_****9999')
+
+      await page.getByTestId('pushplus-test-btn').click()
+      await page.getByTestId('pushplus-test-feedback').waitFor({ state: 'visible' })
+      await eventually(
+        async () => mockPushPlusSent.some(item => String(item.title || '').includes('[测试]')),
+        'Mock PushPlus endpoint did not receive test push',
+      )
+      await assertNoHorizontalOverflow()
+      await page.screenshot({ path: path.join(reportDir, 'recorder-notify-settings-1280.png') })
+
+      await page
+        .locator('[data-slot="sheet-content"]')
+        .getByRole('button', { name: 'Close' })
+        .click()
+      await page.locator('[data-slot="sheet-overlay"]').waitFor({ state: 'detached' })
+
+      // Pause monitor_enabled on the existing recording room so only the notify-only room polls
+      const initialSnap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+      const mainTaskId = initialSnap.tasks[0]?.id
+      assert.ok(mainTaskId, 'Expected primary fixture room task')
+      await page.evaluate(
+        id =>
+          window.ipcRenderer.invoke('tasks:recorder:updateTask', id, { monitor_enabled: false }),
+        mainTaskId,
+      )
+
+      const addMonitorBtn = page.getByTestId('add-mode-monitor')
+      const addNotifyBtn = page.getByTestId('add-mode-notify')
+      await addMonitorBtn.click()
+      assert.equal(await addMonitorBtn.getAttribute('aria-pressed'), 'false')
+      assert.equal(await addNotifyBtn.getAttribute('aria-pressed'), 'true')
+
+      const notifyOnlyUrl = `${fixtureUrl}?notify=1`
+      await page.getByTestId('recorder-add-input').fill(notifyOnlyUrl)
+      await page.getByTestId('recorder-add-btn').click()
+
+      const notifyTaskId = await eventually(async () => {
+        const snap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+        return snap.tasks.find(t => t.room_url === notifyOnlyUrl)?.id ?? false
+      }, 'Notify-only room was not added')
+
+      // Restore add mode toggles and start global monitor
+      await addMonitorBtn.click()
+      await addNotifyBtn.click()
+      await page.getByTestId('recorder-monitor-toggle').click()
+
+      await eventually(
+        async () =>
+          mockPushPlusSent.some(
+            item =>
+              !String(item.title || '').includes('[测试]') &&
+              String(item.title || '').includes('开播'),
+          ),
+        'Notify-only room did not emit live_start PushPlus message',
+      )
+
+      const duringMonitorSnap = await (
+        await fetch('http://127.0.0.1:5000/api/recorder/status')
+      ).json()
+      assert.equal(
+        duringMonitorSnap.active_recordings,
+        0,
+        'Notify-only room must NOT start FFmpeg recording',
+      )
+
+      await page.getByTestId('recorder-monitor-toggle').click()
+      await page.evaluate(
+        ([nId, mId]) =>
+          Promise.all([
+            window.ipcRenderer.invoke('tasks:recorder:deleteTask', nId),
+            window.ipcRenderer.invoke('tasks:recorder:updateTask', mId, { monitor_enabled: true }),
+          ]),
+        [notifyTaskId, mainTaskId],
+      )
+      await page.evaluate(() => window.ipcRenderer.invoke('tasks:recorder:setMonitor', false))
+    },
+  )
+
+  await step(
     'app quit while recording gracefully finalizes file and exits all sidecars',
     async () => {
       const startBtn = page.getByRole('button', { name: '立即录制' }).first()
@@ -646,6 +779,9 @@ try {
   }
   if (fixtureServer) {
     fixtureServer.close()
+  }
+  if (mockPushPlusServer) {
+    mockPushPlusServer.close()
   }
   const finalReport = path.join(reportDir, 'report.json')
   await fs.writeFile(

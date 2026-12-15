@@ -1,5 +1,8 @@
 import {
+  AlertTriangle,
   ArrowRightLeft,
+  BellOff,
+  BellRing,
   ClipboardPaste,
   ListPlus,
   Loader2,
@@ -12,7 +15,7 @@ import {
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
-import type { RecorderAddTaskInput, RecorderRoomTask } from 'shared/electron-api'
+import type { PushPlusSummary, RecorderAddTaskInput, RecorderRoomTask } from 'shared/electron-api'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -55,12 +58,16 @@ interface MonitorPanelProps {
   defaultQuality: string
   diskLow: boolean
   disabled: boolean
+  monitorRunning: boolean
+  notifySummary?: PushPlusSummary | null
   onAddTasks: (items: RecorderAddTaskInput[]) => Promise<void>
   onToggleMonitor: (task: RecorderRoomTask, enabled: boolean) => Promise<void>
+  onToggleNotify: (task: RecorderRoomTask, enabled: boolean) => Promise<void>
   onControlTask: (task: RecorderRoomTask, action: 'start' | 'stop') => Promise<void>
   onDeleteTask: (task: RecorderRoomTask) => Promise<void>
   onInspectTask: (task: RecorderRoomTask) => void
   onStopAll: () => Promise<void>
+  onOpenNotifySettings: () => void
 }
 
 const qualityOptions = [
@@ -77,12 +84,16 @@ export function MonitorPanel({
   defaultQuality,
   diskLow,
   disabled,
+  monitorRunning,
+  notifySummary,
   onAddTasks,
   onToggleMonitor,
+  onToggleNotify,
   onControlTask,
   onDeleteTask,
   onInspectTask,
   onStopAll,
+  onOpenNotifySettings,
 }: MonitorPanelProps) {
   const navigate = useNavigate()
   const relayRoomUrl = useRelayStore(state => state.status?.data?.settings.room_url ?? '')
@@ -96,6 +107,8 @@ export function MonitorPanel({
   const quality = addRoomQuality ?? (defaultQuality || 'OD')
 
   const [roomInput, setRoomInput] = useState('')
+  const [addMonitor, setAddMonitor] = useState(true)
+  const [addNotify, setAddNotify] = useState(false)
   const [adding, setAdding] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchText, setBatchText] = useState('')
@@ -107,13 +120,20 @@ export function MonitorPanel({
   const canImportRelay = Boolean(
     relayRoomUrl && !tasks.some(task => task.room_url === relayRoomUrl.trim()),
   )
+  const notifyEnabledCount = useMemo(
+    () => tasks.filter(task => task.notify_enabled).length,
+    [tasks],
+  )
 
   const counts = useMemo(() => {
     const summary = { all: tasks.length, recording: 0, monitoring: 0, paused: 0, error: 0 }
     for (const task of tasks) {
       if (task.state === 'recording' || task.state === 'starting' || task.state === 'stopping') {
         summary.recording += 1
-      } else if (task.state === 'monitoring') {
+      } else if (
+        task.state === 'monitoring' ||
+        (monitorRunning && task.notify_enabled && task.state === 'idle')
+      ) {
         summary.monitoring += 1
       } else if (task.state === 'error') {
         summary.error += 1
@@ -122,7 +142,7 @@ export function MonitorPanel({
       }
     }
     return summary
-  }, [tasks])
+  }, [tasks, monitorRunning])
 
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -130,9 +150,11 @@ export function MonitorPanel({
       if (filterTab === 'recording') {
         if (!['recording', 'starting', 'stopping'].includes(task.state)) return false
       } else if (filterTab === 'monitoring') {
-        if (task.state !== 'monitoring') return false
+        const isNotifyPolling = monitorRunning && task.notify_enabled && task.state === 'idle'
+        if (task.state !== 'monitoring' && !isNotifyPolling) return false
       } else if (filterTab === 'paused') {
-        if (task.state !== 'idle') return false
+        const isNotifyPolling = monitorRunning && task.notify_enabled && task.state === 'idle'
+        if (task.state !== 'idle' || isNotifyPolling) return false
       } else if (filterTab === 'error') {
         if (task.state !== 'error') return false
       }
@@ -141,14 +163,37 @@ export function MonitorPanel({
         `${task.anchor_name} ${task.custom_name} ${task.platform} ${task.title} ${task.room_url}`.toLowerCase()
       return haystack.includes(q)
     })
-  }, [tasks, filterTab, searchQuery])
+  }, [tasks, filterTab, monitorRunning, searchQuery])
+
+  const handleToggleAddMonitor = () => {
+    const next = !addMonitor
+    setAddMonitor(next)
+    if (!next && !addNotify) {
+      setAddNotify(true)
+    }
+  }
+
+  const handleToggleAddNotify = () => {
+    const next = !addNotify
+    setAddNotify(next)
+    if (!next && !addMonitor) {
+      setAddMonitor(true)
+    }
+  }
 
   const handleAddSingle = async () => {
     const trimmed = roomInput.trim()
     if (!trimmed) return
     setAdding(true)
     try {
-      await onAddTasks([{ room_url: trimmed, quality, monitor_enabled: true }])
+      await onAddTasks([
+        {
+          room_url: trimmed,
+          quality,
+          monitor_enabled: addMonitor,
+          notify_enabled: addNotify,
+        },
+      ])
       setRoomInput('')
     } finally {
       setAdding(false)
@@ -159,7 +204,13 @@ export function MonitorPanel({
     if (batchParsed.valid.length === 0) return
     setAdding(true)
     try {
-      await onAddTasks(batchParsed.valid)
+      await onAddTasks(
+        batchParsed.valid.map(item => ({
+          ...item,
+          monitor_enabled: addMonitor,
+          notify_enabled: addNotify,
+        })),
+      )
       setBatchText('')
       setBatchOpen(false)
     } finally {
@@ -171,7 +222,14 @@ export function MonitorPanel({
     if (!relayRoomUrl.trim()) return
     setAdding(true)
     try {
-      await onAddTasks([{ room_url: relayRoomUrl.trim(), quality, monitor_enabled: true }])
+      await onAddTasks([
+        {
+          room_url: relayRoomUrl.trim(),
+          quality,
+          monitor_enabled: addMonitor,
+          notify_enabled: addNotify,
+        },
+      ])
     } finally {
       setAdding(false)
     }
@@ -248,6 +306,37 @@ export function MonitorPanel({
               ))}
             </SelectContent>
           </Select>
+
+          <Button
+            type="button"
+            variant={addMonitor ? 'secondary' : 'outline'}
+            size="sm"
+            className={cn('h-9 px-2.5 text-xs', addMonitor && 'border-emerald-500/40')}
+            aria-pressed={addMonitor}
+            onClick={handleToggleAddMonitor}
+            title="开启后房间开播自动录制"
+            data-testid="add-mode-monitor"
+          >
+            <Video className="mr-1 h-3.5 w-3.5" />
+            自动录制
+          </Button>
+
+          <Button
+            type="button"
+            variant={addNotify ? 'secondary' : 'outline'}
+            size="sm"
+            className={cn(
+              'h-9 px-2.5 text-xs',
+              addNotify && 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+            )}
+            aria-pressed={addNotify}
+            onClick={handleToggleAddNotify}
+            title="开启后开播自动通过 PushPlus 通知；关闭自动录制即为仅通知模式"
+            data-testid="add-mode-notify"
+          >
+            <BellRing className="mr-1 h-3.5 w-3.5" />
+            开播通知
+          </Button>
 
           <Button
             disabled={
@@ -358,6 +447,66 @@ export function MonitorPanel({
         </div>
       </div>
 
+      {notifySummary?.circuit_open && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-2 text-xs text-destructive"
+          data-testid="notify-circuit-banner"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              {notifySummary.circuit_reason || 'PushPlus 推送触发熔断保护，自动推送已暂时暂停。'}
+            </span>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2.5 text-xs"
+            onClick={onOpenNotifySettings}
+          >
+            查看推送设置
+          </Button>
+        </div>
+      )}
+
+      {!notifySummary?.circuit_open &&
+        notifyEnabledCount > 0 &&
+        notifySummary &&
+        !notifySummary.token_configured && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300"
+            data-testid="notify-setup-banner"
+          >
+            <div className="flex items-center gap-2">
+              <BellRing className="h-4 w-4 shrink-0" />
+              <span>
+                已有 {notifyEnabledCount} 个房间开启了开播通知，请配置 PushPlus Token
+                后即可自动推送。
+              </span>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              onClick={onOpenNotifySettings}
+            >
+              配置 PushPlus
+            </Button>
+          </div>
+        )}
+
+      {!notifySummary?.circuit_open &&
+        notifyEnabledCount > 0 &&
+        (!notifySummary || notifySummary.token_configured) &&
+        !monitorRunning && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3.5 py-2 text-xs text-muted-foreground">
+            <span>
+              当前有 {notifyEnabledCount}{' '}
+              个房间开启了开播通知，点击右上角「开始监控」即可自动巡检开播状态。
+            </span>
+          </div>
+        )}
+
       <Card className="overflow-hidden">
         {filteredTasks.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center">
@@ -376,6 +525,8 @@ export function MonitorPanel({
             {filteredTasks.map(task => {
               const isRecording =
                 task.state === 'recording' || task.state === 'starting' || task.state === 'stopping'
+              const isNotifyOnly = task.notify_enabled && !task.monitor_enabled
+              const isNotifyPolling = isNotifyOnly && monitorRunning && task.state === 'idle'
               const isRowBusy = busyRoomId === task.id
               return (
                 <div
@@ -393,9 +544,11 @@ export function MonitorPanel({
                             ? 'bg-yellow-400 animate-pulse'
                             : task.state === 'monitoring'
                               ? 'bg-yellow-400'
-                              : task.state === 'error'
-                                ? 'bg-destructive'
-                                : 'bg-muted-foreground/40',
+                              : isNotifyPolling
+                                ? 'bg-sky-500'
+                                : task.state === 'error'
+                                  ? 'bg-destructive'
+                                  : 'bg-muted-foreground/40',
                       )}
                       aria-hidden="true"
                     />
@@ -407,6 +560,14 @@ export function MonitorPanel({
                         <Badge variant="outline" className="h-5 px-1.5 text-[11px]">
                           {task.platform || '直播源'}
                         </Badge>
+                        {isNotifyOnly && (
+                          <Badge
+                            variant="outline"
+                            className="h-5 border-sky-500/40 bg-sky-500/10 px-1.5 text-[11px] text-sky-700 dark:text-sky-300"
+                          >
+                            仅通知
+                          </Badge>
+                        )}
                         <Badge
                           variant={task.state === 'error' ? 'destructive' : 'secondary'}
                           className={cn(
@@ -415,7 +576,7 @@ export function MonitorPanel({
                               'border-transparent bg-emerald-600 text-white dark:bg-emerald-500 dark:text-emerald-950',
                           )}
                         >
-                          {roomStateLabel(task.state)}
+                          {isNotifyPolling ? '通知巡检中' : roomStateLabel(task.state)}
                         </Badge>
                       </div>
                       <div className="mt-0.5 truncate text-xs text-muted-foreground">
@@ -441,13 +602,39 @@ export function MonitorPanel({
                       </span>
                     )}
 
-                    <div className="flex items-center gap-1.5" title="自动开播巡检监控">
+                    <div className="flex items-center gap-1.5" title="自动开播巡检录制">
                       <Switch
                         checked={task.monitor_enabled}
-                        aria-label={`自动监控 ${roomDisplayName(task)}`}
+                        aria-label={`自动录制 ${roomDisplayName(task)}`}
                         onCheckedChange={checked => void onToggleMonitor(task, checked)}
                       />
                     </div>
+
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className={cn(
+                        'h-8 w-8',
+                        task.notify_enabled
+                          ? 'bg-sky-500/10 text-sky-600 hover:bg-sky-500/20 hover:text-sky-700 dark:text-sky-400'
+                          : 'text-muted-foreground',
+                      )}
+                      aria-pressed={task.notify_enabled}
+                      aria-label={`开播通知 ${roomDisplayName(task)}`}
+                      data-testid={`room-notify-toggle-${task.id}`}
+                      title={
+                        task.notify_enabled
+                          ? '已开启开播 PushPlus 通知（点击关闭）'
+                          : '点击开启开播 PushPlus 通知'
+                      }
+                      onClick={() => void onToggleNotify(task, !task.notify_enabled)}
+                    >
+                      {task.notify_enabled ? (
+                        <BellRing className="h-3.5 w-3.5" />
+                      ) : (
+                        <BellOff className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
 
                     {isRecording ? (
                       <Button

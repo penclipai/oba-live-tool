@@ -94,6 +94,13 @@ export const IPC_CHANNELS = {
       getSubtitles: 'tasks:recorder:getSubtitles',
       revealAsset: 'tasks:recorder:revealAsset',
       openAsset: 'tasks:recorder:openAsset',
+      getNotifyConfig: 'tasks:recorder:getNotifyConfig',
+      updateNotifyConfig: 'tasks:recorder:updateNotifyConfig',
+      testNotify: 'tasks:recorder:testNotify',
+      getNotifyHistory: 'tasks:recorder:getNotifyHistory',
+      retryNotify: 'tasks:recorder:retryNotify',
+      clearNotifyHistory: 'tasks:recorder:clearNotifyHistory',
+      resetNotifyCircuit: 'tasks:recorder:resetNotifyCircuit',
     },
   },
   config: {

@@ -32,6 +32,7 @@ import requests
 
 from local_proxy.assets import AssetBusyError, AssetNotFoundError, AssetStore
 from local_proxy.cookies import PlatformCookieStore
+from local_proxy.notifier import PushPlusNotifier
 from local_proxy.recorder import RecorderManager
 
 if sys.stdout is None:
@@ -507,6 +508,7 @@ def configure_data_dir(value: str) -> None:
     os.environ["VIDEO_BOX_DATA_DIR"] = str(PROJECT_ROOT)
     PLATFORM_COOKIES.rebind(CONFIG_DIR)
     ASSET_STORE.rebind(PROJECT_ROOT)
+    NOTIFIER.rebind(PROJECT_ROOT, CONFIG_DIR)
     RECORDER.rebind(PROJECT_ROOT)
 
 
@@ -1623,6 +1625,7 @@ def resolve_recorder_stream(room_url: str, quality: str, cookie: str, upstream_p
 
 PLATFORM_COOKIES = PlatformCookieStore(CONFIG_DIR)
 ASSET_STORE = AssetStore(PROJECT_ROOT, find_ffmpeg, find_ffprobe)
+NOTIFIER = PushPlusNotifier(PROJECT_ROOT, CONFIG_DIR)
 RECORDER = RecorderManager(
     PROJECT_ROOT,
     ASSET_STORE,
@@ -1631,6 +1634,7 @@ RECORDER = RecorderManager(
     find_ffmpeg,
     detect_platform_name,
     referer_headers_fn=ffmpeg_referer_headers,
+    notifier=NOTIFIER,
 )
 
 
@@ -1800,6 +1804,22 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             if not self.require_local_control():
                 return
             self.send_json(RECORDER.snapshot())
+        elif parsed.path == "/api/recorder/notify/config":
+            if not self.require_local_control():
+                return
+            self.send_json({
+                "ok": True,
+                "config": NOTIFIER.get_public_config(),
+                "summary": NOTIFIER.get_summary(),
+            })
+        elif parsed.path == "/api/recorder/notify/history":
+            if not self.require_local_control():
+                return
+            self.send_json({
+                "ok": True,
+                "history": NOTIFIER.get_history(),
+                "summary": NOTIFIER.get_summary(),
+            })
         elif parsed.path == "/api/recorder/directories":
             self.handle_recorder_directories_list()
         elif parsed.path == "/api/recorder/assets":
@@ -1849,6 +1869,16 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_recorder_settings()
         elif parsed.path == "/api/recorder/cookies":
             self.handle_recorder_cookies()
+        elif parsed.path == "/api/recorder/notify/config":
+            self.handle_recorder_notify_config()
+        elif parsed.path == "/api/recorder/notify/test":
+            self.handle_recorder_notify_test()
+        elif parsed.path == "/api/recorder/notify/retry":
+            self.handle_recorder_notify_retry()
+        elif parsed.path == "/api/recorder/notify/clear-history":
+            self.handle_recorder_notify_clear_history()
+        elif parsed.path == "/api/recorder/notify/reset-circuit":
+            self.handle_recorder_notify_reset_circuit()
         elif parsed.path == "/api/recorder/directories/add":
             self.handle_recorder_directories_add()
         elif parsed.path == "/api/recorder/directories/update":
@@ -2121,6 +2151,51 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             "configured_platforms": configured,
             "shared_cookies": PLATFORM_COOKIES.masked_map(),
         })
+
+    def handle_recorder_notify_config(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        updated = NOTIFIER.update_config(data)
+        RECORDER.log("info", "已更新 PushPlus 开播推送配置。")
+        self.send_json({"ok": True, **updated, "snapshot": RECORDER.snapshot()})
+
+    def handle_recorder_notify_test(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        result = NOTIFIER.send_test(data)
+        self.send_json({**result, "history": NOTIFIER.get_history(), "snapshot": RECORDER.snapshot()})
+
+    def handle_recorder_notify_retry(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        entry_id = str(data.get("id", "")).strip()
+        if not entry_id:
+            self.send_json({"error": "缺少推送记录 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            result = NOTIFIER.retry_entry(entry_id)
+            self.send_json({**result, "history": NOTIFIER.get_history(), "snapshot": RECORDER.snapshot()})
+        except KeyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_notify_clear_history(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        summary = NOTIFIER.clear_history()
+        self.send_json({"ok": True, "summary": summary, "history": [], "snapshot": RECORDER.snapshot()})
+
+    def handle_recorder_notify_reset_circuit(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        summary = NOTIFIER.reset_circuit()
+        self.send_json({"ok": True, "summary": summary, "snapshot": RECORDER.snapshot()})
 
     def handle_recorder_directories_list(self) -> None:
         if not self.require_local_control():

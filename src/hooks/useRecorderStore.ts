@@ -16,7 +16,7 @@ const RECORDER_POLL_INTERVAL_MS = 2500
 export type RecorderMainTab = 'monitor' | 'assets'
 export type MonitorFilterTab = 'all' | 'recording' | 'monitoring' | 'paused' | 'error'
 export type AssetViewMode = 'grid' | 'table'
-export type RecorderSettingsTab = 'storage' | 'format' | 'network' | 'cookies'
+export type RecorderSettingsTab = 'storage' | 'format' | 'network' | 'cookies' | 'notify'
 export type PlaybackRate = 0.5 | 1 | 1.5 | 2
 
 interface RecorderStoreState {

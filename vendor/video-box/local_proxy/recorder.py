@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from local_proxy.assets import AssetStore, MediaAsset, _hidden_subprocess_kwargs, _sanitize_filename
 from local_proxy.cookies import PlatformCookieStore
+from local_proxy.notifier import PushPlusNotifier
 
 
 SUPPORTED_FORMATS = {"ts", "mp4", "flv", "mkv", "mp3", "m4a"}
@@ -133,6 +134,7 @@ class RecorderRoomTask:
     custom_name: str = ""
     title: str = ""
     monitor_enabled: bool = True
+    notify_enabled: bool = False
     quality: str = ""
     format: str = ""
     auto_remux_mp4: bool | None = None
@@ -187,10 +189,13 @@ class RecorderManager:
         detect_platform_fn: Callable[[str], str],
         disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
         referer_headers_fn: Callable[[str], str] = _default_ffmpeg_headers,
+        notifier: PushPlusNotifier | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._assets = assets
         self._cookies = cookies
+        self._notifier = notifier
+        self._last_disk_alert_at = 0.0
         self._resolve_fn = resolve_fn
         self._ffmpeg_finder = ffmpeg_finder
         self._detect_platform_fn = detect_platform_fn
@@ -271,6 +276,7 @@ class RecorderManager:
                             custom_name=str(item.get("custom_name", "")),
                             title=str(item.get("title", "")),
                             monitor_enabled=bool(item.get("monitor_enabled", True)),
+                            notify_enabled=bool(item.get("notify_enabled", False)),
                             quality=str(item.get("quality", "")),
                             format=str(item.get("format", "")),
                             auto_remux_mp4=item.get("auto_remux_mp4")
@@ -348,6 +354,7 @@ class RecorderManager:
                 "custom_name": item.custom_name,
                 "title": item.title,
                 "monitor_enabled": item.monitor_enabled,
+                "notify_enabled": item.notify_enabled,
                 "quality": item.quality,
                 "format": item.format,
                 "auto_remux_mp4": item.auto_remux_mp4,
@@ -431,11 +438,15 @@ class RecorderManager:
     def snapshot(self) -> dict[str, Any]:
         disk = self.disk_status()
         counts = self._assets.summary_counts()
+        notify_summary = self._notifier.get_summary() if self._notifier is not None else None
         with self._lock:
-            tasks_list = [
-                task.to_public_dict()
-                for task in sorted(self.tasks.values(), key=lambda item: item.created_at)
-            ]
+            tasks_list = []
+            for task in sorted(self.tasks.values(), key=lambda item: item.created_at):
+                item = task.to_public_dict()
+                item["last_notified_at"] = (
+                    self._notifier.get_room_notified_at(task.id) if self._notifier is not None else None
+                )
+                tasks_list.append(item)
             active_rec = len(self._active_captures)
             active_post = self._assets.active_processing_count()
             return {
@@ -450,6 +461,7 @@ class RecorderManager:
                 "disk": disk,
                 "settings": asdict(self.settings),
                 "shared_cookies": self._cookies.masked_map(),
+                "notify": notify_summary,
                 "tasks": tasks_list,
                 "logs": list(self._logs[-80:]),
                 "events": list(self._events[-30:]),
@@ -490,6 +502,7 @@ class RecorderManager:
                     platform=platform,
                     custom_name=str(raw.get("custom_name", "")).strip(),
                     monitor_enabled=bool(raw.get("monitor_enabled", True)),
+                    notify_enabled=bool(raw.get("notify_enabled", False)),
                     quality=str(raw.get("quality", "")).strip().upper(),
                     format=_normalize_format(raw["format"], "") if raw.get("format") else "",
                     cookie_override=str(raw.get("cookie_override", "")).strip(),
@@ -504,10 +517,13 @@ class RecorderManager:
                 self._save_tasks_locked()
         if added:
             self.log("info", f"已添加 {added} 个录制房间。")
-            self._monitor_wake.set()
+            if self.monitor_running:
+                self._monitor_wake.set()
         return {"added": added, "skipped": skipped, "snapshot": self.snapshot()}
 
     def update_task(self, task_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        newly_enabled_live_task: tuple[str, str, str, str, str] | None = None
+        wake_monitor = False
         with self._lock:
             task = self.tasks.get(task_id)
             if task is None:
@@ -526,6 +542,21 @@ class RecorderManager:
                     task.state = "idle"
                 elif task.monitor_enabled and self.monitor_running and task.state == "idle":
                     task.state = "monitoring"
+            if "notify_enabled" in data:
+                next_notify = bool(data["notify_enabled"])
+                was_notify = task.notify_enabled
+                task.notify_enabled = next_notify
+                if next_notify and not was_notify:
+                    if task.is_live or task.state == "recording":
+                        newly_enabled_live_task = (
+                            task.id,
+                            task.custom_name or task.anchor_name or task.platform,
+                            task.platform,
+                            task.room_url,
+                            task.title,
+                        )
+                    elif self.monitor_running:
+                        wake_monitor = True
             if "quality" in data:
                 task.quality = str(data["quality"] or "").strip().upper()
             if "format" in data:
@@ -544,6 +575,19 @@ class RecorderManager:
             if "proxy_override" in data:
                 task.proxy_override = str(data["proxy_override"] or "").strip()
             self._save_tasks_locked()
+        if newly_enabled_live_task and self._notifier is not None:
+            rid, ranchor, rplat, rurl, rtitle = newly_enabled_live_task
+            self._notifier.observe_room_status(
+                room_id=rid,
+                is_live=True,
+                anchor=ranchor,
+                platform=rplat,
+                url=rurl,
+                title=rtitle,
+                notify_enabled=True,
+            )
+        if wake_monitor:
+            self._monitor_wake.set()
         self.log("info", f"已更新房间 {task.custom_name or task.anchor_name or task.room_url} 的配置。", task_id)
         return self.snapshot()
 
@@ -559,6 +603,8 @@ class RecorderManager:
             removed = self.tasks.pop(task_id, None)
             if removed:
                 self._save_tasks_locked()
+        if removed and self._notifier is not None:
+            self._notifier.remove_room(task_id)
         if removed:
             self.log("info", f"已删除房间 {removed.custom_name or removed.anchor_name or removed.room_url}。", task_id)
         return self.snapshot()
@@ -574,6 +620,7 @@ class RecorderManager:
                         task.state = "monitoring"
                         task.error = ""
                         task.error_code = ""
+                started_new_thread = False
                 if self._monitor_thread is None or not self._monitor_thread.is_alive():
                     self._monitor_thread = threading.Thread(
                         target=self._monitor_loop,
@@ -581,12 +628,15 @@ class RecorderManager:
                         daemon=True,
                     )
                     self._monitor_thread.start()
+                    started_new_thread = True
             else:
+                started_new_thread = False
                 for task in self.tasks.values():
                     if task.state == "monitoring":
                         task.state = "idle"
         self.log("info", "全局直播监控已开启。" if running else "全局直播监控已停止。")
-        self._monitor_wake.set()
+        if not started_new_thread:
+            self._monitor_wake.set()
         return self.snapshot()
 
     def control_task(self, task_id: str, action: str) -> dict[str, Any]:
@@ -614,28 +664,114 @@ class RecorderManager:
                 return _normalize_proxy(self.settings.proxy_address)
         return ""
 
+    def _emit_disk_low_alert(self, room_id: str, room_name: str, message: str) -> None:
+        if self._notifier is None:
+            return
+        now = time.time()
+        with self._lock:
+            if (now - self._last_disk_alert_at) < 1800.0:
+                return
+            self._last_disk_alert_at = now
+        self._notifier.emit_alert(
+            event_type="disk_low",
+            title="【录制告警】磁盘可用空间不足",
+            message=message,
+            room_id=room_id,
+            room_name=room_name,
+        )
+
+    def _probe_room_notify_only(self, task_id: str) -> None:
+        """Resolve a room solely to update PushPlus live-start notification state."""
+        if self._notifier is None:
+            return
+        with self._lock:
+            if self._shutting_down or not self.monitor_running:
+                return
+            task = self.tasks.get(task_id)
+            if task is None or not task.notify_enabled:
+                return
+            if task_id in self._active_captures or task_id in self._starting_rooms:
+                return
+            task.last_checked_at = time.time()
+            room_url = task.room_url
+            platform_hint = task.platform
+            quality = task.quality or self.settings.quality
+            cookie = self._effective_cookie(task, platform_hint)
+            proxy_addr = self._effective_proxy(task, platform_hint)
+            fallback_anchor = task.custom_name or task.anchor_name or platform_hint or room_url
+
+        try:
+            resolve_result = self._resolve_fn(room_url, quality, cookie, proxy_addr)
+        except Exception as exc:
+            self._notifier.observe_room_status(
+                room_id=task_id,
+                is_live=None,
+                anchor=fallback_anchor,
+                platform=platform_hint,
+                url=room_url,
+                title="",
+                notify_enabled=True,
+                resolve_error=str(exc),
+            )
+            return
+
+        with self._lock:
+            current = self.tasks.get(task_id)
+            if current is None or self._shutting_down:
+                return
+            platform = getattr(resolve_result, "platform", "") or current.platform or "自定义直播源"
+            anchor = getattr(resolve_result, "anchor_name", "") or current.anchor_name or platform
+            title = getattr(resolve_result, "title", "") or ""
+            actual_live = bool(getattr(resolve_result, "ok", False) and getattr(resolve_result, "is_live", False))
+            current.platform = platform
+            current.anchor_name = anchor
+            current.title = title
+            current.is_live = actual_live
+            current.codec = getattr(resolve_result, "codec", "") or ""
+            current.selected_type = getattr(resolve_result, "selected_type", "") or ""
+            notify_enabled = current.notify_enabled
+            display_anchor = current.custom_name or anchor
+            self._save_tasks_locked()
+
+        self._notifier.observe_room_status(
+            room_id=task_id,
+            is_live=actual_live,
+            anchor=display_anchor,
+            platform=platform,
+            url=room_url,
+            title=title,
+            notify_enabled=notify_enabled,
+        )
+
     def start_task_capture(self, task_id: str, *, wait_resolve: bool = False) -> bool:
         """Start capture for a room while preventing concurrent resolve/spawn races."""
+        started, _ = self._start_task_capture_with_probe_info(task_id, wait_resolve=wait_resolve)
+        return started
+
+    def _start_task_capture_with_probe_info(self, task_id: str, *, wait_resolve: bool = False) -> tuple[bool, bool]:
+        """Start capture for a room and report (started, resolved) for single-flight notify probing."""
         disk = self.disk_status()
         with self._lock:
             if self._shutting_down:
-                return False
+                return False, False
             task = self.tasks.get(task_id)
             if task is None:
                 raise KeyError(f"找不到房间任务：{task_id}")
             if task_id in self._active_captures or task_id in self._starting_rooms:
-                return False
+                return False, False
             if len(self._active_captures) + len(self._starting_rooms) >= self.settings.max_concurrent_tasks:
                 task.error = f"当前录制并发已达上限（{self.settings.max_concurrent_tasks} 路）。"
                 task.error_code = "concurrency_limit"
-                return False
+                return False, False
             if disk["disk_low"]:
                 task.state = "error" if wait_resolve else task.state
                 task.error = "磁盘可用空间低于阈值，已暂停开始录制。"
                 task.error_code = "disk_low"
+                room_name = task.custom_name or task.anchor_name or task.room_url
                 self.emit_event("disk_low", "磁盘空间不足", task.error, room_id=task_id)
                 self.log("error", task.error, task_id)
-                return False
+                self._emit_disk_low_alert(task_id, room_name, task.error)
+                return False, False
 
             self._starting_rooms.add(task_id)
             task.generation += 1
@@ -649,6 +785,8 @@ class RecorderManager:
             quality = task.quality or self.settings.quality
             cookie = self._effective_cookie(task, platform_hint)
             proxy_addr = self._effective_proxy(task, platform_hint)
+            fallback_anchor = task.custom_name or task.anchor_name or platform_hint or room_url
+            fallback_notify = task.notify_enabled
 
         try:
             resolve_result = self._resolve_fn(room_url, quality, cookie, proxy_addr)
@@ -660,28 +798,59 @@ class RecorderManager:
                     current.state = "error" if wait_resolve else ("monitoring" if self.monitor_running and current.monitor_enabled else "idle")
                     current.error = str(exc)
                     current.error_code = "resolve_failed"
+                    fallback_notify = current.notify_enabled
+            if self._notifier is not None:
+                self._notifier.observe_room_status(
+                    room_id=task_id,
+                    is_live=None,
+                    anchor=fallback_anchor,
+                    platform=platform_hint,
+                    url=room_url,
+                    title="",
+                    notify_enabled=fallback_notify,
+                    resolve_error=str(exc),
+                )
             self.log("error", f"解析直播间失败：{exc}", task_id)
-            return False
+            return False, True
 
         with self._lock:
             self._starting_rooms.discard(task_id)
             current = self.tasks.get(task_id)
             if current is None or current.generation != generation or self._shutting_down:
-                return False
+                return False, True
             if current.state == "stopping":
                 current.state = "monitoring" if self.monitor_running and current.monitor_enabled else "idle"
-                return False
+                return False, True
 
             platform = getattr(resolve_result, "platform", "") or current.platform or "自定义直播源"
             anchor = getattr(resolve_result, "anchor_name", "") or current.anchor_name or platform
             title = getattr(resolve_result, "title", "") or ""
+            actual_live = bool(getattr(resolve_result, "ok", False) and getattr(resolve_result, "is_live", False))
             current.platform = platform
             current.anchor_name = anchor
             current.title = title
-            current.is_live = bool(getattr(resolve_result, "is_live", False))
+            current.is_live = actual_live
             current.codec = getattr(resolve_result, "codec", "") or ""
             current.selected_type = getattr(resolve_result, "selected_type", "") or ""
+            display_anchor = current.custom_name or anchor
+            notify_enabled = current.notify_enabled
             self._save_tasks_locked()
+
+        if self._notifier is not None:
+            self._notifier.observe_room_status(
+                room_id=task_id,
+                is_live=actual_live,
+                anchor=display_anchor,
+                platform=platform,
+                url=room_url,
+                title=title,
+                notify_enabled=notify_enabled,
+            )
+
+        with self._lock:
+            current = self.tasks.get(task_id)
+            if current is None or current.generation != generation or self._shutting_down:
+                return False, True
 
             if not getattr(resolve_result, "ok", False) or not current.is_live:
                 err = getattr(resolve_result, "error", "") or "直播间未开播。"
@@ -691,16 +860,17 @@ class RecorderManager:
                 current.state = "monitoring" if (self.monitor_running and current.monitor_enabled) else "idle"
                 if wait_resolve and err:
                     self.log("info" if err_code == "offline" else "error", f"{anchor}: {err}", task_id)
-                return False
+                return False, True
 
             if self.disk_status()["disk_low"]:
                 current.state = "error"
                 current.error = "磁盘空间低于阈值，取消启动 FFmpeg 录制。"
                 current.error_code = "disk_low"
-                return False
+                self._emit_disk_low_alert(task_id, display_anchor, current.error)
+                return False, True
 
             if task_id in self._active_captures:
-                return False
+                return False, True
 
             command, capture_ctx, primary_path, srt_path, final_fmt = self._build_capture_plan(
                 current, resolve_result, proxy_addr
@@ -719,7 +889,15 @@ class RecorderManager:
                 current.error = f"启动 FFmpeg 失败：{exc}"
                 current.error_code = "ffmpeg_spawn_failed"
                 self.log("error", current.error, task_id)
-                return False
+                if self._notifier is not None:
+                    self._notifier.emit_alert(
+                        event_type="recording_error",
+                        title=f"【录制告警】{display_anchor} 启动录制失败",
+                        message=current.error,
+                        room_id=task_id,
+                        room_name=display_anchor,
+                    )
+                return False, True
 
             asset = self._assets.begin_writing_asset(
                 room_id=task_id,
@@ -764,7 +942,7 @@ class RecorderManager:
         display = current.custom_name or current.anchor_name or current.room_url
         self.log("info", f"开始录制 {display} ({final_fmt.upper()})。", task_id)
         self.emit_event("recording_started", "开始录制", f"{display} 已开播，开始录制。", room_id=task_id, asset_id=asset.id)
-        return True
+        return True, True
 
     def _build_capture_plan(
         self,
@@ -1060,6 +1238,8 @@ class RecorderManager:
                     worker.join(timeout=2.0)
 
         self._assets.purge_part_files(self._assets.all_directory_paths())
+        if shutdown and self._notifier is not None:
+            self._notifier.stop()
         self.log("info", "已停止所有后台录制任务。")
         return {"ok": True, "active_recordings": self.active_recording_count()}
 
@@ -1189,6 +1369,19 @@ class RecorderManager:
         elif not ctx.skip_remux and stderr_text:
             self.log("error", f"录制未产出有效文件：{stderr_text[:200]}", task_id)
             self.emit_event("recording_error", "录制失败", stderr_text[:140], room_id=task_id)
+            if self._notifier is not None:
+                task_name = ""
+                with self._lock:
+                    task = self.tasks.get(task_id)
+                    if task:
+                        task_name = task.custom_name or task.anchor_name or task.room_url
+                self._notifier.emit_alert(
+                    event_type="recording_error",
+                    title=f"【录制告警】{task_name or task_id} 录制异常结束",
+                    message=stderr_text[:180],
+                    room_id=task_id,
+                    room_name=task_name,
+                )
 
     def _run_remux_batch(
         self,
@@ -1228,20 +1421,24 @@ class RecorderManager:
             with self._lock:
                 if not self.monitor_running or self._shutting_down:
                     return
-                candidate_ids = [
-                    task.id
+                candidates = [
+                    (task.id, task.monitor_enabled, task.notify_enabled)
                     for task in sorted(self.tasks.values(), key=lambda item: item.created_at)
-                    if task.monitor_enabled
+                    if (task.monitor_enabled or task.notify_enabled)
                     and task.id not in self._active_captures
                     and task.id not in self._starting_rooms
                 ]
                 interval = self.settings.poll_interval_sec
 
-            for task_id in candidate_ids:
+            for task_id, mon_enabled, notif_enabled in candidates:
                 with self._lock:
                     if not self.monitor_running or self._shutting_down:
                         return
-                self.start_task_capture(task_id, wait_resolve=False)
+                resolved = False
+                if mon_enabled:
+                    _, resolved = self._start_task_capture_with_probe_info(task_id, wait_resolve=False)
+                if not resolved and notif_enabled:
+                    self._probe_room_notify_only(task_id)
 
             if self._monitor_wake.wait(timeout=interval):
                 with self._lock:

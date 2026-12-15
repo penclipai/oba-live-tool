@@ -29,6 +29,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { type RecorderSettingsTab, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { RELAY_PLATFORMS } from '../Relay/platformMatcher'
+import { NotifySettingsTab } from './NotifySettingsTab'
 
 interface SettingsSheetProps {
   open: boolean
@@ -207,9 +208,9 @@ export function SettingsSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full p-0 sm:max-w-xl">
         <SheetHeader className="border-b px-5 py-4">
-          <SheetTitle>录制设置与平台 Cookie</SheetTitle>
+          <SheetTitle>录制设置、PushPlus 推送与 Cookie</SheetTitle>
           <SheetDescription>
-            管理录制输出路径、容器封装策略、代理规则以及与「转播」共享的平台 Cookie 池。
+            管理录制路径、封装策略、开播推送（PushPlus）、代理规则及共享平台 Cookie。
           </SheetDescription>
         </SheetHeader>
 
@@ -237,11 +238,14 @@ export function SettingsSheet({
               className="flex min-h-0 flex-1 flex-col"
             >
               <div className="border-b px-5 pt-3 pb-2">
-                <TabsList className="grid w-full grid-cols-4">
+                <TabsList className="grid w-full grid-cols-5">
                   <TabsTrigger value="storage">存储归档</TabsTrigger>
                   <TabsTrigger value="format">录制与封装</TabsTrigger>
                   <TabsTrigger value="network">网络与监控</TabsTrigger>
                   <TabsTrigger value="cookies">平台 Cookie</TabsTrigger>
+                  <TabsTrigger value="notify" data-testid="recorder-settings-tab-notify">
+                    开播推送
+                  </TabsTrigger>
                 </TabsList>
               </div>
 
@@ -684,22 +688,28 @@ export function SettingsSheet({
                     </div>
                   </div>
                 </TabsContent>
+
+                <TabsContent value="notify" className="mt-0">
+                  <NotifySettingsTab active={open && settingsTab === 'notify'} onSaved={onSaved} />
+                </TabsContent>
               </ScrollArea>
             </Tabs>
 
-            <SheetFooter className="border-t px-5 py-3 sm:flex-row sm:justify-end">
-              <Button variant="outline" onClick={() => onOpenChange(false)}>
-                取消
-              </Button>
-              <Button disabled={saving} onClick={() => void handleSaveSettings()}>
-                {saving ? (
-                  <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-                ) : (
-                  <Save className="mr-1.5 h-4 w-4" />
-                )}
-                保存录制设置
-              </Button>
-            </SheetFooter>
+            {settingsTab !== 'notify' && (
+              <SheetFooter className="border-t px-5 py-3 sm:flex-row sm:justify-end">
+                <Button variant="outline" onClick={() => onOpenChange(false)}>
+                  取消
+                </Button>
+                <Button disabled={saving} onClick={() => void handleSaveSettings()}>
+                  {saving ? (
+                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  ) : (
+                    <Save className="mr-1.5 h-4 w-4" />
+                  )}
+                  保存录制设置
+                </Button>
+              </SheetFooter>
+            )}
           </>
         )}
       </SheetContent>

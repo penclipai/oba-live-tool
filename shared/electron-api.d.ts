@@ -329,6 +329,54 @@ export interface IpcChannels {
     id: string,
   ) => Promise<{ ok: boolean; error?: string }>
   [IPC_CHANNELS.tasks.recorder.openAsset]: (id: string) => Promise<{ ok: boolean; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.getNotifyConfig]: () => Promise<{
+    ok: boolean
+    config?: PushPlusConfig
+    summary?: PushPlusSummary
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.updateNotifyConfig]: (patch: PushPlusUpdateConfigInput) => Promise<{
+    ok: boolean
+    config?: PushPlusConfig
+    summary?: PushPlusSummary
+    snapshot?: RecorderSnapshot
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.testNotify]: (override?: PushPlusUpdateConfigInput) => Promise<{
+    ok: boolean
+    entry?: PushHistoryEntry
+    history?: PushHistoryEntry[]
+    summary?: PushPlusSummary
+    snapshot?: RecorderSnapshot
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.getNotifyHistory]: () => Promise<{
+    ok: boolean
+    history: PushHistoryEntry[]
+    summary?: PushPlusSummary
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.retryNotify]: (id: string) => Promise<{
+    ok: boolean
+    entry?: PushHistoryEntry
+    history?: PushHistoryEntry[]
+    summary?: PushPlusSummary
+    snapshot?: RecorderSnapshot
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.clearNotifyHistory]: () => Promise<{
+    ok: boolean
+    history?: PushHistoryEntry[]
+    summary?: PushPlusSummary
+    snapshot?: RecorderSnapshot
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.resetNotifyCircuit]: () => Promise<{
+    ok: boolean
+    summary?: PushPlusSummary
+    snapshot?: RecorderSnapshot
+    error?: string
+  }>
 
   // Updater
   [IPC_CHANNELS.updater.checkUpdate]: () => Promise<
@@ -495,6 +543,8 @@ export interface RecorderRoomTask {
   custom_name: string
   title: string
   monitor_enabled: boolean
+  notify_enabled: boolean
+  last_notified_at?: number | null
   quality: string
   format: string
   auto_remux_mp4: boolean | null
@@ -523,6 +573,7 @@ export interface RecorderAddTaskInput {
   quality?: string
   format?: string
   monitor_enabled?: boolean
+  notify_enabled?: boolean
   cookie_override?: string
   proxy_override?: string
 }
@@ -531,6 +582,7 @@ export interface RecorderUpdateTaskInput {
   room_url?: string
   custom_name?: string
   monitor_enabled?: boolean
+  notify_enabled?: boolean
   quality?: string
   format?: string
   auto_remux_mp4?: boolean | null
@@ -538,6 +590,80 @@ export interface RecorderUpdateTaskInput {
   cookie_override?: string
   clear_cookie?: boolean
   proxy_override?: string
+}
+
+export type PushPlusChannel = 'wechat' | 'webhook' | 'cp' | 'mail' | 'sms' | 'app'
+export type PushPlusTemplate = 'html' | 'txt' | 'markdown' | 'json'
+
+export interface PushPlusConfig {
+  enabled: boolean
+  token_configured: boolean
+  token_preview: string
+  channel: PushPlusChannel
+  template: PushPlusTemplate
+  topic: string
+  webhook: string
+  cooldown_sec: number
+  quiet_hours_enabled: boolean
+  quiet_start: string
+  quiet_end: string
+  notify_on_live_start: boolean
+  notify_on_live_end: boolean
+  notify_on_disk_low: boolean
+  notify_on_recording_error: boolean
+  title_template: string
+  content_template: string
+}
+
+export interface PushPlusUpdateConfigInput {
+  enabled?: boolean
+  token?: string
+  clear_token?: boolean
+  channel?: PushPlusChannel
+  template?: PushPlusTemplate
+  topic?: string
+  webhook?: string
+  cooldown_sec?: number
+  quiet_hours_enabled?: boolean
+  quiet_start?: string
+  quiet_end?: string
+  notify_on_live_start?: boolean
+  notify_on_live_end?: boolean
+  notify_on_disk_low?: boolean
+  notify_on_recording_error?: boolean
+  title_template?: string
+  content_template?: string
+}
+
+export interface PushHistoryEntry {
+  id: string
+  created_at: number
+  sent_at: number | null
+  event_type: 'live_start' | 'live_end' | 'disk_low' | 'recording_error' | 'test' | string
+  title: string
+  content: string
+  room_ids: string[]
+  room_names: string[]
+  status: 'pending' | 'sent' | 'failed' | 'suppressed' | 'circuit_open' | string
+  error_code: string
+  error_message: string
+  diagnosis: string
+  retryable: boolean
+}
+
+export interface PushPlusSummary {
+  enabled: boolean
+  token_configured: boolean
+  token_preview: string
+  channel: PushPlusChannel | string
+  circuit_open: boolean
+  circuit_open_until: number
+  circuit_code: string
+  circuit_reason: string
+  pending_count: number
+  history_count: number
+  recent_failed_count: number
+  last_entry: PushHistoryEntry | null
 }
 
 export interface RecorderLogEntry {
@@ -575,6 +701,7 @@ export interface RecorderSnapshot {
   disk: RecorderDiskInfo
   settings: RecorderSettings
   shared_cookies: Record<string, boolean>
+  notify?: PushPlusSummary | null
   tasks: RecorderRoomTask[]
   logs: RecorderLogEntry[]
   events: RecorderEventEntry[]

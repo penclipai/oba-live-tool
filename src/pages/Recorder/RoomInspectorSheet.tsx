@@ -21,6 +21,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import { formatBytes, formatDurationSec, roomDisplayName, roomStateLabel } from './recorderModel'
@@ -70,6 +71,7 @@ export function RoomInspectorSheet({
 }: RoomInspectorSheetProps) {
   const hydratedIdRef = useRef<string | null>(null)
   const [customName, setCustomName] = useState('')
+  const [notifyEnabled, setNotifyEnabled] = useState(false)
   const [quality, setQuality] = useState('__inherit__')
   const [format, setFormat] = useState('__inherit__')
   const [remuxMode, setRemuxMode] = useState('__inherit__')
@@ -87,6 +89,7 @@ export function RoomInspectorSheet({
     if (hydratedIdRef.current === task.id) return
     hydratedIdRef.current = task.id
     setCustomName(task.custom_name || '')
+    setNotifyEnabled(Boolean(task.notify_enabled))
     setQuality(task.quality || '__inherit__')
     setFormat(task.format || '__inherit__')
     setRemuxMode(task.auto_remux_mp4 === null ? '__inherit__' : task.auto_remux_mp4 ? 'yes' : 'no')
@@ -113,6 +116,7 @@ export function RoomInspectorSheet({
       const minutesNum = Number.parseInt(splitMinutes.trim(), 10)
       const patch: RecorderUpdateTaskInput = {
         custom_name: customName.trim(),
+        notify_enabled: notifyEnabled,
         quality: quality === '__inherit__' ? '' : quality,
         format: format === '__inherit__' ? '' : format,
         auto_remux_mp4: remuxMode === '__inherit__' ? null : remuxMode === 'yes',
@@ -269,6 +273,22 @@ export function RoomInspectorSheet({
                         placeholder="如 127.0.0.1:7890"
                       />
                     </div>
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-md border px-3 py-2.5">
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-medium">开播推送通知（PushPlus）</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {task.last_notified_at
+                          ? `最近一次推送：${new Date(task.last_notified_at * 1000).toLocaleString()}`
+                          : '当该房间从离线变为开播时发送微信 / 渠道推送'}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={notifyEnabled}
+                      aria-label="房间开播推送通知"
+                      onCheckedChange={setNotifyEnabled}
+                    />
                   </div>
 
                   <div className="space-y-1.5">

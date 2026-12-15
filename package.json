@@ -24,6 +24,7 @@
     "release": "node ./scripts/release",
     "slow-server": "node ./scripts/slow-server.js",
     "test:relay:e2e": "node scripts/test-relay-e2e.mjs",
+    "test:recorder:e2e": "node scripts/test-recorder-e2e.mjs",
     "test:relay:installer": "node scripts/test-relay-installer.mjs",
     "test:relay:stability": "node scripts/test-video-box-stability.mjs"
   },

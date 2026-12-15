@@ -343,6 +343,61 @@ export class VideoRelayService {
     }
   }
 
+  async requestSidecarJson<T>(
+    apiPath: string,
+    options: RequestInit & { timeoutMs?: number } = {},
+  ): Promise<T> {
+    const target = `${this.panelUrl}${apiPath.replace(/^\//, '')}`
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? CONTROL_TIMEOUT_MS)
+    try {
+      let response: Response
+      try {
+        response = await fetch(target, {
+          ...options,
+          headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
+          signal: controller.signal,
+        })
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') {
+          throw new RelayRequestError('timeout', '请求超时。')
+        }
+        if (this.hasErrorCode(error, 'ECONNREFUSED')) {
+          throw new RelayRequestError('refused', '无法连接后台服务。')
+        }
+        throw new RelayRequestError('operation', '无法连接本地录制服务。')
+      }
+      const text = await response.text()
+      let parsed: unknown = null
+      if (text) {
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          parsed = null
+        }
+      }
+      if (!response.ok) {
+        const serverError =
+          parsed &&
+          typeof parsed === 'object' &&
+          'error' in parsed &&
+          typeof parsed.error === 'string'
+            ? parsed.error
+            : `服务返回 HTTP ${response.status}。`
+        throw new RelayRequestError('http', serverError)
+      }
+      if (parsed === null) {
+        throw new RelayRequestError(
+          'invalid-service',
+          `端口 ${this.getPort()} 上的服务返回了无效响应。`,
+        )
+      }
+      return parsed as T
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
   /** Stops only the process this application started; a verified adopted service is left alone. */
   async cleanup(): Promise<void> {
     this.startCancelled = true
@@ -350,6 +405,24 @@ export class VideoRelayService {
     if (starting) await starting
     const child = this.child
     if (!child) return
+    if (child.pid && !this.hasExited(child)) {
+      try {
+        const probe = await this.requestJson<RelayStatusPayload>(this.statusUrl, {
+          timeoutMs: 400,
+        })
+        if (
+          probe?.service_id === 'oba-video-relay' &&
+          probe.pid === child.pid &&
+          (probe.active_recordings ?? 0) > 0
+        ) {
+          await this.requestJson(`${this.panelUrl}api/recorder/stop-all`, {
+            method: 'POST',
+            body: JSON.stringify({ shutdown: true }),
+            timeoutMs: 4500,
+          }).catch(() => {})
+        }
+      } catch {}
+    }
     // Automatic app shutdown owns only its child process. A valid service on the same
     // port may belong to another OBA instance, so never send it a shutdown request here.
     await this.stopOwnedChild(child)
@@ -465,6 +538,13 @@ export class VideoRelayService {
       (data.stream_started_at !== undefined &&
         data.stream_started_at !== null &&
         typeof data.stream_started_at !== 'number') ||
+      (data.pid !== undefined && typeof data.pid !== 'number') ||
+      (data.active_recordings !== undefined && typeof data.active_recordings !== 'number') ||
+      (data.active_post_processes !== undefined &&
+        typeof data.active_post_processes !== 'number') ||
+      (data.shared_cookie_platforms !== undefined &&
+        (!Array.isArray(data.shared_cookie_platforms) ||
+          !data.shared_cookie_platforms.every(item => typeof item === 'string'))) ||
       typeof data.obs_url !== 'string' ||
       !Array.isArray(data.lan_urls) ||
       !data.lan_urls.every(url => typeof url === 'string') ||

@@ -81,7 +81,9 @@ function App() {
   const { enabled: devMode } = useDevMode()
   const { accounts, currentAccountId } = useAccounts()
   const [relayLogsExpanded, setRelayLogsExpanded] = useState(false)
-  const isRelayRoute = Boolean(useMatch('/relay'))
+  const relayMatch = useMatch('/relay')
+  const recorderMatch = useMatch('/recorder')
+  const isRelayRoute = Boolean(relayMatch || recorderMatch)
 
   useEffect(() => {
     const account = accounts.find(acc => acc.id === currentAccountId)

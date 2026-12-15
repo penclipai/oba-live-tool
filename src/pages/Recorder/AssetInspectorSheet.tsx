@@ -1,0 +1,558 @@
+import {
+  Clock,
+  ExternalLink,
+  FileVideo,
+  FolderOpen,
+  Loader2,
+  Save,
+  Scissors,
+  Sparkles,
+  Star,
+  Trash2,
+} from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import type { MediaAsset, SubtitleCue } from 'shared/electron-api'
+import { IPC_CHANNELS } from 'shared/ipcChannels'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ScrollArea } from '@/components/ui/scroll-area'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet'
+import { Textarea } from '@/components/ui/textarea'
+import { useToast } from '@/hooks/useToast'
+import { cn } from '@/lib/utils'
+import { formatBytes, formatDurationSec, formatTimecode, parseTimecode } from './recorderModel'
+
+interface AssetInspectorSheetProps {
+  asset: MediaAsset | null
+  mediaBaseUrl: string
+  onOpenChange: (open: boolean) => void
+  onChanged: (nextAsset?: MediaAsset | null) => Promise<void>
+}
+
+const playbackRates = [1, 1.5, 2] as const
+
+export function AssetInspectorSheet({
+  asset,
+  mediaBaseUrl,
+  onOpenChange,
+  onChanged,
+}: AssetInspectorSheetProps) {
+  const { toast } = useToast()
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const audioRef = useRef<HTMLAudioElement>(null)
+  const hydratedIdRef = useRef<string | null>(null)
+
+  const [rate, setRate] = useState<number>(1)
+  const [title, setTitle] = useState('')
+  const [tagsText, setTagsText] = useState('')
+  const [note, setNote] = useState('')
+  const [starred, setStarred] = useState(false)
+
+  const [trimStartText, setTrimStartText] = useState('00:00:00.0')
+  const [trimEndText, setTrimEndText] = useState('00:00:10.0')
+  const [trimTitle, setTrimTitle] = useState('')
+  const [cues, setCues] = useState<SubtitleCue[]>([])
+
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+
+  useEffect(() => {
+    if (!asset) {
+      hydratedIdRef.current = null
+      return
+    }
+    if (hydratedIdRef.current === asset.id) return
+    hydratedIdRef.current = asset.id
+    setTitle(asset.title || asset.anchor_name || '')
+    setTagsText(asset.tags.join(', '))
+    setNote(asset.note || '')
+    setStarred(asset.starred)
+    setTrimStartText('00:00:00.0')
+    setTrimEndText(formatTimecode(Math.max(1, asset.duration_sec || 10)))
+    setTrimTitle('')
+    setRate(1)
+    setCues([])
+
+    if (asset.has_subtitles) {
+      void window.ipcRenderer
+        .invoke(IPC_CHANNELS.tasks.recorder.getSubtitles, asset.id)
+        .then(res => {
+          if (res.ok) setCues(res.cues)
+        })
+    }
+  }, [asset])
+
+  const activeMediaEl = () => videoRef.current ?? audioRef.current
+
+  const handleRateChange = (nextRate: number) => {
+    setRate(nextRate)
+    const el = activeMediaEl()
+    if (el) el.playbackRate = nextRate
+  }
+
+  const handleSeek = (seconds: number) => {
+    const el = activeMediaEl()
+    if (!el) return
+    el.currentTime = Math.max(0, seconds)
+    void el.play().catch(() => {})
+  }
+
+  const markInPoint = () => {
+    const el = activeMediaEl()
+    setTrimStartText(formatTimecode(el?.currentTime ?? 0))
+  }
+
+  const markOutPoint = () => {
+    const el = activeMediaEl()
+    const t = el?.currentTime ?? (asset?.duration_sec || 10)
+    setTrimEndText(formatTimecode(t))
+  }
+
+  const handleSaveMeta = async () => {
+    if (!asset) return
+    setBusyAction('meta')
+    try {
+      const tags = tagsText
+        .split(/[,，]/)
+        .map(t => t.trim())
+        .filter(Boolean)
+      const res = await window.ipcRenderer.invoke(
+        IPC_CHANNELS.tasks.recorder.updateAsset,
+        asset.id,
+        {
+          title: title.trim(),
+          starred,
+          tags,
+          note,
+        },
+      )
+      if (!res.ok) {
+        toast.error(res.error || '保存素材信息失败')
+        return
+      }
+      toast.success('素材信息已更新')
+      await onChanged(res.asset)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleTrim = async () => {
+    if (!asset) return
+    const startSec = parseTimecode(trimStartText)
+    const endSec = parseTimecode(trimEndText)
+    if (startSec === null || endSec === null || endSec <= startSec) {
+      toast.error('请填写有效的开始与结束时间点')
+      return
+    }
+    setBusyAction('trim')
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.trimAsset, {
+        id: asset.id,
+        start_sec: startSec,
+        end_sec: endSec,
+        title: trimTitle.trim() || `${asset.anchor_name || '剪辑'}_${Math.floor(startSec)}s`,
+      })
+      if (!res.ok) {
+        toast.error(res.error || '无损截取失败')
+        return
+      }
+      toast.success('已无损截取新片段并加入素材库')
+      await onChanged(res.asset)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleRemux = async (reencodeH264: boolean) => {
+    if (!asset) return
+    setBusyAction(reencodeH264 ? 'h264' : 'remux')
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.remuxAsset, {
+        id: asset.id,
+        reencode_h264: reencodeH264,
+        delete_raw: false,
+      })
+      if (!res.ok) {
+        toast.error(res.error || '格式转换失败')
+        return
+      }
+      toast.success(reencodeH264 ? '已转为兼容性 H.264 MP4' : '已完成无损封装 MP4')
+      await onChanged(res.asset)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleDelete = async () => {
+    if (!asset) return
+    setBusyAction('delete')
+    try {
+      const res = await window.ipcRenderer.invoke(
+        IPC_CHANNELS.tasks.recorder.deleteAsset,
+        asset.id,
+        true,
+      )
+      if (!res.ok) {
+        toast.error(res.error || '删除素材失败')
+        return
+      }
+      toast.success('素材已移至系统回收站')
+      setDeleteOpen(false)
+      onOpenChange(false)
+      await onChanged(null)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const isAudioOnly = asset ? ['mp3', 'm4a'].includes(asset.container.toLowerCase()) : false
+  const mediaSrc = asset?.media_url ? `${mediaBaseUrl}${asset.media_url.replace(/^\//, '')}` : ''
+  const posterSrc = asset?.thumb_url
+    ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
+    : undefined
+  const isBusyAsset = asset ? asset.status === 'writing' || asset.status === 'processing' : false
+
+  return (
+    <>
+      <Sheet open={asset !== null} onOpenChange={onOpenChange}>
+        <SheetContent side="right" className="w-full p-0 sm:max-w-2xl">
+          {asset && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <div className="flex items-center gap-2 pr-8">
+                  <SheetTitle className="truncate">{asset.title || asset.anchor_name}</SheetTitle>
+                  <Badge variant="outline">{asset.container.toUpperCase()}</Badge>
+                  {asset.codec && <Badge variant="secondary">{asset.codec.toUpperCase()}</Badge>}
+                </div>
+                <SheetDescription className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums">
+                  <span>{asset.platform || '直播录制'}</span>
+                  <span>时长 {formatDurationSec(asset.duration_sec)}</span>
+                  <span>大小 {formatBytes(asset.size_bytes)}</span>
+                  {asset.width > 0 && asset.height > 0 && (
+                    <span>
+                      {asset.width}×{asset.height}
+                    </span>
+                  )}
+                </SheetDescription>
+              </SheetHeader>
+
+              <ScrollArea className="min-h-0 flex-1 px-5 py-4">
+                <div className="space-y-5">
+                  <div className="overflow-hidden rounded-lg border bg-black">
+                    {asset.status !== 'ready' || !mediaSrc ? (
+                      <div className="flex aspect-video items-center justify-center text-xs text-white/70">
+                        {asset.status === 'writing'
+                          ? '正在录制写入中，停播或停止后可预览播放'
+                          : asset.status === 'processing'
+                            ? `正在转封装处理（${asset.post_progress}%）`
+                            : '当前文件不可播放'}
+                      </div>
+                    ) : isAudioOnly ? (
+                      <div className="flex flex-col items-center justify-center gap-3 p-6">
+                        <audio
+                          ref={audioRef}
+                          controls
+                          src={mediaSrc}
+                          onLoadedMetadata={() => {
+                            if (audioRef.current) audioRef.current.playbackRate = rate
+                          }}
+                          className="w-full"
+                        >
+                          <track kind="captions" />
+                        </audio>
+                      </div>
+                    ) : (
+                      <video
+                        ref={videoRef}
+                        controls
+                        preload="metadata"
+                        poster={posterSrc}
+                        src={mediaSrc}
+                        onLoadedMetadata={() => {
+                          if (videoRef.current) videoRef.current.playbackRate = rate
+                        }}
+                        className="aspect-video w-full bg-black object-contain"
+                      >
+                        <track kind="captions" />
+                      </video>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-zinc-950 px-3 py-2 text-xs text-zinc-300">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-zinc-400">倍速</span>
+                        {playbackRates.map(val => (
+                          <button
+                            key={val}
+                            type="button"
+                            onClick={() => handleRateChange(val)}
+                            className={cn(
+                              'rounded px-2 py-0.5 font-mono transition-colors',
+                              rate === val
+                                ? 'bg-primary text-primary-foreground'
+                                : 'hover:bg-white/10',
+                            )}
+                          >
+                            {val}x
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="h-7 px-2.5 text-xs"
+                          disabled={asset.status !== 'ready'}
+                          onClick={markInPoint}
+                        >
+                          设为入点
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="h-7 px-2.5 text-xs"
+                          disabled={asset.status !== 'ready'}
+                          onClick={markOutPoint}
+                        >
+                          设为出点
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border bg-card p-3.5">
+                    <div className="mb-2.5 flex items-center gap-2 text-sm font-medium">
+                      <Scissors className="h-4 w-4 text-primary" />
+                      无损快剪片段（秒级生成，零重编码损耗）
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <div className="space-y-1">
+                        <Label className="text-xs text-muted-foreground">入点时间</Label>
+                        <Input
+                          value={trimStartText}
+                          onChange={e => setTrimStartText(e.target.value)}
+                          className="font-mono text-xs tabular-nums"
+                          data-testid="trim-start-input"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs text-muted-foreground">出点时间</Label>
+                        <Input
+                          value={trimEndText}
+                          onChange={e => setTrimEndText(e.target.value)}
+                          className="font-mono text-xs tabular-nums"
+                          data-testid="trim-end-input"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs text-muted-foreground">片段名称（可选）</Label>
+                        <Input
+                          value={trimTitle}
+                          onChange={e => setTrimTitle(e.target.value)}
+                          placeholder="如：高光时刻"
+                          className="text-xs"
+                          data-testid="trim-title-input"
+                        />
+                      </div>
+                    </div>
+                    <div className="mt-2.5 flex items-center justify-between gap-2">
+                      <span className="text-xs text-muted-foreground">
+                        新片段保留原画质，自动生成缩略图并加入素材库。
+                      </span>
+                      <Button
+                        size="sm"
+                        disabled={isBusyAsset || busyAction !== null}
+                        onClick={() => void handleTrim()}
+                        data-testid="trim-submit-btn"
+                      >
+                        {busyAction === 'trim' ? (
+                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Scissors className="mr-1.5 h-3.5 w-3.5" />
+                        )}
+                        无损截取片段
+                      </Button>
+                    </div>
+                  </div>
+
+                  {asset.has_subtitles && (
+                    <div className="space-y-2 rounded-lg border p-3.5">
+                      <div className="flex items-center gap-2 text-sm font-medium">
+                        <Clock className="h-4 w-4 text-muted-foreground" />
+                        录制时间轴（点击跳转对应时间）
+                      </div>
+                      {cues.length === 0 ? (
+                        <div className="text-xs text-muted-foreground">暂无可用时间点记录。</div>
+                      ) : (
+                        <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto">
+                          {cues.map(cue => (
+                            <button
+                              key={cue.index}
+                              type="button"
+                              onClick={() => handleSeek(cue.start_sec)}
+                              className="rounded border bg-muted/40 px-2 py-1 font-mono text-xs transition-colors hover:bg-muted"
+                            >
+                              {formatDurationSec(cue.start_sec)} · {cue.text.split(' ').at(-1)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="space-y-3 rounded-lg border p-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-medium">素材备注与标签</span>
+                      <Button
+                        variant={starred ? 'default' : 'outline'}
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        onClick={() => setStarred(prev => !prev)}
+                      >
+                        <Star className={cn('mr-1 h-3.5 w-3.5', starred && 'fill-current')} />
+                        {starred ? '已标星' : '标星收藏'}
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label className="text-xs text-muted-foreground">标题</Label>
+                        <Input value={title} onChange={e => setTitle(e.target.value)} />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs text-muted-foreground">标签（逗号分隔）</Label>
+                        <Input
+                          value={tagsText}
+                          onChange={e => setTagsText(e.target.value)}
+                          placeholder="如：高光, 待剪辑, 商品讲解"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">备注</Label>
+                      <Textarea
+                        rows={2}
+                        value={note}
+                        onChange={e => setNote(e.target.value)}
+                        placeholder="记录直播重点或剪辑说明..."
+                      />
+                    </div>
+                    <div className="flex justify-end">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleSaveMeta()}
+                      >
+                        {busyAction === 'meta' ? (
+                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Save className="mr-1.5 h-3.5 w-3.5" />
+                        )}
+                        保存备注信息
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+                    <div className="flex flex-wrap gap-2">
+                      {asset.container !== 'mp4' && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={isBusyAsset || busyAction !== null}
+                          onClick={() => void handleRemux(false)}
+                        >
+                          <FileVideo className="mr-1.5 h-3.5 w-3.5" />
+                          无损转 MP4
+                        </Button>
+                      )}
+                      {asset.codec === 'h265' && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={isBusyAsset || busyAction !== null}
+                          onClick={() => void handleRemux(true)}
+                        >
+                          <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+                          转码 H.264 兼容
+                        </Button>
+                      )}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          void window.ipcRenderer.invoke(
+                            IPC_CHANNELS.tasks.recorder.revealAsset,
+                            asset.id,
+                          )
+                        }
+                      >
+                        <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
+                        定位文件
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          void window.ipcRenderer.invoke(
+                            IPC_CHANNELS.tasks.recorder.openAsset,
+                            asset.id,
+                          )
+                        }
+                      >
+                        <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                        系统播放器打开
+                      </Button>
+                    </div>
+
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={isBusyAsset || busyAction !== null}
+                      onClick={() => setDeleteOpen(true)}
+                    >
+                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                      移至回收站
+                    </Button>
+                  </div>
+                </div>
+              </ScrollArea>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认将素材移至回收站？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将移除素材库记录并将磁盘文件「{asset?.title || asset?.anchor_name}」移入系统回收站。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void handleDelete()}>确认删除</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  )
+}

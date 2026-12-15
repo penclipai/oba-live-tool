@@ -1,0 +1,399 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import path from 'node:path'
+import test from 'node:test'
+import vm from 'node:vm'
+import ts from 'typescript'
+
+const root = path.resolve(import.meta.dirname, '..')
+const relayServiceFile = path.join(root, 'electron/main/services/VideoRelayService.ts')
+const recorderServiceFile = path.join(root, 'electron/main/services/VideoRecorderService.ts')
+
+function relayPayload(extra = {}) {
+  return {
+    service_id: 'oba-video-relay',
+    protocol_version: 1,
+    settings: {
+      room_url: '',
+      quality: 'OD',
+      output_mode: 'auto',
+      listen_host: '0.0.0.0',
+      port: 5000,
+      cookie: '',
+      upstream_proxy: '',
+      chunk_size: 16384,
+      transcode_preset: 'veryfast',
+    },
+    result: null,
+    active_clients: 0,
+    stream_enabled: true,
+    stream_generation: 0,
+    source_version: 0,
+    uptime_seconds: 10,
+    obs_url: 'http://127.0.0.1:5000/live',
+    lan_urls: [],
+    logs: [],
+    ...extra,
+  }
+}
+
+function recorderSnapshot(extra = {}) {
+  return {
+    service_id: 'oba-video-recorder',
+    protocol_version: 1,
+    monitor_running: false,
+    active_recordings: 0,
+    active_post_processes: 0,
+    asset_count: 0,
+    disk: {
+      save_dir: 'D:\\recordings',
+      free_bytes: 50 * 1024 ** 3,
+      total_bytes: 100 * 1024 ** 3,
+      threshold_bytes: 2 * 1024 ** 3,
+      disk_low: false,
+    },
+    settings: {
+      save_dir: 'D:\\recordings',
+      folder_by_platform: true,
+      folder_by_author: true,
+      folder_by_date: false,
+      folder_by_title: false,
+      filename_include_title: false,
+      format: 'ts',
+      quality: 'OD',
+      auto_remux_mp4: true,
+      remux_reencode_h264: false,
+      delete_raw_after_remux: true,
+      split_enabled: false,
+      split_seconds: 1800,
+      generate_subtitles: false,
+      poll_interval_sec: 60,
+      max_concurrent_tasks: 3,
+      min_free_gb: 2.0,
+      proxy_enabled: false,
+      proxy_address: '',
+      proxy_platforms: [],
+      enable_https_recording: true,
+      desktop_notifications: true,
+    },
+    shared_cookies: {},
+    tasks: [],
+    logs: [],
+    events: [],
+    ...extra,
+  }
+}
+
+function jsonResponse(body, ok = true, status = 200) {
+  const serialized = JSON.stringify(body)
+  return {
+    ok,
+    status,
+    json: async () => JSON.parse(serialized),
+    text: async () => serialized,
+  }
+}
+
+function loadServices({
+  fetchImpl,
+  existsPaths = [],
+  trashImpl = async () => {},
+  showInFolderImpl = () => {},
+} = {}) {
+  const notifications = []
+  const trashed = []
+  const revealed = []
+  const existingSet = new Set(existsPaths)
+
+  class NotificationMock {
+    constructor(opts) {
+      this.opts = opts
+    }
+    show() {
+      notifications.push(this.opts)
+    }
+  }
+  NotificationMock.isSupported = () => true
+
+  const fsMock = {
+    existsSync: p => existingSet.has(p) || String(p).endsWith('video-box.exe'),
+    mkdirSync() {},
+    readFileSync: () => {
+      throw new Error('ENOENT')
+    },
+    writeFileSync() {},
+  }
+
+  const electron = {
+    app: { isPackaged: false, getPath: () => 'profile', getAppPath: () => root },
+    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+    Notification: NotificationMock,
+    shell: {
+      openExternal: async () => {},
+      openPath: async () => '',
+      showItemInFolder: target => {
+        revealed.push(target)
+        showInFolderImpl(target)
+      },
+      trashItem: async target => {
+        trashed.push(target)
+        await trashImpl(target)
+      },
+    },
+  }
+
+  const spawn = executable => {
+    if (executable === 'taskkill') return new EventEmitter()
+    const child = new EventEmitter()
+    Object.assign(child, { exitCode: null, signalCode: null, pid: 1001 })
+    return child
+  }
+
+  const processMock = {
+    ...process,
+    platform: 'win32',
+    resourcesPath: 'resources',
+    env: {},
+    default: null,
+  }
+  processMock.default = processMock
+
+  const relayModule = { exports: {} }
+  const compiledRelay = ts.transpileModule(fs.readFileSync(relayServiceFile, 'utf8'), {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ESNext,
+      esModuleInterop: true,
+    },
+  }).outputText
+
+  vm.runInNewContext(compiledRelay, {
+    module: relayModule,
+    exports: relayModule.exports,
+    require: id => {
+      if (id === 'node:child_process') return { spawn }
+      if (id === 'node:fs') return fsMock
+      if (id === 'node:path') return path
+      if (id === 'node:process') return processMock
+      if (id === 'electron') return electron
+      throw new Error(`Unexpected relay import: ${id}`)
+    },
+    fetch: fetchImpl,
+    AbortController,
+    DOMException,
+    Error,
+    Number,
+    Promise,
+    Date,
+    setTimeout,
+    clearTimeout,
+  })
+
+  const recorderModule = { exports: {} }
+  const compiledRecorder = ts.transpileModule(fs.readFileSync(recorderServiceFile, 'utf8'), {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ESNext,
+      esModuleInterop: true,
+    },
+  }).outputText
+
+  vm.runInNewContext(compiledRecorder, {
+    module: recorderModule,
+    exports: recorderModule.exports,
+    require: id => {
+      if (id === 'node:fs') return fsMock
+      if (id === 'electron') return electron
+      if (id === './VideoRelayService') return relayModule.exports
+      throw new Error(`Unexpected recorder import: ${id}`)
+    },
+    Error,
+    Promise,
+    Set,
+    URLSearchParams,
+    JSON,
+  })
+
+  return {
+    VideoRelayService: relayModule.exports.VideoRelayService,
+    relayService: relayModule.exports.videoRelayService,
+    VideoRecorderService: recorderModule.exports.VideoRecorderService,
+    notifications,
+    trashed,
+    revealed,
+  }
+}
+
+test('cleanup posts recorder stop-all before taskkill only when owned PID has active recordings', async () => {
+  const posts = []
+  const h = loadServices({
+    fetchImpl: async (url, options = {}) => {
+      if (options.method === 'POST') {
+        posts.push({ url, body: JSON.parse(options.body || '{}') })
+        return jsonResponse({ ok: true })
+      }
+      return jsonResponse(relayPayload({ pid: 4242, active_recordings: 2 }))
+    },
+  })
+
+  const service = new h.VideoRelayService()
+  const owned = new EventEmitter()
+  Object.assign(owned, { exitCode: null, signalCode: null, pid: 4242 })
+  service.child = owned
+
+  const origWait = service.waitForExit.bind(service)
+  service.waitForExit = async (child, ms) => {
+    child.exitCode = 0
+    return origWait(child, ms)
+  }
+
+  await service.cleanup()
+  assert.equal(posts.length, 1)
+  assert.ok(posts[0].url.endsWith('/api/recorder/stop-all'))
+  assert.equal(posts[0].body.shutdown, true)
+})
+
+test('deleteAsset aborts before shell.trashItem when backend rejects with 409 busy', async () => {
+  const targetFile = 'D:\\recordings\\locked.ts'
+  const h = loadServices({
+    existsPaths: [targetFile],
+    fetchImpl: async url => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/assets/delete')) {
+        return jsonResponse({ error: '该素材正在录制或后处理中，暂时无法删除。' }, false, 409)
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const res = await recorder.deleteAsset('asset-1', true)
+  assert.equal(res.ok, false)
+  assert.match(res.error ?? '', /正在录制或后处理中/)
+  assert.equal(h.trashed.length, 0)
+})
+
+test('deleteAsset moves returned registered files to OS trash after backend commit', async () => {
+  const videoFile = 'D:\\recordings\\clip.mp4'
+  const srtFile = 'D:\\recordings\\clip.srt'
+  const h = loadServices({
+    existsPaths: [videoFile, srtFile],
+    fetchImpl: async url => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/assets/delete')) {
+        return jsonResponse({ ok: true, id: 'asset-2', file_paths: [videoFile, srtFile] })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const res = await recorder.deleteAsset('asset-2', true)
+  assert.equal(res.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.trashed)), [videoFile, srtFile])
+})
+
+test('revealAsset only acts on registered assets and rejects unknown IDs', async () => {
+  const registeredFile = 'D:\\recordings\\done.mp4'
+  const h = loadServices({
+    existsPaths: [registeredFile],
+    fetchImpl: async url => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/assets')) {
+        return jsonResponse({
+          ok: true,
+          assets: [{ id: 'asset-known', file_path: registeredFile }],
+        })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const missing = await recorder.revealAsset('../etc/passwd')
+  assert.equal(missing.ok, false)
+  assert.equal(h.revealed.length, 0)
+
+  const ok = await recorder.revealAsset('asset-known')
+  assert.equal(ok.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.revealed)), [registeredFile])
+})
+
+test('desktop notifications fire once per event seq', async () => {
+  const events = [
+    {
+      seq: 1,
+      time: 100,
+      kind: 'recording_started',
+      title: '开始录制',
+      message: '主播甲开始录制',
+      room_id: 'r1',
+      asset_id: 'a1',
+    },
+    {
+      seq: 2,
+      time: 120,
+      kind: 'recording_finished',
+      title: '录制完成',
+      message: '已保存 MP4',
+      room_id: 'r1',
+      asset_id: 'a1',
+    },
+  ]
+  const h = loadServices({
+    fetchImpl: async url => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      return jsonResponse(recorderSnapshot({ events }))
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  await recorder.status()
+  await recorder.status()
+  assert.equal(h.notifications.length, 2)
+  assert.equal(h.notifications[0].title, '开始录制')
+  assert.equal(h.notifications[1].title, '录制完成')
+})
+
+test('status(false) stays passive while status(true) auto-starts sidecar', async () => {
+  let startCalls = 0
+  let passiveCalls = 0
+  const h = loadServices({
+    fetchImpl: async url => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+  h.relayService.status = async () => {
+    passiveCalls += 1
+    return {
+      supported: true,
+      serviceRunning: false,
+      resourceReady: true,
+      panelUrl: 'http://127.0.0.1:5000/',
+      state: 'stopped',
+    }
+  }
+  h.relayService.start = async () => {
+    startCalls += 1
+    return {
+      supported: true,
+      serviceRunning: true,
+      resourceReady: true,
+      panelUrl: 'http://127.0.0.1:5000/',
+      state: 'running',
+    }
+  }
+
+  const recorder = new h.VideoRecorderService()
+  const passive = await recorder.status(false)
+  assert.equal(passiveCalls, 1)
+  assert.equal(startCalls, 0)
+  assert.equal(passive.serviceRunning, false)
+
+  const active = await recorder.status(true)
+  assert.equal(startCalls, 1)
+  assert.equal(active.serviceRunning, true)
+  assert.equal(active.data?.settings.format, 'ts')
+})

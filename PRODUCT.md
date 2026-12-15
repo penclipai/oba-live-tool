@@ -40,6 +40,22 @@ and supporting text at least 12px. Respect the existing light/dark theme tokens.
 
 ## Boundaries
 
-These decisions were confirmed for the relay UI. Other screens retain their
-current layout, including the 180px application log panel. Relay alone defaults
-that panel to a compact, expandable toolbar.
+These decisions were confirmed for the relay UI and recorder workspace (`/relay`
+and `/recorder`). Other screens retain their current layout, including the 180px
+application log panel. Relay and Recorder default that panel to a compact,
+expandable toolbar.
+
+## Live Recorder & Asset Library (`/recorder`)
+
+The recorder screen supports operators who monitor multiple broadcast rooms,
+capture streams safely in TS, auto-remux losslessly to MP4 on completion, and
+manage or clip recorded media assets without switching apps.
+
+- Two sub-views inside `/recorder`: monitor watchlist and asset library,
+  with lossless Quick Trim, `.srt` Beijing-time seek cues, and batch segment
+  concatenation.
+- Progressive disclosure via right slide-over `Sheet` drawers (per-room
+  overrides, asset inspector/trimmer, and global settings including the shared
+  per-platform Cookie pool shared with Relay).
+- Explicit safety states: disk space guard badge, processing lock indicator on
+  busy assets, and Recycle Bin deletion only after backend lock verification.

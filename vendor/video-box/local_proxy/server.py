@@ -30,6 +30,10 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 import requests
 
+from local_proxy.assets import AssetBusyError, AssetNotFoundError, AssetStore
+from local_proxy.cookies import PlatformCookieStore
+from local_proxy.recorder import RecorderManager
+
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
@@ -88,7 +92,16 @@ HLS_CONTENT_TYPE = "application/vnd.apple.mpegurl; charset=utf-8"
 FLV_CONTENT_TYPE = "video/x-flv"
 TS_CONTENT_TYPE = "video/mp2t"
 VENDORED_FFMPEG = Path("vendor") / "ffmpeg" / "bin" / "ffmpeg.exe"
+VENDORED_FFPROBE = Path("vendor") / "ffmpeg" / "bin" / "ffprobe.exe"
 LOCAL_CONTROL_HOST = "127.0.0.1"
+MEDIA_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".flv": "video/x-flv",
+    ".ts": "video/mp2t",
+    ".mkv": "video/x-matroska",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+}
 
 
 @dataclass
@@ -256,6 +269,10 @@ class ProxyState:
                 "obs_url": f"http://127.0.0.1:{self.settings.port}/live",
                 "lan_urls": get_lan_urls(self.settings.port),
                 "logs": merged_logs,
+                "pid": os.getpid(),
+                "active_recordings": RECORDER.active_recording_count(),
+                "active_post_processes": ASSET_STORE.active_processing_count(),
+                "shared_cookie_platforms": PLATFORM_COOKIES.configured_platforms(),
             }
 
     def start_stream(self) -> None:
@@ -486,6 +503,9 @@ def configure_data_dir(value: str) -> None:
     INSTANCE_LOCK_FILE = CONFIG_DIR / "video-box.lock"
     INSTANCE_INFO_FILE = CONFIG_DIR / "instance.json"
     os.environ["VIDEO_BOX_DATA_DIR"] = str(PROJECT_ROOT)
+    PLATFORM_COOKIES.rebind(CONFIG_DIR)
+    ASSET_STORE.rebind(PROJECT_ROOT)
+    RECORDER.rebind(PROJECT_ROOT)
 
 
 def is_local_client(host: str) -> bool:
@@ -1108,8 +1128,14 @@ async def resolve_platform_stream_async(settings: ProxySettings) -> ResolveResul
 
     recorder_spider, recorder_stream, _ = load_recorder_modules()
     proxy_addr = handle_proxy_addr(settings.upstream_proxy)
+    effective_settings = settings
+    if not settings.cookie:
+        shared_cookie = PLATFORM_COOKIES.get_cookie(platform_resolver.name)
+        if shared_cookie:
+            effective_settings = ProxySettings(**asdict(settings))
+            effective_settings.cookie = shared_cookie
     try:
-        port_info = await platform_resolver.resolver(settings, proxy_addr, recorder_spider, recorder_stream)
+        port_info = await platform_resolver.resolver(effective_settings, proxy_addr, recorder_spider, recorder_stream)
         stream_info = normalize_platform_stream_info(port_info, platform_resolver.name, settings.room_url)
         if not stream_info or not stream_info.get("is_live"):
             return ResolveResult(
@@ -1535,6 +1561,7 @@ def find_ffmpeg() -> str:
     candidates = [
         PROJECT_ROOT / VENDORED_FFMPEG,
         BUNDLE_ROOT / VENDORED_FFMPEG,
+        Path(__file__).resolve().parents[3] / "build" / "video-box-runtime" / "_internal" / VENDORED_FFMPEG,
         RECORDER_ROOT / "ffmpeg" / "ffmpeg.exe",
     ]
     for candidate in candidates:
@@ -1547,6 +1574,62 @@ def find_ffmpeg() -> str:
             "或安装 ffmpeg 并加入 PATH。"
         )
     return ffmpeg
+
+
+def find_ffprobe() -> str:
+    if getattr(sys, "frozen", False):
+        bundled = BUNDLE_ROOT / VENDORED_FFPROBE
+        if bundled.is_file():
+            return str(bundled)
+        raise RuntimeError("冻结版缺少已打包的 ffprobe：_internal/vendor/ffmpeg/bin/ffprobe.exe。")
+    candidates = [
+        Path(find_ffmpeg()).with_name("ffprobe.exe"),
+        PROJECT_ROOT / VENDORED_FFPROBE,
+        BUNDLE_ROOT / VENDORED_FFPROBE,
+        Path(__file__).resolve().parents[3] / "build" / "video-box-runtime" / "_internal" / VENDORED_FFPROBE,
+        RECORDER_ROOT / "ffmpeg" / "ffprobe.exe",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise RuntimeError("未找到 ffprobe。")
+    return ffprobe
+
+
+def detect_platform_name(room_url: str) -> str:
+    url = (room_url or "").strip()
+    if not url:
+        return ""
+    if direct_source_info(url):
+        return "自定义直播源"
+    resolver = get_platform_resolver(url)
+    return resolver.name if resolver else ""
+
+
+def resolve_recorder_stream(room_url: str, quality: str, cookie: str, upstream_proxy: str) -> ResolveResult:
+    temp_settings = ProxySettings(
+        room_url=room_url,
+        quality=normalize_quality(quality),
+        output_mode="auto",
+        cookie=cookie,
+        upstream_proxy=upstream_proxy,
+    )
+    return asyncio.run(resolve_platform_stream_async(temp_settings))
+
+
+PLATFORM_COOKIES = PlatformCookieStore(CONFIG_DIR)
+ASSET_STORE = AssetStore(PROJECT_ROOT, find_ffmpeg, find_ffprobe)
+RECORDER = RecorderManager(
+    PROJECT_ROOT,
+    ASSET_STORE,
+    PLATFORM_COOKIES,
+    resolve_recorder_stream,
+    find_ffmpeg,
+    detect_platform_name,
+    referer_headers_fn=ffmpeg_referer_headers,
+)
 
 
 def terminate_process(process: subprocess.Popen[bytes]) -> None:
@@ -1673,7 +1756,13 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
     server_version = "VideoBoxLocalProxy/1.0"
 
     def log_message(self, format: str, *args: Any) -> None:
-        if args and isinstance(args[0], str) and args[0].startswith(("GET /api/status", "GET /api/preview")):
+        if args and isinstance(args[0], str) and args[0].startswith((
+            "GET /api/status",
+            "GET /api/preview",
+            "GET /api/recorder/status",
+            "GET /api/recorder/assets",
+            "GET /api/recorder/thumb/",
+        )):
             return
         STATE.log("http", format % args, category="http")
 
@@ -1704,8 +1793,32 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_hls_proxy(parsed, playlist=True)
         elif parsed.path == "/hls/segment":
             self.handle_hls_proxy(parsed, playlist=False)
+        elif parsed.path == "/api/recorder/status":
+            if not self.require_local_control():
+                return
+            self.send_json(RECORDER.snapshot())
+        elif parsed.path == "/api/recorder/assets":
+            self.handle_recorder_assets_list(parsed)
+        elif parsed.path.startswith("/api/recorder/assets/") and parsed.path.endswith("/subtitles"):
+            asset_id = parsed.path[len("/api/recorder/assets/") : -len("/subtitles")].strip("/")
+            self.handle_recorder_subtitles(asset_id)
+        elif parsed.path.startswith("/api/recorder/media/"):
+            asset_id = parsed.path[len("/api/recorder/media/") :].strip("/")
+            self.handle_recorder_media(asset_id, send_body=True)
+        elif parsed.path.startswith("/api/recorder/thumb/"):
+            asset_id = parsed.path[len("/api/recorder/thumb/") :].strip("/")
+            self.handle_recorder_thumb(asset_id)
         else:
             self.send_json({"error": "未找到对应的服务接口。"}, HTTPStatus.NOT_FOUND)
+
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/recorder/media/"):
+            asset_id = parsed.path[len("/api/recorder/media/") :].strip("/")
+            self.handle_recorder_media(asset_id, send_body=False)
+            return
+        self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+        self.end_headers()
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
@@ -1715,6 +1828,34 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_control()
         elif parsed.path == "/api/shutdown":
             self.handle_shutdown()
+        elif parsed.path == "/api/recorder/monitor":
+            self.handle_recorder_monitor()
+        elif parsed.path == "/api/recorder/stop-all":
+            self.handle_recorder_stop_all()
+        elif parsed.path == "/api/recorder/tasks/add":
+            self.handle_recorder_tasks_add()
+        elif parsed.path == "/api/recorder/tasks/update":
+            self.handle_recorder_tasks_update()
+        elif parsed.path == "/api/recorder/tasks/delete":
+            self.handle_recorder_tasks_delete()
+        elif parsed.path == "/api/recorder/tasks/control":
+            self.handle_recorder_tasks_control()
+        elif parsed.path == "/api/recorder/settings":
+            self.handle_recorder_settings()
+        elif parsed.path == "/api/recorder/cookies":
+            self.handle_recorder_cookies()
+        elif parsed.path == "/api/recorder/assets/update":
+            self.handle_recorder_asset_update()
+        elif parsed.path == "/api/recorder/assets/batch-update":
+            self.handle_recorder_asset_batch_update()
+        elif parsed.path == "/api/recorder/assets/trim":
+            self.handle_recorder_asset_trim()
+        elif parsed.path == "/api/recorder/assets/concat":
+            self.handle_recorder_asset_concat()
+        elif parsed.path == "/api/recorder/assets/remux":
+            self.handle_recorder_asset_remux()
+        elif parsed.path == "/api/recorder/assets/delete":
+            self.handle_recorder_asset_delete()
         else:
             self.send_json({"error": "未找到对应的服务接口。"}, HTTPStatus.NOT_FOUND)
 
@@ -1825,6 +1966,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if not self.require_local_control("只能在本机关闭转播助手。"):
             return
         STATE.stop_stream()
+        RECORDER.stop_all(wait=True, timeout=4.0, shutdown=True)
         STATE.log("info", "已收到本机关闭请求。")
         self.send_json({"ok": True, "message": "转播助手正在关闭。"})
 
@@ -1834,6 +1976,354 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
 
         thread = threading.Thread(target=shutdown_server, daemon=True)
         thread.start()
+
+    def _parse_json_post(self) -> dict[str, Any] | None:
+        if not self.require_local_control():
+            return None
+        if not self.require_json_content_type():
+            return None
+        try:
+            body = self.read_json_body()
+            data = json.loads(body.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("请求 JSON 必须是对象。")
+            return data
+        except PayloadTooLarge:
+            self.send_json({"error": "请求内容过大，请减少配置内容后重试。"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return None
+        except (ValueError, OSError) as exc:
+            self.send_json({"error": f"请求格式不正确：{exc}"}, HTTPStatus.BAD_REQUEST)
+            return None
+
+    def handle_recorder_monitor(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        running = bool(data.get("running", False))
+        self.send_json({"ok": True, "snapshot": RECORDER.set_monitor(running)})
+
+    def handle_recorder_stop_all(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        shutdown = bool(data.get("shutdown", False))
+        result = RECORDER.stop_all(wait=True, timeout=4.2, shutdown=shutdown)
+        self.send_json({**result, "snapshot": RECORDER.snapshot()})
+
+    def handle_recorder_tasks_add(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        raw_items = data.get("items")
+        if not isinstance(raw_items, list):
+            if "room_url" in data:
+                raw_items = [data]
+            else:
+                self.send_json({"error": "请提供房间列表 items。"}, HTTPStatus.BAD_REQUEST)
+                return
+        items = [item for item in raw_items if isinstance(item, dict)]
+        result = RECORDER.add_tasks(items)
+        self.send_json({"ok": True, **result})
+
+    def handle_recorder_tasks_update(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        task_id = str(data.get("id", "")).strip()
+        if not task_id:
+            self.send_json({"error": "缺少房间 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            snapshot = RECORDER.update_task(task_id, data)
+            self.send_json({"ok": True, "snapshot": snapshot})
+        except KeyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+
+    def handle_recorder_tasks_delete(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        task_id = str(data.get("id", "")).strip()
+        if not task_id:
+            self.send_json({"error": "缺少房间 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            snapshot = RECORDER.delete_task(task_id)
+            self.send_json({"ok": True, "snapshot": snapshot})
+        except KeyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+
+    def handle_recorder_tasks_control(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        task_id = str(data.get("id", "")).strip()
+        action = str(data.get("action", "")).strip().lower()
+        if not task_id or not action:
+            self.send_json({"error": "缺少房间 ID 或控制动作。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            snapshot = RECORDER.control_task(task_id, action)
+            self.send_json({"ok": True, "snapshot": snapshot})
+        except KeyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_settings(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        snapshot = RECORDER.update_settings(data)
+        self.send_json({"ok": True, "snapshot": snapshot})
+
+    def handle_recorder_cookies(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        updates = data.get("updates") if isinstance(data.get("updates"), dict) else {}
+        clear_list = data.get("clear") if isinstance(data.get("clear"), list) else []
+        configured = PLATFORM_COOKIES.update_cookies(updates, clear_list)
+        RECORDER.log("info", "已更新共享平台 Cookie 配置。")
+        self.send_json({
+            "ok": True,
+            "configured_platforms": configured,
+            "shared_cookies": PLATFORM_COOKIES.masked_map(),
+        })
+
+    def handle_recorder_assets_list(self, parsed: Any) -> None:
+        if not self.require_local_control():
+            return
+        query = parse_qs(parsed.query)
+        starred_raw = query.get("starred", [""])[0].strip().lower()
+        starred = True if starred_raw in {"1", "true"} else (False if starred_raw in {"0", "false"} else None)
+        assets = ASSET_STORE.list_assets(
+            room_id=query.get("room_id", [""])[0],
+            platform=query.get("platform", [""])[0],
+            container=query.get("container", [""])[0],
+            starred=starred,
+            tag=query.get("tag", [""])[0],
+            q=query.get("q", [""])[0],
+        )
+        self.send_json({"ok": True, "assets": assets})
+
+    def handle_recorder_asset_update(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        asset_id = str(data.get("id", "")).strip()
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            asset = ASSET_STORE.update_asset(
+                asset_id,
+                title=data["title"] if "title" in data else None,
+                starred=data["starred"] if "starred" in data else None,
+                tags=data["tags"] if "tags" in data and isinstance(data["tags"], list) else None,
+                note=data["note"] if "note" in data else None,
+            )
+            self.send_json({"ok": True, "asset": asset})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+
+    def handle_recorder_asset_batch_update(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        ids = data.get("ids")
+        if not isinstance(ids, list):
+            self.send_json({"error": "请提供素材 ID 列表。"}, HTTPStatus.BAD_REQUEST)
+            return
+        updated = ASSET_STORE.batch_update(
+            [str(i) for i in ids],
+            starred=data["starred"] if "starred" in data else None,
+            add_tags=data["add_tags"] if isinstance(data.get("add_tags"), list) else None,
+        )
+        self.send_json({"ok": True, "assets": updated})
+
+    def handle_recorder_asset_trim(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        asset_id = str(data.get("id", "")).strip()
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            start_sec = float(data.get("start_sec", 0.0))
+            end_sec = float(data.get("end_sec", 0.0))
+            clip = ASSET_STORE.trim_asset(
+                asset_id,
+                start_sec,
+                end_sec,
+                title=str(data.get("title", "")),
+                tags=data.get("tags") if isinstance(data.get("tags"), list) else None,
+            )
+            self.send_json({"ok": True, "asset": clip})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, RuntimeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_concat(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        ids = data.get("ids")
+        if not isinstance(ids, list):
+            self.send_json({"error": "请提供要合并的素材 ID 列表。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            merged = ASSET_STORE.concat_assets([str(i) for i in ids], title=str(data.get("title", "")))
+            self.send_json({"ok": True, "asset": merged})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, RuntimeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_remux(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        asset_id = str(data.get("id", "")).strip()
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        reencode_h264 = bool(data.get("reencode_h264", False))
+        delete_raw = bool(data.get("delete_raw", False))
+        try:
+            asset = ASSET_STORE.remux_asset_to_mp4(
+                asset_id,
+                reencode_h264=reencode_h264,
+                delete_raw=delete_raw,
+            )
+            self.send_json({"ok": True, "asset": asset})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except RuntimeError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_delete(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        asset_id = str(data.get("id", "")).strip()
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        mode = str(data.get("mode", "record_only")).strip().lower()
+        try:
+            result = ASSET_STORE.delete_asset(asset_id, permanent=(mode == "permanent"))
+            self.send_json(result)
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+
+    def handle_recorder_subtitles(self, asset_id: str) -> None:
+        if not self.require_local_control():
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            cues = ASSET_STORE.parse_subtitles(asset_id)
+            self.send_json({"ok": True, "cues": cues})
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+
+    def handle_recorder_thumb(self, asset_id: str) -> None:
+        if not self.require_local_control():
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            path = ASSET_STORE.resolve_thumb_path(asset_id)
+            data = path.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=60")
+            self.end_headers()
+            self.wfile.write(data)
+        except (AssetNotFoundError, OSError):
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.end_headers()
+
+    def handle_recorder_media(self, asset_id: str, send_body: bool = True) -> None:
+        if not self.require_local_control():
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            path = ASSET_STORE.resolve_media_path(asset_id)
+        except AssetNotFoundError:
+            self.send_json({"error": "找不到媒体文件。"}, HTTPStatus.NOT_FOUND)
+            return
+
+        size = path.stat().st_size
+        mime = MEDIA_MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
+        range_header = self.headers.get("Range", "").strip()
+        start = 0
+        end = max(0, size - 1)
+        status = HTTPStatus.OK
+
+        if range_header and size > 0:
+            match = re.match(r"^bytes=(\d*)-(\d*)$", range_header)
+            if not match or (not match.group(1) and not match.group(2)):
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            if match.group(1):
+                start = int(match.group(1))
+                end = int(match.group(2)) if match.group(2) else size - 1
+            else:
+                suffix = int(match.group(2))
+                start = max(0, size - suffix)
+                end = size - 1
+            if start >= size or end < start:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            status = HTTPStatus.PARTIAL_CONTENT
+
+        length = (end - start + 1) if size > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+
+        if not send_body or length == 0:
+            return
+        try:
+            with path.open("rb") as fp:
+                fp.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fp.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
 
     def require_local_control(self, message: str = "控制接口仅允许本机访问。") -> bool:
         client_host = self.client_address[0] if self.client_address else ""
@@ -2234,6 +2724,7 @@ def run(host: str | None = None, port: int | None = None, open_browser: bool = T
                 open_control_panel(settings.port, delay=0)
             return
         raise
+    RECORDER.reconcile_on_startup()
     STATE.log("info", f"Local proxy listening on http://{settings.listen_host}:{settings.port}")
     safe_print(f"Local proxy listening on {control_panel_url(settings.port)}")
     if open_browser:
@@ -2243,6 +2734,7 @@ def run(host: str | None = None, port: int | None = None, open_browser: bool = T
     except KeyboardInterrupt:
         safe_print("\nStopping local proxy.")
     finally:
+        RECORDER.stop_all(wait=True, timeout=4.0, shutdown=True)
         server.server_close()
         release_instance_lock()
 

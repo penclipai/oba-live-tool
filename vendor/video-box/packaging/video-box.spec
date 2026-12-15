@@ -33,6 +33,9 @@ hiddenimports = [
     "requests",
     "httpx",
     "execjs",
+    "local_proxy.cookies",
+    "local_proxy.assets",
+    "local_proxy.recorder",
 ]
 
 main_analysis = Analysis(

@@ -1,0 +1,394 @@
+---
+title: "Recorder Lifecycle ﬂ°°38¶ß Asset Safety"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: idle
+    lg1: capture
+    lg2: postprocess
+    lg3: guard
+    lg4: shutdown
+  }
+  class lg0 blue
+  class lg1 pink
+  class lg2 teal
+  class lg3 yellow
+  class lg4 tan
+  s0: Idle | NoAsset
+  s1: Room Deleted | NoAsset
+  s2: Exiting (w=0, remux=0)
+  s3: Idle | NoAsset [DiskLow]
+  s4: Monitoring | NoAsset
+  s5: Resolving Stream | NoAsset
+  s6: Room Deleted | NoAsset [DiskLow]
+  s7: App Exited
+  s8: Monitoring | NoAsset [DiskLow]
+  s9: Recording | Writing TS
+  s10: Resolving Stream | NoAsset [DiskLow]
+  s11: Monitoring | Raw Ready
+  s12: Recording | Writing TS [DiskLow]
+  s13: Exiting (w=1, remux=0)
+  s14: Stopping Capture | Writing TS
+  s15: Room Deleted | Raw Ready
+  s16: Monitoring | Asset Deleted
+  s17: Monitoring | Raw Ready [DiskLow]
+  s18: Monitoring | Trimming Clip
+  s19: Stopping Capture | Writing TS [DiskLow]
+  s20: Monitoring | Remuxing Part
+  s21: Room #38; Asset Deleted
+  s22: Room Deleted | Raw Ready [DiskLow]
+  s23: Room Deleted | Trimming Clip
+  s24: Monitoring | Asset Deleted [DiskLow]
+  s25: Monitoring | Trimming Clip [DiskLow]
+  s26: Monitoring | Part Verified
+  s27: Room Deleted | Remuxing Part
+  s28: Exiting (w=0, remux=1)
+  s29: Monitoring | Remuxing Part [DiskLow]
+  s30: Room Deleted | Trimming Clip [DiskLow]
+  s31: Idle | Raw Ready
+  s32: Monitoring | MP4 + Raw Ready
+  s33: Room Deleted | Part Verified
+  s34: Monitoring | Part Verified [DiskLow]
+  s35: Room Deleted | Remuxing Part [DiskLow]
+  s36: Room Deleted | MP4 + Raw Ready
+  s37: Idle | Asset Deleted
+  s38: Idle | Raw Ready [DiskLow]
+  s39: Idle | Trimming Clip
+  s40: Monitoring | MP4 Ready
+  s41: Monitoring | MP4 + Raw Ready [DiskLow]
+  s42: Room Deleted | Part Verified [DiskLow]
+  s43: Idle | Remuxing Part
+  s44: Room Deleted | MP4 Ready
+  s45: Room Deleted | MP4 + Raw Ready [DiskLow]
+  s46: Idle | Asset Deleted [DiskLow]
+  s47: Idle | Trimming Clip [DiskLow]
+  s48: Monitoring | MP4 Ready [DiskLow]
+  s49: Idle | Part Verified
+  s50: Idle | Remuxing Part [DiskLow]
+  s51: Room Deleted | MP4 Ready [DiskLow]
+  s52: Idle | MP4 + Raw Ready
+  s53: Idle | Part Verified [DiskLow]
+  s54: Idle | MP4 Ready
+  s55: Idle | MP4 + Raw Ready [DiskLow]
+  s56: Idle | MP4 Ready [DiskLow]
+  [*] --> s0
+  s0 --> s1: delete room
+  s0 --> s2: app quit requested
+  s0 --> s3: disk below threshold
+  s0 --> s4: enable monitor
+  s0 --> s5: detect live / resolve
+  s1 --> s2: app quit requested
+  s1 --> s6: disk below threshold
+  s2 --> s7: all workers drained
+  s3 --> s0: disk recovers
+  s3 --> s6: delete room
+  s3 --> s2: app quit requested
+  s3 --> s8: enable monitor
+  s4 --> s1: delete room
+  s4 --> s5: detect live / resolve
+  s4 --> s2: app quit requested
+  s4 --> s8: disk below threshold
+  s5 --> s4: offline / abort resolve
+  s5 --> s9: start ffmpeg writer
+  s5 --> s10: disk below threshold
+  s5 --> s2: app quit requested
+  s6 --> s1: disk recovers
+  s6 --> s2: app quit requested
+  s7 --> s0: app restarts #38; reconciles
+  s8 --> s4: disk recovers
+  s8 --> s6: delete room
+  s8 --> s2: app quit requested
+  s9 --> s11: ffmpeg closes raw TS
+  s9 --> s12: disk below threshold
+  s9 --> s13: app quit requested
+  s9 --> s14: stop capture
+  s10 --> s5: disk recovers
+  s10 --> s8: offline / abort resolve
+  s10 --> s2: app quit requested
+  s7 --> s1: app restarts #38; reconciles
+  s7 --> s3: app restarts #38; reconciles
+  s11 --> s15: delete room
+  s11 --> s2: app quit requested
+  s11 --> s16: delete asset
+  s11 --> s17: disk below threshold
+  s11 --> s18: start quick trim
+  s11 --> s20: start TS -> MP4 remux
+  s12 --> s9: disk recovers
+  s12 --> s17: ffmpeg closes raw TS
+  s12 --> s13: app quit requested
+  s12 --> s19: disk guard stops writer or stop capture
+  s13 --> s2: ffmpeg closes raw TS
+  s14 --> s11: ffmpeg closes raw TS
+  s14 --> s13: app quit requested
+  s14 --> s19: disk below threshold
+  s15 --> s2: app quit requested
+  s15 --> s21: delete asset
+  s15 --> s22: disk below threshold
+  s15 --> s23: start quick trim
+  s15 --> s27: start TS -> MP4 remux
+  s7 --> s6: app restarts #38; reconciles
+  s16 --> s21: delete room
+  s16 --> s2: app quit requested
+  s16 --> s24: disk below threshold
+  s17 --> s11: disk recovers
+  s17 --> s22: delete room
+  s17 --> s2: app quit requested
+  s17 --> s24: delete asset
+  s18 --> s11: finish quick trim
+  s18 --> s23: delete room
+  s18 --> s2: app quit requested
+  s18 --> s25: disk below threshold
+  s19 --> s14: disk recovers
+  s19 --> s17: ffmpeg closes raw TS
+  s19 --> s13: app quit requested
+  s20 --> s11: remux failed, keep raw TS
+  s20 --> s26: ffprobe verifies .part
+  s20 --> s27: delete room
+  s20 --> s28: app quit requested
+  s20 --> s29: disk below threshold
+  s21 --> s2: app quit requested
+  s22 --> s15: disk recovers
+  s22 --> s2: app quit requested
+  s22 --> s21: delete asset
+  s23 --> s15: finish quick trim
+  s23 --> s2: app quit requested
+  s23 --> s30: disk below threshold
+  s7 --> s31: app restarts #38; reconciles
+  s24 --> s16: disk recovers
+  s24 --> s21: delete room
+  s24 --> s2: app quit requested
+  s25 --> s17: finish quick trim
+  s25 --> s18: disk recovers
+  s25 --> s30: delete room
+  s25 --> s2: app quit requested
+  s26 --> s11: remux failed, keep raw TS
+  s26 --> s32: atomic rename .part -> .mp4
+  s26 --> s33: delete room
+  s26 --> s28: app quit requested
+  s26 --> s34: disk below threshold
+  s27 --> s15: remux failed, keep raw TS
+  s27 --> s33: ffprobe verifies .part
+  s27 --> s28: app quit requested
+  s27 --> s35: disk below threshold
+  s28 --> s2: remux failed, keep raw TS
+  s29 --> s17: remux failed, keep raw TS
+  s29 --> s20: disk recovers
+  s29 --> s34: ffprobe verifies .part
+  s29 --> s35: delete room
+  s29 --> s28: app quit requested
+  s7 --> s15: app restarts #38; reconciles
+  s30 --> s22: finish quick trim
+  s30 --> s23: disk recovers
+  s30 --> s2: app quit requested
+  s31 --> s11: enable monitor
+  s31 --> s15: delete room
+  s31 --> s2: app quit requested
+  s31 --> s37: delete asset
+  s31 --> s38: disk below threshold
+  s31 --> s39: start quick trim
+  s31 --> s43: start TS -> MP4 remux
+  s7 --> s37: app restarts #38; reconciles
+  s7 --> s38: app restarts #38; reconciles
+  s32 --> s36: delete room
+  s32 --> s2: app quit requested
+  s32 --> s16: delete asset
+  s32 --> s40: clean raw TS after publish
+  s32 --> s41: disk below threshold
+  s32 --> s18: start quick trim
+  s33 --> s15: remux failed, keep raw TS
+  s33 --> s36: atomic rename .part -> .mp4
+  s33 --> s28: app quit requested
+  s33 --> s42: disk below threshold
+  s34 --> s17: remux failed, keep raw TS
+  s34 --> s26: disk recovers
+  s34 --> s41: atomic rename .part -> .mp4
+  s34 --> s42: delete room
+  s34 --> s28: app quit requested
+  s35 --> s22: remux failed, keep raw TS
+  s35 --> s27: disk recovers
+  s35 --> s42: ffprobe verifies .part
+  s35 --> s28: app quit requested
+  s36 --> s2: app quit requested
+  s36 --> s21: delete asset
+  s36 --> s44: clean raw TS after publish
+  s36 --> s45: disk below threshold
+  s36 --> s23: start quick trim
+  s7 --> s21: app restarts #38; reconciles
+  s7 --> s22: app restarts #38; reconciles
+  s37 --> s16: enable monitor
+  s37 --> s21: delete room
+  s37 --> s2: app quit requested
+  s37 --> s46: disk below threshold
+  s38 --> s17: enable monitor
+  s38 --> s22: delete room
+  s38 --> s2: app quit requested
+  s38 --> s31: disk recovers
+  s38 --> s46: delete asset
+  s7 --> s46: app restarts #38; reconciles
+  s39 --> s18: enable monitor
+  s39 --> s23: delete room
+  s39 --> s31: finish quick trim
+  s39 --> s2: app quit requested
+  s39 --> s47: disk below threshold
+  s40 --> s16: delete asset
+  s40 --> s44: delete room
+  s40 --> s2: app quit requested
+  s40 --> s48: disk below threshold
+  s40 --> s18: start quick trim
+  s41 --> s32: disk recovers
+  s41 --> s45: delete room
+  s41 --> s2: app quit requested
+  s41 --> s24: delete asset
+  s41 --> s48: clean raw TS after publish
+  s18 --> s32: finish quick trim
+  s42 --> s22: remux failed, keep raw TS
+  s42 --> s33: disk recovers
+  s42 --> s45: atomic rename .part -> .mp4
+  s42 --> s28: app quit requested
+  s43 --> s20: enable monitor
+  s43 --> s27: delete room
+  s43 --> s31: remux failed, keep raw TS
+  s43 --> s49: ffprobe verifies .part
+  s43 --> s28: app quit requested
+  s43 --> s50: disk below threshold
+  s44 --> s21: delete asset
+  s44 --> s2: app quit requested
+  s44 --> s51: disk below threshold
+  s44 --> s23: start quick trim
+  s45 --> s36: disk recovers
+  s45 --> s2: app quit requested
+  s45 --> s21: delete asset
+  s45 --> s51: clean raw TS after publish
+  s23 --> s36: finish quick trim
+  s7 --> s52: app restarts #38; reconciles
+  s46 --> s24: enable monitor
+  s46 --> s21: delete room
+  s46 --> s37: disk recovers
+  s46 --> s2: app quit requested
+  s47 --> s25: enable monitor
+  s47 --> s30: delete room
+  s47 --> s38: finish quick trim
+  s47 --> s39: disk recovers
+  s47 --> s2: app quit requested
+  s48 --> s40: disk recovers
+  s48 --> s24: delete asset
+  s48 --> s51: delete room
+  s48 --> s2: app quit requested
+  s18 --> s40: finish quick trim
+  s25 --> s41: finish quick trim
+  s49 --> s26: enable monitor
+  s49 --> s31: remux failed, keep raw TS
+  s49 --> s33: delete room
+  s49 --> s52: atomic rename .part -> .mp4
+  s49 --> s28: app quit requested
+  s49 --> s53: disk below threshold
+  s50 --> s29: enable monitor
+  s50 --> s35: delete room
+  s50 --> s38: remux failed, keep raw TS
+  s50 --> s43: disk recovers
+  s50 --> s53: ffprobe verifies .part
+  s50 --> s28: app quit requested
+  s7 --> s36: app restarts #38; reconciles
+  s51 --> s44: disk recovers
+  s51 --> s21: delete asset
+  s51 --> s2: app quit requested
+  s23 --> s44: finish quick trim
+  s30 --> s45: finish quick trim
+  s52 --> s32: enable monitor
+  s52 --> s36: delete room
+  s52 --> s2: app quit requested
+  s52 --> s37: delete asset
+  s52 --> s54: clean raw TS after publish
+  s52 --> s55: disk below threshold
+  s52 --> s39: start quick trim
+  s7 --> s54: app restarts #38; reconciles
+  s7 --> s55: app restarts #38; reconciles
+  s25 --> s48: finish quick trim
+  s53 --> s34: enable monitor
+  s53 --> s38: remux failed, keep raw TS
+  s53 --> s42: delete room
+  s53 --> s49: disk recovers
+  s53 --> s55: atomic rename .part -> .mp4
+  s53 --> s28: app quit requested
+  s7 --> s44: app restarts #38; reconciles
+  s7 --> s45: app restarts #38; reconciles
+  s30 --> s51: finish quick trim
+  s54 --> s40: enable monitor
+  s54 --> s44: delete room
+  s54 --> s37: delete asset
+  s54 --> s2: app quit requested
+  s54 --> s56: disk below threshold
+  s54 --> s39: start quick trim
+  s55 --> s41: enable monitor
+  s55 --> s45: delete room
+  s55 --> s52: disk recovers
+  s55 --> s2: app quit requested
+  s55 --> s46: delete asset
+  s55 --> s56: clean raw TS after publish
+  s7 --> s56: app restarts #38; reconciles
+  s39 --> s52: finish quick trim
+  s7 --> s51: app restarts #38; reconciles
+  s56 --> s48: enable monitor
+  s56 --> s51: delete room
+  s56 --> s54: disk recovers
+  s56 --> s46: delete asset
+  s56 --> s2: app quit requested
+  s39 --> s54: finish quick trim
+  s47 --> s55: finish quick trim
+  s47 --> s56: finish quick trim
+  class s0 blue
+  class s1 blue
+  class s2 tan
+  class s3 yellow
+  class s4 blue
+  class s5 pink
+  class s6 yellow
+  class s7 tan
+  class s8 yellow
+  class s9 pink
+  class s10 yellow
+  class s11 blue
+  class s12 yellow
+  class s13 tan
+  class s14 pink
+  class s15 blue
+  class s16 blue
+  class s17 yellow
+  class s18 teal
+  class s19 yellow
+  class s20 teal
+  class s22 yellow
+  class s23 teal
+  class s24 yellow
+  class s25 yellow
+  class s26 teal
+  class s27 teal
+  class s28 tan
+  class s29 yellow
+  class s30 yellow
+  class s31 blue
+  class s32 blue
+  class s33 teal
+  class s34 yellow
+  class s35 yellow
+  class s36 blue
+  class s37 blue
+  class s38 yellow
+  class s39 teal
+  class s40 blue
+  class s41 yellow
+  class s42 yellow
+  class s43 teal
+  class s44 blue
+  class s45 yellow
+  class s46 yellow
+  class s47 yellow
+  class s48 yellow
+  class s49 teal
+  class s50 yellow
+  class s51 yellow
+  class s52 blue
+  class s53 yellow
+  class s54 blue
+  class s55 yellow
+  class s56 yellow

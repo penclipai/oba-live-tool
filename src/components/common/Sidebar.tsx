@@ -1,11 +1,12 @@
-import { RadioTower } from 'lucide-react'
+import { RadioTower, Video } from 'lucide-react'
 import { NavLink } from 'react-router'
 import { autoReplyPlatforms } from '@/abilities'
 import { useCurrentAutoMessage } from '@/hooks/useAutoMessage'
 import { useCurrentAutoPopUp } from '@/hooks/useAutoPopUp'
 import { useAutoReply } from '@/hooks/useAutoReply'
 import { useCurrentLiveControl } from '@/hooks/useLiveControl'
-import { type RelayIndicatorState, useRelayStatusIndicator } from '@/hooks/useRelayStatusIndicator'
+import { useRecorderStatusIndicator } from '@/hooks/useRecorderStatusIndicator'
+import { useRelayStatusIndicator } from '@/hooks/useRelayStatusIndicator'
 import { cn } from '@/lib/utils'
 import {
   CarbonBlockStorage,
@@ -17,11 +18,13 @@ import {
   CarbonSettings,
 } from '../icons/carbon'
 
+type SidebarIndicatorState = 'active' | 'listening' | 'recording' | 'monitoring'
+
 interface SidebarTab {
   id: string
   name: string
   isRunning?: boolean
-  indicatorState?: Exclude<RelayIndicatorState, 'idle'>
+  indicatorState?: SidebarIndicatorState
   icon: React.ReactNode
   platform?: LiveControlPlatform[]
 }
@@ -35,7 +38,15 @@ const indicatorMeta = {
     className: 'bg-yellow-400',
     label: '正在监听直播间',
   },
-} satisfies Record<Exclude<RelayIndicatorState, 'idle'>, { className: string; label: string }>
+  recording: {
+    className: 'bg-emerald-500',
+    label: '正在录制直播',
+  },
+  monitoring: {
+    className: 'bg-yellow-400',
+    label: '正在监控直播间',
+  },
+} satisfies Record<SidebarIndicatorState, { className: string; label: string }>
 
 export default function Sidebar() {
   const isAutoMessageRunning = useCurrentAutoMessage(context => context.isRunning)
@@ -43,6 +54,7 @@ export default function Sidebar() {
   const { isRunning: isAutoReplyRunning } = useAutoReply()
   const platform = useCurrentLiveControl(context => context.platform)
   const relayIndicatorState = useRelayStatusIndicator()
+  const recorderIndicatorState = useRecorderStatusIndicator()
 
   const tabs: SidebarTab[] = [
     {
@@ -80,6 +92,12 @@ export default function Sidebar() {
       name: '转播',
       icon: <RadioTower className="w-5 h-5" />,
       indicatorState: relayIndicatorState === 'idle' ? undefined : relayIndicatorState,
+    },
+    {
+      id: '/recorder',
+      name: '录制',
+      icon: <Video className="w-5 h-5" />,
+      indicatorState: recorderIndicatorState === 'idle' ? undefined : recorderIndicatorState,
     },
     {
       id: '/ai-chat',

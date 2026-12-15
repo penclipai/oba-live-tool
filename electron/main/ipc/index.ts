@@ -6,6 +6,7 @@ import { setupBrowserIpcHandlers } from './browser'
 import { setupAutoReplyIpcHandlers } from './commentListener'
 import { setupLiveControlIpcHandlers } from './connection'
 import { setupPinCommentIpcHandler } from './pinComment'
+import { setupRecorderIpcHandlers } from './recorder'
 import { setupRedPacketIpcHandlers } from './redPacket'
 import { setupRelayIpcHandlers } from './relay'
 import { setupUpdateIpcHandlers } from './update'
@@ -21,3 +22,4 @@ setupUpdateIpcHandlers()
 setupPinCommentIpcHandler()
 setupRedPacketIpcHandlers()
 setupRelayIpcHandlers()
+setupRecorderIpcHandlers()

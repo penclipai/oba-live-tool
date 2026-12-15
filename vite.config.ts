@@ -33,7 +33,9 @@ export default defineConfig(({ command }) => {
             if (process.env.VSCODE_DEBUG) {
               console.log(/* For `.vscode/.debug.script.mjs` */ '[startup] Electron App')
             } else {
-              args.startup()
+              const env = { ...process.env }
+              delete env.ELECTRON_RUN_AS_NODE
+              args.startup(undefined, { env })
             }
           },
           vite: {

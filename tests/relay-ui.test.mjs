@@ -130,6 +130,7 @@ function createRelayHarness(invoke) {
         return { jsx: element, jsxs: element, Fragment: 'fragment' }
       if (specifier === 'lucide-react') return iconStub
       if (specifier === 'zustand') return { create: createZustandStub }
+      if (specifier === 'react-router') return { useLocation: () => ({ state: null }) }
       if (specifier === 'shared/ipcChannels') {
         return {
           IPC_CHANNELS: {
@@ -142,6 +143,9 @@ function createRelayHarness(invoke) {
                 openPanel: 'openPanel',
                 preview: 'preview',
                 setPort: 'setPort',
+              },
+              recorder: {
+                addTasks: 'recorderAddTasks',
               },
             },
           },

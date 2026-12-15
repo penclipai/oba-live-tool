@@ -14,7 +14,7 @@ rather than color alone.
 
 ## Layout and spacing
 
-Relay uses 16px main padding, 10–12px separation between sections, and 8–12px
+Relay uses 16px main padding, 10-12px separation between sections, and 8-12px
 between related controls. One bordered work area contains the three-stage
 pipeline strip (upstream source, local relay, OBS intake), source input with
 quick-switch presets, compact output controls, and the OBS destination with
@@ -23,7 +23,7 @@ cards.
 
 Flexible rows wrap as the available content width shrinks. Inputs and long
 strings must shrink or wrap without pushing the main area horizontally. At
-1280×800 and 1024×768, the default collapsed view keeps the pipeline strip,
+1280x800 and 1024x768, the default collapsed view keeps the pipeline strip,
 principal controls, OBS address, and relay log bar visible together.
 
 ## Progressive disclosure
@@ -48,3 +48,17 @@ and collapsibles. The primary action adapts cleanly to pipeline state, keeping
 stop secondary and backend shutdown destructive inside maintenance. Disclosures
 expose expanded state and rotate their chevrons. Preserve visible focus and
 accessible names for icon-only controls.
+
+## Recorder (`/recorder`) visual rules
+
+- Reuse existing semantic tokens (`background`, `card`, `muted`, `border`,
+  `destructive`) with zero side-stripe borders, gradient text, or decorative
+  glassmorphism.
+- Room monitoring uses a single bordered list with `divide-y` operational rows
+  (`tabular-nums` for timers, bitrates, and byte counters) rather than
+  repetitive stacked cards.
+- Media assets default to a 16:9 thumbnail grid (with a compact list toggle)
+  and open inside a right slide-over `Sheet` drawer containing the HTML5
+  player, lossless Quick Trim bar, and `.srt` cue navigation.
+- Always supply explicit single-line labels inside `<SelectValue>` whenever
+  `<SelectItem>` includes multi-line descriptions.

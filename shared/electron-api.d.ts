@@ -116,6 +116,85 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.relay.preview]: () => Promise<RelayPreviewResult>
   [IPC_CHANNELS.tasks.relay.setPort]: (port: number) => Promise<RelayServiceStatus>
 
+  // 录制
+  [IPC_CHANNELS.tasks.recorder.status]: (autoStart?: boolean) => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.setMonitor]: (running: boolean) => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.stopAll]: () => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.addTasks]: (
+    items: RecorderAddTaskInput[],
+  ) => Promise<RecorderMutationResult<{ added: number; skipped: number }>>
+  [IPC_CHANNELS.tasks.recorder.updateTask]: (
+    id: string,
+    patch: RecorderUpdateTaskInput,
+  ) => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.deleteTask]: (id: string) => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.controlTask]: (
+    id: string,
+    action: 'start' | 'stop',
+  ) => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.updateSettings]: (
+    patch: Partial<RecorderSettings>,
+  ) => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.selectSaveDir]: () => Promise<{
+    ok: boolean
+    canceled?: boolean
+    path?: string
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.openSaveDir]: () => Promise<{ ok: boolean; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.updateCookies]: (payload: {
+    updates?: Record<string, string>
+    clear?: string[]
+  }) => Promise<{
+    ok: boolean
+    configured_platforms?: string[]
+    shared_cookies?: Record<string, boolean>
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.listAssets]: (filter?: RecorderAssetFilter) => Promise<{
+    ok: boolean
+    assets: MediaAsset[]
+    mediaBaseUrl: string
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.updateAsset]: (
+    id: string,
+    patch: { title?: string; starred?: boolean; tags?: string[]; note?: string },
+  ) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.batchUpdateAssets]: (
+    ids: string[],
+    patch: { starred?: boolean; add_tags?: string[] },
+  ) => Promise<{ ok: boolean; assets?: MediaAsset[]; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.trimAsset]: (payload: {
+    id: string
+    start_sec: number
+    end_sec: number
+    title?: string
+    tags?: string[]
+  }) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.concatAssets]: (payload: {
+    ids: string[]
+    title?: string
+  }) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.remuxAsset]: (payload: {
+    id: string
+    reencode_h264?: boolean
+    delete_raw?: boolean
+  }) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.deleteAsset]: (
+    id: string,
+    trashFile?: boolean,
+  ) => Promise<{ ok: boolean; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.getSubtitles]: (id: string) => Promise<{
+    ok: boolean
+    cues: SubtitleCue[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.revealAsset]: (
+    id: string,
+  ) => Promise<{ ok: boolean; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.openAsset]: (id: string) => Promise<{ ok: boolean; error?: string }>
+
   // Updater
   [IPC_CHANNELS.updater.checkUpdate]: () => Promise<
     { latestVersion: string; currentVersion: string; releaseNote?: string } | undefined
@@ -226,6 +305,205 @@ export interface RelayStatusPayload {
   obs_url: string
   lan_urls: string[]
   logs: RelayLogEntry[]
+  pid?: number
+  active_recordings?: number
+  active_post_processes?: number
+  shared_cookie_platforms?: string[]
+}
+
+export interface RecorderSettings {
+  save_dir: string
+  folder_by_platform: boolean
+  folder_by_author: boolean
+  folder_by_date: boolean
+  folder_by_title: boolean
+  filename_include_title: boolean
+  format: 'ts' | 'mp4' | 'flv' | 'mkv' | 'mp3' | 'm4a'
+  quality: string
+  auto_remux_mp4: boolean
+  remux_reencode_h264: boolean
+  delete_raw_after_remux: boolean
+  split_enabled: boolean
+  split_seconds: number
+  generate_subtitles: boolean
+  poll_interval_sec: number
+  max_concurrent_tasks: number
+  min_free_gb: number
+  proxy_enabled: boolean
+  proxy_address: string
+  proxy_platforms: string[]
+  enable_https_recording: boolean
+  desktop_notifications: boolean
+}
+
+export interface RecorderDiskInfo {
+  save_dir: string
+  free_bytes: number
+  total_bytes: number
+  threshold_bytes: number
+  disk_low: boolean
+}
+
+export type RecorderRoomState =
+  | 'idle'
+  | 'monitoring'
+  | 'starting'
+  | 'recording'
+  | 'stopping'
+  | 'error'
+
+export interface RecorderRoomTask {
+  id: string
+  room_url: string
+  platform: string
+  anchor_name: string
+  custom_name: string
+  title: string
+  monitor_enabled: boolean
+  quality: string
+  format: string
+  auto_remux_mp4: boolean | null
+  split_seconds: number | null
+  cookie_override: string
+  proxy_override: string
+  state: RecorderRoomState
+  is_live: boolean
+  codec: string
+  selected_type: string
+  error: string
+  error_code: string
+  active_asset_id: string
+  started_at: number | null
+  duration_sec: number
+  bytes_written: number
+  bitrate_bps: number
+  last_checked_at: number | null
+  generation: number
+  created_at: number
+}
+
+export interface RecorderAddTaskInput {
+  room_url: string
+  custom_name?: string
+  quality?: string
+  format?: string
+  monitor_enabled?: boolean
+  cookie_override?: string
+  proxy_override?: string
+}
+
+export interface RecorderUpdateTaskInput {
+  room_url?: string
+  custom_name?: string
+  monitor_enabled?: boolean
+  quality?: string
+  format?: string
+  auto_remux_mp4?: boolean | null
+  split_seconds?: number | null
+  cookie_override?: string
+  clear_cookie?: boolean
+  proxy_override?: string
+}
+
+export interface RecorderLogEntry {
+  seq: number
+  time: number
+  level: string
+  room_id: string
+  message: string
+}
+
+export interface RecorderEventEntry {
+  seq: number
+  time: number
+  kind:
+    | 'recording_started'
+    | 'recording_finished'
+    | 'remux_finished'
+    | 'disk_low'
+    | 'recording_error'
+  title: string
+  message: string
+  room_id: string
+  asset_id: string
+}
+
+export interface RecorderSnapshot {
+  service_id: 'oba-video-recorder'
+  protocol_version: 1
+  monitor_running: boolean
+  active_recordings: number
+  active_post_processes: number
+  asset_count: number
+  disk: RecorderDiskInfo
+  settings: RecorderSettings
+  shared_cookies: Record<string, boolean>
+  tasks: RecorderRoomTask[]
+  logs: RecorderLogEntry[]
+  events: RecorderEventEntry[]
+}
+
+export interface RecorderServiceStatus {
+  supported: boolean
+  serviceRunning: boolean
+  resourceReady: boolean
+  mediaBaseUrl: string
+  state: RelayServiceStatus['state']
+  error?: string
+  errorCode?: RelayServiceStatus['errorCode']
+  data?: RecorderSnapshot
+}
+
+export type RecorderMutationResult<TExtra extends Record<string, unknown>> = RecorderServiceStatus &
+  TExtra
+
+export interface MediaAsset {
+  id: string
+  room_id: string
+  platform: string
+  anchor_name: string
+  title: string
+  file_path: string
+  raw_path: string
+  thumb_path: string
+  has_thumb: boolean
+  thumb_url: string
+  subtitle_path: string
+  has_subtitles: boolean
+  media_url: string
+  file_exists: boolean
+  container: string
+  codec: string
+  width: number
+  height: number
+  duration_sec: number
+  size_bytes: number
+  status: 'writing' | 'processing' | 'ready' | 'corrupted'
+  post_progress: number
+  post_error: string
+  starred: boolean
+  tags: string[]
+  note: string
+  parent_asset_id: string
+  clip_range: [number, number] | null
+  created_at: number
+  updated_at: number
+}
+
+export interface RecorderAssetFilter {
+  room_id?: string
+  platform?: string
+  container?: string
+  starred?: boolean
+  tag?: string
+  q?: string
+}
+
+export interface SubtitleCue {
+  index: number
+  start_sec: number
+  end_sec: number
+  text: string
 }
 
 export interface RelayPreviewResult {

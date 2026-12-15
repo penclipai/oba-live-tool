@@ -15,10 +15,12 @@ import {
   RefreshCw,
   Square,
   Trash2,
+  Video,
   X,
 } from 'lucide-react'
 import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useLocation } from 'react-router'
 import type {
   RelayLogEntry,
   RelayPreviewResult,
@@ -693,6 +695,11 @@ function RelayPipelineStrip({
 
 export default function Relay() {
   const { toast } = useToast()
+  const location = useLocation()
+  const incomingRoomUrl =
+    location.state && typeof location.state === 'object' && 'roomUrl' in location.state
+      ? String((location.state as { roomUrl?: unknown }).roomUrl ?? '').trim()
+      : ''
   const accounts = useAccounts(state => state.accounts)
   const storeStatus = useRelayStore(state => state.status)
   const setStoreStatus = useRelayStore(state => state.setStatus)
@@ -715,6 +722,7 @@ export default function Relay() {
   const [previewResult, setPreviewResult] = useState<RelayPreviewResult | null>(null)
   const [shutdownConfirmOpen, setShutdownConfirmOpen] = useState(false)
   const [shutdownClientCount, setShutdownClientCount] = useState(0)
+  const [shutdownRecordingCount, setShutdownRecordingCount] = useState(0)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const relayUiStateRef = useRef(new RelayUiState())
@@ -847,6 +855,13 @@ export default function Relay() {
       releasePolling()
     }
   }, [acquirePolling, hydrateForm, releasePolling])
+
+  useEffect(() => {
+    if (!incomingRoomUrl) return
+    relayUiStateRef.current.markEdited()
+    notifyFormEdited()
+    setForm(current => ({ ...current, room_url: incomingRoomUrl }))
+  }, [incomingRoomUrl, notifyFormEdited])
 
   const buildSettingsPayload = useCallback(
     (overrides?: Partial<RelayForm> & { cookie?: string; forceCookie?: boolean }) => {
@@ -1024,21 +1039,50 @@ export default function Relay() {
 
   const handleShutdownClick = useCallback(async () => {
     let activeClients = data?.active_clients ?? 0
+    let activeRecordings = (data?.active_recordings ?? 0) + (data?.active_post_processes ?? 0)
     try {
       const fresh = await relayInvoke(IPC_CHANNELS.tasks.relay.status, false)
       if (fresh.data) {
         activeClients = fresh.data.active_clients
+        activeRecordings =
+          (fresh.data.active_recordings ?? 0) + (fresh.data.active_post_processes ?? 0)
         setStatus(fresh)
         setStoreStatus(fresh)
       }
     } catch {}
-    if (activeClients > 0) {
+    if (activeClients > 0 || activeRecordings > 0) {
       setShutdownClientCount(activeClients)
+      setShutdownRecordingCount(activeRecordings)
       setShutdownConfirmOpen(true)
       return
     }
     void executeShutdown()
-  }, [data?.active_clients, executeShutdown, setStoreStatus])
+  }, [
+    data?.active_clients,
+    data?.active_post_processes,
+    data?.active_recordings,
+    executeShutdown,
+    setStoreStatus,
+  ])
+
+  const sendCurrentRoomToRecorder = useCallback(async () => {
+    const trimmed = form.room_url.trim()
+    if (!trimmed) return
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.addTasks, [
+        { room_url: trimmed, quality: form.quality, monitor_enabled: true },
+      ])
+      if (res.added > 0) {
+        toast.success('已将当前直播间加入「录制」列表')
+      } else if (res.skipped > 0) {
+        toast.success('该直播间已在「录制」列表中')
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+    } catch (error) {
+      toast.error(`加入录制失败：${error instanceof Error ? error.message : '请稍后重试'}`)
+    }
+  }, [form.quality, form.room_url, toast])
 
   const openPanel = useCallback(async () => {
     const action = 'open-panel'
@@ -1307,6 +1351,19 @@ export default function Relay() {
                   粘贴
                 </Button>
               </div>
+              {detectedPlatform.kind !== 'empty' && detectedPlatform.kind !== 'unsupported' && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  title="将该直播间加入录制监控列表"
+                  onClick={() => void sendCurrentRoomToRecorder()}
+                >
+                  <Video className="mr-1.5 h-3.5 w-3.5" />
+                  加入录制
+                </Button>
+              )}
               {relayHistoryUrls.length > 0 && (
                 <HistoryPopover
                   items={relayHistoryUrls}
@@ -1494,7 +1551,10 @@ export default function Relay() {
                   placeholder={
                     data?.settings.cookie
                       ? '已配置 Cookie；留空不会覆盖'
-                      : '可选，用于需要登录态的直播源'
+                      : detectedPlatform.kind === 'platform' &&
+                          data?.shared_cookie_platforms?.includes(detectedPlatform.label)
+                        ? `已共享「${detectedPlatform.label}」Cookie；留空自动生效，此处填写可覆盖`
+                        : '可选，用于需要登录态的直播源'
                   }
                   rows={3}
                   className="min-h-18 resize-y"
@@ -1751,7 +1811,11 @@ export default function Relay() {
           <AlertDialogHeader>
             <AlertDialogTitle>确认关闭后台服务？</AlertDialogTitle>
             <AlertDialogDescription>
-              当前有 {shutdownClientCount} 个 OBS 连接正在拉流，关闭后台服务将立即中断画面。
+              {shutdownClientCount > 0 && shutdownRecordingCount > 0
+                ? `当前有 ${shutdownClientCount} 个 OBS 连接正在拉流、${shutdownRecordingCount} 个后台录制或转封装任务正在运行，关闭服务将强制终止。`
+                : shutdownRecordingCount > 0
+                  ? `当前有 ${shutdownRecordingCount} 个后台录制或转封装任务正在运行，关闭后台服务将停止写入并尝试保存已完成分段。`
+                  : `当前有 ${shutdownClientCount} 个 OBS 连接正在拉流，关闭后台服务将立即中断画面。`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

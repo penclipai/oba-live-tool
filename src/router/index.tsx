@@ -5,6 +5,7 @@ import AutoPopUp from '@/pages/AutoPopUp'
 import AutoReply from '@/pages/AutoReply'
 import AutoReplySettings from '@/pages/AutoReply/AutoReplySettings'
 import LiveControl from '@/pages/LiveControl'
+import Recorder from '@/pages/Recorder'
 import RedPacket from '@/pages/RedPacket'
 import Relay from '@/pages/Relay'
 import Settings from '@/pages/SettingsPage'
@@ -50,6 +51,10 @@ export const router = createHashRouter([
       {
         path: '/relay',
         element: <Relay />,
+      },
+      {
+        path: '/recorder',
+        element: <Recorder />,
       },
     ],
   },

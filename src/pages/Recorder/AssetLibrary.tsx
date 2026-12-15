@@ -65,6 +65,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
@@ -212,7 +213,8 @@ export function AssetLibrary({
   onScan,
 }: AssetLibraryProps) {
   const { toast } = useToast()
-  const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid')
+  const viewMode = useRecorderStore(state => state.assetViewMode)
+  const setViewMode = useRecorderStore(state => state.setAssetViewMode)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [tagPopoverOpen, setTagPopoverOpen] = useState(false)
   const [batchTagInput, setBatchTagInput] = useState('')
@@ -902,6 +904,7 @@ export function AssetLibrary({
               size="icon"
               className="h-8 w-8"
               aria-label="网格视图"
+              aria-pressed={viewMode === 'grid'}
               onClick={() => setViewMode('grid')}
             >
               <LayoutGrid className="h-4 w-4" />
@@ -911,6 +914,7 @@ export function AssetLibrary({
               size="icon"
               className="h-8 w-8"
               aria-label="列表视图"
+              aria-pressed={viewMode === 'table'}
               onClick={() => setViewMode('table')}
             >
               <List className="h-4 w-4" />

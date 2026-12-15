@@ -553,9 +553,56 @@ try {
   )
 
   await step(
-    'app quit while recording gracefully finalizes file and exits all sidecars',
+    'recorder filter, tab, view mode, and route state persist across switches and reload',
     async () => {
       await page.getByTestId('recorder-tab-monitor').click()
+      const monitoringBtn = page.getByTestId('monitor-filter-monitoring')
+      await monitoringBtn.click()
+      assert.equal(await monitoringBtn.getAttribute('aria-pressed'), 'true')
+
+      // Switch to Assets tab and toggle Table view
+      await page.getByTestId('recorder-tab-assets').click()
+      await page.getByRole('button', { name: '列表视图' }).click()
+      await page.getByTestId('asset-table').waitFor({ state: 'visible' })
+
+      // Switch back to Monitor tab -> monitoring filter stays selected
+      await page.getByTestId('recorder-tab-monitor').click()
+      assert.equal(
+        await page.getByTestId('monitor-filter-monitoring').getAttribute('aria-pressed'),
+        'true',
+      )
+
+      // Navigate away to Relay and back to Recorder -> Assets tab & Table view stay active
+      await page.getByTestId('recorder-tab-assets').click()
+      await page.getByRole('link', { name: '转播' }).click()
+      await page.getByRole('heading', { name: '转播', exact: true }).waitFor({ state: 'visible' })
+      await page.getByRole('link', { name: '录制' }).click()
+      await page.getByTestId('asset-table').waitFor({ state: 'visible' })
+
+      // Full window reload -> Assets tab, Table view, and Monitoring filter all persist
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await page
+        .getByRole('heading', { name: '直播录制', exact: true })
+        .waitFor({ state: 'visible' })
+      await page.getByTestId('asset-table').waitFor({ state: 'visible' })
+
+      await page.getByRole('button', { name: '网格视图' }).click()
+      await page.getByTestId('recorder-tab-monitor').click()
+      assert.equal(
+        await page.getByTestId('monitor-filter-monitoring').getAttribute('aria-pressed'),
+        'true',
+      )
+      await page.getByTestId('monitor-filter-all').click()
+      assert.equal(
+        await page.getByTestId('monitor-filter-all').getAttribute('aria-pressed'),
+        'true',
+      )
+    },
+  )
+
+  await step(
+    'app quit while recording gracefully finalizes file and exits all sidecars',
+    async () => {
       const startBtn = page.getByRole('button', { name: '立即录制' }).first()
       await startBtn.click()
 

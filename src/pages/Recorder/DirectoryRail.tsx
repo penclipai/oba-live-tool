@@ -31,6 +31,7 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { useRecorderStore } from '@/hooks/useRecorderStore'
 import { cn } from '@/lib/utils'
 import { formatBytes, formatDurationSec } from './recorderModel'
 
@@ -71,7 +72,8 @@ export function DirectoryRail({
   onDeleteSubfolder,
   onPruneMissing,
 }: DirectoryRailProps) {
-  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({})
+  const collapsedDirs = useRecorderStore(state => state.collapsedDirs)
+  const toggleExpand = useRecorderStore(state => state.toggleDirectoryCollapsed)
   const [menuKey, setMenuKey] = useState<string | null>(null)
 
   const libraryTotalCount = directories.reduce((acc, dir) => acc + dir.asset_count, 0)
@@ -84,10 +86,6 @@ export function DirectoryRail({
     !filter.missing
   const isStarredView = filter.starred === true && !filter.directory_id && !filter.folder_path
   const isDerivedView = filter.source === 'derived' && !filter.directory_id && !filter.folder_path
-
-  const toggleExpand = (dirId: string) => {
-    setCollapsedDirs(prev => ({ ...prev, [dirId]: !prev[dirId] }))
-  }
 
   return (
     <Card

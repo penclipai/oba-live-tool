@@ -43,6 +43,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
+import { type PlaybackRate, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
@@ -58,7 +59,7 @@ interface AssetInspectorSheetProps {
   onChanged: (nextAsset?: MediaAsset | null) => Promise<void>
 }
 
-const playbackRates = [0.5, 1, 1.5, 2] as const
+const playbackRates: readonly PlaybackRate[] = [0.5, 1, 1.5, 2]
 
 export function AssetInspectorSheet({
   asset,
@@ -74,7 +75,8 @@ export function AssetInspectorSheet({
   const audioRef = useRef<HTMLAudioElement>(null)
   const hydratedIdRef = useRef<string | null>(null)
 
-  const [rate, setRate] = useState<number>(1)
+  const rate = useRecorderStore(state => state.playbackRate)
+  const setRate = useRecorderStore(state => state.setPlaybackRate)
   const [title, setTitle] = useState('')
   const [tagsText, setTagsText] = useState('')
   const [note, setNote] = useState('')
@@ -104,7 +106,6 @@ export function AssetInspectorSheet({
     setTrimStartText('00:00:00.0')
     setTrimEndText(formatTimecode(Math.max(1, asset.duration_sec || 10)))
     setTrimTitle('')
-    setRate(1)
     setCues([])
 
     if (asset.has_subtitles) {
@@ -177,7 +178,7 @@ export function AssetInspectorSheet({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [asset, renameOpen, moveOpen, deleteOpen, activeMediaEl, markInPoint, markOutPoint])
 
-  const handleRateChange = (nextRate: number) => {
+  const handleRateChange = (nextRate: PlaybackRate) => {
     setRate(nextRate)
     const el = activeMediaEl()
     if (el) el.playbackRate = nextRate

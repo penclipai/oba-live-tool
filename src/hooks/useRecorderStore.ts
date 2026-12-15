@@ -8,8 +8,16 @@ import type {
 } from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { create } from 'zustand'
+import { persist } from 'zustand/middleware'
+import { STORAGE_KEYS } from '@/utils/storage'
 
 const RECORDER_POLL_INTERVAL_MS = 2500
+
+export type RecorderMainTab = 'monitor' | 'assets'
+export type MonitorFilterTab = 'all' | 'recording' | 'monitoring' | 'paused' | 'error'
+export type AssetViewMode = 'grid' | 'table'
+export type RecorderSettingsTab = 'storage' | 'format' | 'network' | 'cookies'
+export type PlaybackRate = 0.5 | 1 | 1.5 | 2
 
 interface RecorderStoreState {
   status: RecorderServiceStatus | null
@@ -19,10 +27,34 @@ interface RecorderStoreState {
   scanning: boolean
   mediaBaseUrl: string
   assetFilter: RecorderAssetFilter
+  activeTab: RecorderMainTab
+  monitorFilterTab: MonitorFilterTab
+  monitorSearchQuery: string
+  addRoomQuality: string | null
+  assetViewMode: AssetViewMode
+  collapsedDirs: Record<string, boolean>
+  playbackRate: PlaybackRate
+  logExpanded: boolean
+  logOnlyErrors: boolean
+  logClearedSeq: number
+  settingsTab: RecorderSettingsTab
+  selectedCookiePlatform: string
   setStatus: (status: RecorderServiceStatus | null) => void
   setAssets: (assets: MediaAsset[], mediaBaseUrl?: string, facets?: AssetListFacets) => void
   setDirectories: (directories: AssetDirectoryInfo[]) => void
   setAssetFilter: (filter: RecorderAssetFilter) => void
+  setActiveTab: (tab: RecorderMainTab) => void
+  setMonitorFilterTab: (tab: MonitorFilterTab) => void
+  setMonitorSearchQuery: (query: string) => void
+  setAddRoomQuality: (quality: string | null) => void
+  setAssetViewMode: (mode: AssetViewMode) => void
+  toggleDirectoryCollapsed: (dirId: string) => void
+  setPlaybackRate: (rate: PlaybackRate) => void
+  setLogExpanded: (expanded: boolean) => void
+  setLogOnlyErrors: (onlyErrors: boolean) => void
+  setLogClearedSeq: (seq: number) => void
+  setSettingsTab: (tab: RecorderSettingsTab) => void
+  setSelectedCookiePlatform: (platform: string) => void
   beginMutation: () => number
   commitMutation: (epoch: number, status: RecorderServiceStatus) => boolean
   endMutation: () => void
@@ -54,6 +86,11 @@ const EMPTY_FACETS: AssetListFacets = {
   totalDurationSec: 0,
 }
 
+function durableAssetFilter(filter: RecorderAssetFilter): RecorderAssetFilter {
+  const { q: _q, missing: _missing, room_id: _roomId, ...durable } = filter
+  return durable
+}
+
 function stopTimer() {
   if (timer !== null) {
     window.clearInterval(timer)
@@ -75,151 +112,232 @@ function assetFingerprint(status: RecorderServiceStatus | null): string {
   return `${data.asset_count}:${data.active_post_processes}:${data.active_recordings}:${data.directory_count ?? 0}:${data.missing_asset_count ?? 0}`
 }
 
-export const useRecorderStore = create<RecorderStoreState>((set, get) => ({
-  status: null,
-  assets: [],
-  directories: [],
-  assetFacets: EMPTY_FACETS,
-  scanning: false,
-  mediaBaseUrl: 'http://127.0.0.1:5000/',
-  assetFilter: {},
-  setStatus: next => {
-    set(state => ({
-      status: next,
-      mediaBaseUrl: next?.mediaBaseUrl || state.mediaBaseUrl,
-    }))
-    if (next?.supported === false) {
-      stopTimer()
-    }
-  },
-  setAssets: (assets, mediaBaseUrl, facets) => {
-    set(state => ({
-      assets,
-      mediaBaseUrl: mediaBaseUrl || state.mediaBaseUrl,
-      assetFacets: facets ?? state.assetFacets,
-    }))
-  },
-  setDirectories: directories => {
-    set({ directories })
-  },
-  setAssetFilter: filter => {
-    set({ assetFilter: filter })
-    void get().refreshAssets(filter)
-  },
-  beginMutation: () => {
-    mutationEpoch += 1
-    activeMutations += 1
-    return mutationEpoch
-  },
-  commitMutation: (epoch, next) => {
-    if (epoch !== mutationEpoch) return false
-    get().setStatus(next)
-    return true
-  },
-  endMutation: () => {
-    activeMutations = Math.max(0, activeMutations - 1)
-  },
-  refreshDirectories: async () => {
-    try {
-      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.listDirectories)
-      if (res.ok) {
-        get().setDirectories(res.directories)
-        return res.directories
-      }
-    } catch {}
-    return get().directories
-  },
-  scanDirectories: async payload => {
-    set({ scanning: true })
-    try {
-      const res = await window.ipcRenderer.invoke(
-        IPC_CHANNELS.tasks.recorder.scanDirectories,
-        payload,
-      )
-      if (res.ok) {
-        if (res.directories) {
-          get().setDirectories(res.directories)
+export const useRecorderStore = create<RecorderStoreState>()(
+  persist(
+    (set, get) => ({
+      status: null,
+      assets: [],
+      directories: [],
+      assetFacets: EMPTY_FACETS,
+      scanning: false,
+      mediaBaseUrl: 'http://127.0.0.1:5000/',
+      assetFilter: {},
+      activeTab: 'monitor',
+      monitorFilterTab: 'all',
+      monitorSearchQuery: '',
+      addRoomQuality: null,
+      assetViewMode: 'grid',
+      collapsedDirs: {},
+      playbackRate: 1,
+      logExpanded: false,
+      logOnlyErrors: false,
+      logClearedSeq: 0,
+      settingsTab: 'storage',
+      selectedCookiePlatform: '抖音直播',
+      setStatus: next => {
+        set(state => ({
+          status: next,
+          mediaBaseUrl: next?.mediaBaseUrl || state.mediaBaseUrl,
+        }))
+        if (next?.supported === false) {
+          stopTimer()
         }
-        await get().refreshAssets()
-        return res.scan ?? null
-      }
-      return null
-    } finally {
-      set({ scanning: false })
-    }
-  },
-  refreshAssets: async overrideFilter => {
-    const filter = overrideFilter ?? get().assetFilter
-    try {
-      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.listAssets, filter)
-      if (res.ok) {
-        get().setAssets(res.assets, res.mediaBaseUrl, {
-          tags: res.all_tags ?? [],
-          platforms: res.all_platforms ?? [],
-          totalBytes: res.total_bytes ?? 0,
-          totalDurationSec: res.total_duration_sec ?? 0,
-        })
-        return res.assets
-      }
-    } catch {}
-    return get().assets
-  },
-  pollOnce: async () => {
-    if (activeMutations > 0) return null
-    const capturedEpoch = mutationEpoch
-    const seq = ++pollSeq
-    try {
-      const next = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.status, false)
-      if (activeMutations > 0 || capturedEpoch !== mutationEpoch || seq < pollSeq) {
-        return null
-      }
-      get().setStatus(next)
-      const fp = assetFingerprint(next)
-      if (next.serviceRunning && fp !== lastAssetFingerprint) {
-        lastAssetFingerprint = fp
-        void get().refreshAssets()
-        void get().refreshDirectories()
-      }
-      return next
-    } catch {
-      return null
-    }
-  },
-  ensureReady: async () => {
-    const current = get().status
-    if (current?.supported === false) return current
-    if (current?.serviceRunning && current.data) return current
-    if (ensurePromise) return ensurePromise
-    ensurePromise = (async () => {
-      const epoch = get().beginMutation()
-      try {
-        const next = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.status, true)
-        if (get().commitMutation(epoch, next) && next.serviceRunning) {
-          lastAssetFingerprint = assetFingerprint(next)
-          void get().refreshAssets()
-          void get().refreshDirectories()
+      },
+      setAssets: (assets, mediaBaseUrl, facets) => {
+        set(state => ({
+          assets,
+          mediaBaseUrl: mediaBaseUrl || state.mediaBaseUrl,
+          assetFacets: facets ?? state.assetFacets,
+        }))
+      },
+      setDirectories: directories => {
+        const currentFilter = get().assetFilter
+        let nextFilter: RecorderAssetFilter | null = null
+        if (directories.length > 0) {
+          if (
+            currentFilter.directory_id &&
+            !directories.some(d => d.id === currentFilter.directory_id)
+          ) {
+            nextFilter = {
+              ...currentFilter,
+              directory_id: undefined,
+              folder_path: undefined,
+            }
+          } else if (currentFilter.folder_path) {
+            const folderValid = directories.some(
+              d =>
+                d.path === currentFilter.folder_path ||
+                d.subfolders.some(s => s.path === currentFilter.folder_path),
+            )
+            if (!folderValid) {
+              nextFilter = { ...currentFilter, folder_path: undefined }
+            }
+          }
         }
-        return next
-      } catch {
-        return null
-      } finally {
-        get().endMutation()
-        ensurePromise = null
-      }
-    })()
-    return ensurePromise
-  },
-  acquirePolling: () => {
-    subscribers += 1
-    if (subscribers === 1) {
-      void get().pollOnce()
-    }
-    ensureTimer(get)
-  },
-  releasePolling: () => {
-    subscribers = Math.max(0, subscribers - 1)
-    if (subscribers === 0) {
-      stopTimer()
-    }
-  },
-}))
+        if (nextFilter) {
+          set({ directories, assetFilter: nextFilter })
+          void get().refreshAssets(nextFilter)
+        } else {
+          set({ directories })
+        }
+      },
+      setAssetFilter: filter => {
+        set({ assetFilter: filter })
+        void get().refreshAssets(filter)
+      },
+      setActiveTab: activeTab => set({ activeTab }),
+      setMonitorFilterTab: monitorFilterTab => set({ monitorFilterTab }),
+      setMonitorSearchQuery: monitorSearchQuery => set({ monitorSearchQuery }),
+      setAddRoomQuality: addRoomQuality => set({ addRoomQuality }),
+      setAssetViewMode: assetViewMode => set({ assetViewMode }),
+      toggleDirectoryCollapsed: dirId =>
+        set(state => ({
+          collapsedDirs: {
+            ...state.collapsedDirs,
+            [dirId]: !state.collapsedDirs[dirId],
+          },
+        })),
+      setPlaybackRate: playbackRate => set({ playbackRate }),
+      setLogExpanded: logExpanded => set({ logExpanded }),
+      setLogOnlyErrors: logOnlyErrors => set({ logOnlyErrors }),
+      setLogClearedSeq: logClearedSeq => set({ logClearedSeq }),
+      setSettingsTab: settingsTab => set({ settingsTab }),
+      setSelectedCookiePlatform: selectedCookiePlatform => set({ selectedCookiePlatform }),
+      beginMutation: () => {
+        mutationEpoch += 1
+        activeMutations += 1
+        return mutationEpoch
+      },
+      commitMutation: (epoch, next) => {
+        if (epoch !== mutationEpoch) return false
+        get().setStatus(next)
+        return true
+      },
+      endMutation: () => {
+        activeMutations = Math.max(0, activeMutations - 1)
+      },
+      refreshDirectories: async () => {
+        try {
+          const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.listDirectories)
+          if (res.ok) {
+            get().setDirectories(res.directories)
+            return res.directories
+          }
+        } catch {}
+        return get().directories
+      },
+      scanDirectories: async payload => {
+        set({ scanning: true })
+        try {
+          const res = await window.ipcRenderer.invoke(
+            IPC_CHANNELS.tasks.recorder.scanDirectories,
+            payload,
+          )
+          if (res.ok) {
+            if (res.directories) {
+              get().setDirectories(res.directories)
+            }
+            await get().refreshAssets()
+            return res.scan ?? null
+          }
+          return null
+        } finally {
+          set({ scanning: false })
+        }
+      },
+      refreshAssets: async overrideFilter => {
+        const filter = overrideFilter ?? get().assetFilter
+        try {
+          const res = await window.ipcRenderer.invoke(
+            IPC_CHANNELS.tasks.recorder.listAssets,
+            filter,
+          )
+          if (res.ok) {
+            get().setAssets(res.assets, res.mediaBaseUrl, {
+              tags: res.all_tags ?? [],
+              platforms: res.all_platforms ?? [],
+              totalBytes: res.total_bytes ?? 0,
+              totalDurationSec: res.total_duration_sec ?? 0,
+            })
+            return res.assets
+          }
+        } catch {}
+        return get().assets
+      },
+      pollOnce: async () => {
+        if (activeMutations > 0) return null
+        const capturedEpoch = mutationEpoch
+        const seq = ++pollSeq
+        try {
+          const next = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.status, false)
+          if (activeMutations > 0 || capturedEpoch !== mutationEpoch || seq < pollSeq) {
+            return null
+          }
+          get().setStatus(next)
+          const fp = assetFingerprint(next)
+          if (next.serviceRunning && fp !== lastAssetFingerprint) {
+            lastAssetFingerprint = fp
+            void get().refreshAssets()
+            void get().refreshDirectories()
+          }
+          return next
+        } catch {
+          return null
+        }
+      },
+      ensureReady: async () => {
+        const current = get().status
+        if (current?.supported === false) return current
+        if (current?.serviceRunning && current.data) return current
+        if (ensurePromise) return ensurePromise
+        ensurePromise = (async () => {
+          const epoch = get().beginMutation()
+          try {
+            const next = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.status, true)
+            if (get().commitMutation(epoch, next) && next.serviceRunning) {
+              lastAssetFingerprint = assetFingerprint(next)
+              void get().refreshAssets()
+              void get().refreshDirectories()
+            }
+            return next
+          } catch {
+            return null
+          } finally {
+            get().endMutation()
+            ensurePromise = null
+          }
+        })()
+        return ensurePromise
+      },
+      acquirePolling: () => {
+        subscribers += 1
+        if (subscribers === 1) {
+          void get().pollOnce()
+        }
+        ensureTimer(get)
+      },
+      releasePolling: () => {
+        subscribers = Math.max(0, subscribers - 1)
+        if (subscribers === 0) {
+          stopTimer()
+        }
+      },
+    }),
+    {
+      name: STORAGE_KEYS.RECORDER_UI,
+      version: 1,
+      partialize: state => ({
+        activeTab: state.activeTab,
+        monitorFilterTab: state.monitorFilterTab,
+        addRoomQuality: state.addRoomQuality,
+        assetViewMode: state.assetViewMode,
+        collapsedDirs: state.collapsedDirs,
+        playbackRate: state.playbackRate,
+        logOnlyErrors: state.logOnlyErrors,
+        settingsTab: state.settingsTab,
+        selectedCookiePlatform: state.selectedCookiePlatform,
+        assetFilter: durableAssetFilter(state.assetFilter),
+      }),
+    },
+  ),
+)

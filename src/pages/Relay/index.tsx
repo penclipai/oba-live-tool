@@ -162,10 +162,14 @@ function getLogLevelColor(level: string) {
 
 function RelayLogPanel({ logs }: { logs: RelayLogEntry[] }) {
   const [logMessages, setLogMessages] = useState<RelayLogEntry[]>([])
-  const [autoScroll, setAutoScroll] = useState(true)
-  const [expanded, setExpanded] = useState(false)
-  const [onlyErrors, setOnlyErrors] = useState(false)
-  const [showHttp, setShowHttp] = useState(false)
+  const autoScroll = useRelayStore(state => state.logAutoScroll)
+  const setAutoScroll = useRelayStore(state => state.setLogAutoScroll)
+  const expanded = useRelayStore(state => state.logExpanded)
+  const setExpanded = useRelayStore(state => state.setLogExpanded)
+  const onlyErrors = useRelayStore(state => state.logOnlyErrors)
+  const setOnlyErrors = useRelayStore(state => state.setLogOnlyErrors)
+  const showHttp = useRelayStore(state => state.logShowHttp)
+  const setShowHttp = useRelayStore(state => state.setLogShowHttp)
   const seenLogKeysRef = useRef(new Set<string>())
   const scrollAreaRef = useRef<HTMLDivElement>(null)
   const viewportRef = useRef<HTMLDivElement | null>(null)

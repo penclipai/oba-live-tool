@@ -25,6 +25,7 @@ export const STORAGE_KEYS = {
   UPDATE: 'update-storage',
   DEV_MODE: 'dev-mode-storage',
   RELAY_HISTORY: 'relay-history-storage',
+  RECORDER_UI: 'recorder-ui-storage',
   STORAGE_VERSION: STORAGE_VERSION_KEY,
 } as const
 

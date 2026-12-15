@@ -28,24 +28,49 @@ function deferred() {
   return { promise, resolve }
 }
 
-function loadRecorderStore(invoke) {
+function loadRecorderStore(invoke, storageMap = new Map()) {
   const createZustandStub = initializer => {
-    const listeners = new Set()
-    let storeState
-    const set = partial => {
-      const next = typeof partial === 'function' ? partial(storeState) : partial
-      storeState = { ...storeState, ...next }
-      for (const listener of listeners) listener(storeState)
+    const build = nextInitializer => {
+      const listeners = new Set()
+      let storeState
+      const set = partial => {
+        const next = typeof partial === 'function' ? partial(storeState) : partial
+        storeState = { ...storeState, ...next }
+        for (const listener of listeners) listener(storeState)
+      }
+      const get = () => storeState
+      storeState = nextInitializer(set, get)
+      const useStore = selector => (selector ? selector(storeState) : storeState)
+      useStore.getState = get
+      useStore.subscribe = listener => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      }
+      return useStore
     }
-    const get = () => storeState
-    storeState = initializer(set, get)
-    const useStore = selector => (selector ? selector(storeState) : storeState)
-    useStore.getState = get
-    useStore.subscribe = listener => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
+    if (typeof initializer === 'function') return build(initializer)
+    return build
+  }
+
+  const persistStub = (initializer, options) => (set, get) => {
+    const persistSet = partial => {
+      set(partial)
+      const current = get()
+      const snapshot = options.partialize ? options.partialize(current) : current
+      storageMap.set(
+        options.name,
+        JSON.stringify({ state: snapshot, version: options.version ?? 0 }),
+      )
     }
-    return useStore
+    const baseState = initializer(persistSet, get)
+    const raw = storageMap.get(options.name)
+    if (!raw) return baseState
+    try {
+      const parsed = JSON.parse(raw)
+      return { ...baseState, ...(parsed?.state ?? {}) }
+    } catch {
+      return baseState
+    }
   }
 
   const source = fs.readFileSync(path.join(repoRoot, 'src/hooks/useRecorderStore.ts'), 'utf8')
@@ -63,6 +88,10 @@ function loadRecorderStore(invoke) {
     exports: mod.exports,
     require: id => {
       if (id === 'zustand') return { create: createZustandStub }
+      if (id === 'zustand/middleware') return { persist: persistStub }
+      if (id === '@/utils/storage') {
+        return { STORAGE_KEYS: { RECORDER_UI: 'recorder-ui-storage' } }
+      }
       if (id === 'shared/ipcChannels') {
         return {
           IPC_CHANNELS: {
@@ -355,4 +384,89 @@ test('asset breadcrumbs, folder picker nodes, scan toast, and store directory fa
   assert.equal(scan?.added, 1)
   assert.equal(useRecorderStore.getState().directories.length, 2)
   assert.deepEqual(useRecorderStore.getState().assetFacets.tags, ['高光'])
+})
+
+test('recorder UI selections persist cleanly across store reloads and self-heal stale paths', async () => {
+  const storageMap = new Map()
+  const refreshedFilters = []
+  const invoke = async (channel, arg) => {
+    if (channel === 'recorderListAssets') {
+      refreshedFilters.push(arg)
+      return {
+        ok: true,
+        assets: [],
+        all_tags: [],
+        all_platforms: [],
+        total_bytes: 0,
+        total_duration_sec: 0,
+      }
+    }
+    return { ok: true }
+  }
+
+  const { useRecorderStore: firstStore } = loadRecorderStore(invoke, storageMap)
+  const s1 = firstStore.getState()
+  s1.setActiveTab('assets')
+  s1.setMonitorFilterTab('monitoring')
+  s1.setMonitorSearchQuery('temp-search')
+  s1.setAddRoomQuality('BD')
+  s1.setAssetViewMode('table')
+  s1.toggleDirectoryCollapsed('default')
+  s1.setPlaybackRate(1.5)
+  s1.setLogExpanded(true)
+  s1.setLogOnlyErrors(true)
+  s1.setSettingsTab('cookies')
+  s1.setSelectedCookiePlatform('B站直播')
+  s1.setAssetFilter({
+    directory_id: 'missing-dir',
+    folder_path: 'D:\\gone\\sub',
+    starred: true,
+    sort: 'size_desc',
+    q: 'transient-query',
+    missing: true,
+  })
+
+  // Reload store from persisted storage to simulate app restart
+  const { useRecorderStore: reloadedStore } = loadRecorderStore(invoke, storageMap)
+  const s2 = reloadedStore.getState()
+  assert.equal(s2.activeTab, 'assets')
+  assert.equal(s2.monitorFilterTab, 'monitoring')
+  assert.equal(s2.monitorSearchQuery, '')
+  assert.equal(s2.addRoomQuality, 'BD')
+  assert.equal(s2.assetViewMode, 'table')
+  assert.equal(s2.collapsedDirs.default, true)
+  assert.equal(s2.playbackRate, 1.5)
+  assert.equal(s2.logExpanded, false)
+  assert.equal(s2.logOnlyErrors, true)
+  assert.equal(s2.settingsTab, 'cookies')
+  assert.equal(s2.selectedCookiePlatform, 'B站直播')
+  assert.equal(s2.assetFilter.directory_id, 'missing-dir')
+  assert.equal(s2.assetFilter.starred, true)
+  assert.equal(s2.assetFilter.sort, 'size_desc')
+  assert.equal(s2.assetFilter.q, undefined)
+  assert.equal(s2.assetFilter.missing, undefined)
+
+  // Stale directory_id + folder_path self-heal when real directories load
+  s2.setDirectories([
+    {
+      id: 'default',
+      name: '默认录制目录',
+      path: 'D:\\recordings',
+      is_default: true,
+      accessible: true,
+      asset_count: 1,
+      direct_count: 1,
+      missing_count: 0,
+      total_bytes: 100,
+      created_at: 0,
+      last_scanned_at: 0,
+      subfolders: [],
+    },
+  ])
+  const healed = reloadedStore.getState().assetFilter
+  assert.equal(healed.directory_id, undefined)
+  assert.equal(healed.folder_path, undefined)
+  assert.equal(healed.starred, true)
+  assert.equal(refreshedFilters.at(-1)?.directory_id, undefined)
+  assert.equal(refreshedFilters.at(-1)?.starred, true)
 })

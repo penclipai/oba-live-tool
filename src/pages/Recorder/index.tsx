@@ -15,7 +15,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useRecorderStore } from '@/hooks/useRecorderStore'
+import { type RecorderMainTab, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { AssetInspectorSheet } from './AssetInspectorSheet'
@@ -26,9 +26,12 @@ import { deriveRecorderSummary } from './recorderModel'
 import { SettingsSheet } from './SettingsSheet'
 
 function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
-  const [expanded, setExpanded] = useState(false)
-  const [onlyErrors, setOnlyErrors] = useState(false)
-  const [clearedSeq, setClearedSeq] = useState(0)
+  const expanded = useRecorderStore(state => state.logExpanded)
+  const setExpanded = useRecorderStore(state => state.setLogExpanded)
+  const onlyErrors = useRecorderStore(state => state.logOnlyErrors)
+  const setOnlyErrors = useRecorderStore(state => state.setLogOnlyErrors)
+  const clearedSeq = useRecorderStore(state => state.logClearedSeq)
+  const setClearedSeq = useRecorderStore(state => state.setLogClearedSeq)
   const scrollAreaRef = useRef<HTMLDivElement>(null)
   const onlyErrorsId = useId()
 
@@ -150,7 +153,8 @@ export default function Recorder() {
   const acquirePolling = useRecorderStore(state => state.acquirePolling)
   const releasePolling = useRecorderStore(state => state.releasePolling)
 
-  const [activeTab, setActiveTab] = useState<'monitor' | 'assets'>('monitor')
+  const activeTab = useRecorderStore(state => state.activeTab)
+  const setActiveTab = useRecorderStore(state => state.setActiveTab)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [inspectedRoomId, setInspectedRoomId] = useState<string | null>(null)
   const [inspectedAssetId, setInspectedAssetId] = useState<string | null>(null)
@@ -264,7 +268,7 @@ export default function Recorder() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-bold tracking-tight">直播录制</h1>
-          <Tabs value={activeTab} onValueChange={val => setActiveTab(val as 'monitor' | 'assets')}>
+          <Tabs value={activeTab} onValueChange={val => setActiveTab(val as RecorderMainTab)}>
             <TabsList>
               <TabsTrigger value="monitor" data-testid="recorder-tab-monitor">
                 监控录制
@@ -275,7 +279,7 @@ export default function Recorder() {
               <TabsTrigger value="assets" data-testid="recorder-tab-assets">
                 素材库
                 <span className="ml-1.5 font-mono text-xs text-muted-foreground">
-                  {assets.length}
+                  {data?.asset_count ?? assets.length}
                 </span>
               </TabsTrigger>
             </TabsList>
@@ -327,7 +331,7 @@ export default function Recorder() {
       ) : (
         <Tabs
           value={activeTab}
-          onValueChange={val => setActiveTab(val as 'monitor' | 'assets')}
+          onValueChange={val => setActiveTab(val as RecorderMainTab)}
           className="space-y-3"
         >
           <TabsContent value="monitor" className="mt-0 space-y-3">

@@ -37,6 +37,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { type MonitorFilterTab, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useRelayStore } from '@/hooks/useRelayStore'
 import { cn } from '@/lib/utils'
 import { detectRelayPlatform } from '../Relay/platformMatcher'
@@ -71,8 +72,6 @@ const qualityOptions = [
   { value: 'LD', label: '流畅' },
 ]
 
-type FilterTab = 'all' | 'recording' | 'monitoring' | 'paused' | 'error'
-
 export function MonitorPanel({
   tasks,
   defaultQuality,
@@ -88,13 +87,18 @@ export function MonitorPanel({
   const navigate = useNavigate()
   const relayRoomUrl = useRelayStore(state => state.status?.data?.settings.room_url ?? '')
 
+  const filterTab = useRecorderStore(state => state.monitorFilterTab)
+  const setFilterTab = useRecorderStore(state => state.setMonitorFilterTab)
+  const searchQuery = useRecorderStore(state => state.monitorSearchQuery)
+  const setSearchQuery = useRecorderStore(state => state.setMonitorSearchQuery)
+  const addRoomQuality = useRecorderStore(state => state.addRoomQuality)
+  const setAddRoomQuality = useRecorderStore(state => state.setAddRoomQuality)
+  const quality = addRoomQuality ?? (defaultQuality || 'OD')
+
   const [roomInput, setRoomInput] = useState('')
-  const [quality, setQuality] = useState(defaultQuality || 'OD')
   const [adding, setAdding] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchText, setBatchText] = useState('')
-  const [filterTab, setFilterTab] = useState<FilterTab>('all')
-  const [searchQuery, setSearchQuery] = useState('')
   const [busyRoomId, setBusyRoomId] = useState<string | null>(null)
   const [pendingDelete, setPendingDelete] = useState<RecorderRoomTask | null>(null)
 
@@ -190,7 +194,7 @@ export function MonitorPanel({
     void onDeleteTask(task)
   }
 
-  const filterButtons: Array<{ key: FilterTab; label: string; count: number }> = [
+  const filterButtons: Array<{ key: MonitorFilterTab; label: string; count: number }> = [
     { key: 'all', label: '全部', count: counts.all },
     { key: 'recording', label: '录制中', count: counts.recording },
     { key: 'monitoring', label: '监听中', count: counts.monitoring },
@@ -230,7 +234,7 @@ export function MonitorPanel({
             )}
           </div>
 
-          <Select value={quality} onValueChange={setQuality} disabled={disabled}>
+          <Select value={quality} onValueChange={setAddRoomQuality} disabled={disabled}>
             <SelectTrigger className="w-24">
               <SelectValue>
                 {qualityOptions.find(opt => opt.value === quality)?.label ?? quality}
@@ -323,6 +327,8 @@ export function MonitorPanel({
               variant={filterTab === btn.key ? 'secondary' : 'ghost'}
               size="sm"
               className="h-8 px-2.5 text-xs"
+              aria-pressed={filterTab === btn.key}
+              data-testid={`monitor-filter-${btn.key}`}
               onClick={() => setFilterTab(btn.key)}
             >
               {btn.label}

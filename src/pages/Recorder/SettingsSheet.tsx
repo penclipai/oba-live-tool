@@ -26,6 +26,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { type RecorderSettingsTab, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { RELAY_PLATFORMS } from '../Relay/platformMatcher'
 
@@ -85,8 +86,11 @@ export function SettingsSheet({
 }: SettingsSheetProps) {
   const { toast } = useToast()
   const hydratedRef = useRef(false)
+  const settingsTab = useRecorderStore(state => state.settingsTab)
+  const setSettingsTab = useRecorderStore(state => state.setSettingsTab)
+  const selectedCookiePlatform = useRecorderStore(state => state.selectedCookiePlatform)
+  const setSelectedCookiePlatform = useRecorderStore(state => state.setSelectedCookiePlatform)
   const [draft, setDraft] = useState<RecorderSettings | null>(null)
-  const [selectedCookiePlatform, setSelectedCookiePlatform] = useState('抖音直播')
   const [cookieInput, setCookieInput] = useState('')
   const [saving, setSaving] = useState(false)
   const [savingCookie, setSavingCookie] = useState(false)
@@ -227,7 +231,11 @@ export function SettingsSheet({
           </div>
         ) : (
           <>
-            <Tabs defaultValue="storage" className="flex min-h-0 flex-1 flex-col">
+            <Tabs
+              value={settingsTab}
+              onValueChange={val => setSettingsTab(val as RecorderSettingsTab)}
+              className="flex min-h-0 flex-1 flex-col"
+            >
               <div className="border-b px-5 pt-3 pb-2">
                 <TabsList className="grid w-full grid-cols-4">
                   <TabsTrigger value="storage">存储归档</TabsTrigger>

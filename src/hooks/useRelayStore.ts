@@ -7,7 +7,15 @@ const RELAY_STATUS_POLL_INTERVAL_MS = 3000
 interface RelayStoreState {
   status: RelayServiceStatus | null
   allowFormHydrate: boolean
+  logExpanded: boolean
+  logOnlyErrors: boolean
+  logShowHttp: boolean
+  logAutoScroll: boolean
   setStatus: (status: RelayServiceStatus | null, allowFormHydrate?: boolean) => void
+  setLogExpanded: (expanded: boolean) => void
+  setLogOnlyErrors: (onlyErrors: boolean) => void
+  setLogShowHttp: (showHttp: boolean) => void
+  setLogAutoScroll: (autoScroll: boolean) => void
   notifyFormEdited: () => void
   beginMutation: () => number
   commitMutation: (epoch: number, status: RelayServiceStatus) => boolean
@@ -42,12 +50,20 @@ function ensureTimer(getState: () => RelayStoreState) {
 export const useRelayStore = create<RelayStoreState>((set, get) => ({
   status: null,
   allowFormHydrate: true,
+  logExpanded: false,
+  logOnlyErrors: false,
+  logShowHttp: false,
+  logAutoScroll: true,
   setStatus: (next, allowFormHydrate = false) => {
     set({ status: next, allowFormHydrate })
     if (next?.supported === false) {
       stopTimer()
     }
   },
+  setLogExpanded: logExpanded => set({ logExpanded }),
+  setLogOnlyErrors: logOnlyErrors => set({ logOnlyErrors }),
+  setLogShowHttp: logShowHttp => set({ logShowHttp }),
+  setLogAutoScroll: logAutoScroll => set({ logAutoScroll }),
   notifyFormEdited: () => {
     editEpoch += 1
   },

@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 import requests
 
-from local_proxy.assets import AssetBusyError, AssetNotFoundError, AssetStore
+from local_proxy.assets import AssetBusyError, AssetLeaseError, AssetNotFoundError, AssetStore
 from local_proxy.cookies import PlatformCookieStore
 from local_proxy.notifier import PushPlusNotifier
 from local_proxy.recorder import RecorderManager
@@ -275,6 +275,8 @@ class ProxyState:
                 "pid": os.getpid(),
                 "active_recordings": RECORDER.active_recording_count(),
                 "active_post_processes": ASSET_STORE.active_processing_count(),
+                "monitor_running": RECORDER.monitor_running,
+                "watched_rooms": RECORDER.watched_room_count(),
                 "shared_cookie_platforms": PLATFORM_COOKIES.configured_platforms(),
             }
 
@@ -778,12 +780,32 @@ def choose_stream(stream_info: dict[str, Any], output_mode: str, platform: str =
     )
 
 
-def normalize_platform_stream_info(stream_info: Any, platform: str, source_url: str) -> dict[str, Any]:
-    if isinstance(stream_info, str):
-        stream_info = {"record_url": stream_info}
-    if not isinstance(stream_info, dict):
-        return {"anchor_name": platform, "is_live": False}
+def _parse_explicit_live_flag(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "live", "online"}:
+            return True
+        if lowered in {"false", "0", "no", "offline"}:
+            return False
+    return None
 
+
+def normalize_platform_stream_info(stream_info: Any, platform: str, source_url: str) -> dict[str, Any]:
+    if stream_info is None:
+        return {"anchor_name": platform, "is_live": False, "_status_unknown": True, "_unknown_code": "empty_response"}
+    if isinstance(stream_info, str):
+        stripped = stream_info.strip()
+        if not stripped:
+            return {"anchor_name": platform, "is_live": False, "_status_unknown": True, "_unknown_code": "empty_response"}
+        stream_info = {"record_url": stripped}
+    if not isinstance(stream_info, dict):
+        return {"anchor_name": platform, "is_live": False, "_status_unknown": True, "_unknown_code": "invalid_response"}
+
+    has_live_key = "is_live" in stream_info
     normalized = copy.copy(stream_info)
     normalized.setdefault("anchor_name", platform)
 
@@ -797,10 +819,30 @@ def normalize_platform_stream_info(stream_info: Any, platform: str, source_url: 
     if not record_url:
         record_url = flv_url or m3u8_url
 
+    parsed_live = _parse_explicit_live_flag(normalized.get("is_live")) if has_live_key else None
+    if not record_url:
+        if parsed_live is False:
+            normalized["record_url"] = ""
+            normalized["flv_url"] = ""
+            normalized["m3u8_url"] = ""
+            normalized["is_live"] = False
+            normalized.setdefault("title", "")
+            normalized.setdefault("quality", "")
+            if not normalized.get("anchor_name"):
+                normalized["anchor_name"] = platform or source_url
+            return normalized
+        if parsed_live is not True:
+            return {
+                "anchor_name": normalized.get("anchor_name") or platform,
+                "is_live": False,
+                "_status_unknown": True,
+                "_unknown_code": "invalid_live_flag" if has_live_key else "empty_response",
+            }
+
     normalized["record_url"] = record_url
     normalized["flv_url"] = flv_url
     normalized["m3u8_url"] = m3u8_url
-    normalized["is_live"] = bool(normalized.get("is_live") or record_url)
+    normalized["is_live"] = bool(parsed_live is True or record_url)
     normalized.setdefault("title", "")
     normalized.setdefault("quality", "")
     if not normalized.get("anchor_name"):
@@ -1141,7 +1183,18 @@ async def resolve_platform_stream_async(settings: ProxySettings) -> ResolveResul
     try:
         port_info = await platform_resolver.resolver(effective_settings, proxy_addr, recorder_spider, recorder_stream)
         stream_info = normalize_platform_stream_info(port_info, platform_resolver.name, settings.room_url)
-        if not stream_info or not stream_info.get("is_live"):
+        if stream_info.get("_status_unknown"):
+            return ResolveResult(
+                ok=False,
+                platform=platform_resolver.name,
+                is_live=False,
+                anchor_name=(stream_info or {}).get("anchor_name", ""),
+                output_mode=settings.output_mode,
+                error="平台未返回有效直播间状态，保留原状态等待下次巡检。",
+                error_code=str(stream_info.get("_unknown_code") or "empty_response"),
+                resolved_at=time.time(),
+            )
+        if not stream_info.get("is_live"):
             return ResolveResult(
                 ok=False,
                 platform=platform_resolver.name,
@@ -2026,6 +2079,35 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
     def handle_shutdown(self) -> None:
         if not self.require_local_control("只能在本机关闭转播助手。"):
             return
+        require_idle = False
+        try:
+            content_length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            content_length = 0
+        if content_length > 0:
+            try:
+                raw_body = self.read_json_body()
+                parsed = json.loads(raw_body.decode("utf-8") or "{}")
+                if isinstance(parsed, dict):
+                    require_idle = bool(parsed.get("require_idle", False))
+            except (PayloadTooLarge, ValueError, OSError):
+                self.send_json({"error": "关闭请求参数格式不正确。"}, HTTPStatus.BAD_REQUEST)
+                return
+
+        if require_idle:
+            can_shutdown, active_rec, active_post = RECORDER.try_begin_idle_shutdown()
+            if not can_shutdown:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": "当前有录制或后处理任务正在进行，无法关闭或切换端口。",
+                        "active_recordings": active_rec,
+                        "active_post_processes": active_post,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return
+
         STATE.stop_stream()
         RECORDER.stop_all(wait=True, timeout=4.0, shutdown=True)
         STATE.log("info", "已收到本机关闭请求。")
@@ -2068,7 +2150,18 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         shutdown = bool(data.get("shutdown", False))
-        result = RECORDER.stop_all(wait=True, timeout=4.2, shutdown=shutdown)
+        pause_monitors = bool(data.get("pause_monitors", False))
+        try:
+            raw_timeout = float(data.get("timeout", 4.5) or 4.5)
+        except (TypeError, ValueError):
+            raw_timeout = 4.5
+        timeout = max(1.0, min(12.0, raw_timeout))
+        result = RECORDER.stop_all(
+            wait=True,
+            timeout=timeout,
+            shutdown=shutdown,
+            pause_monitors=pause_monitors,
+        )
         self.send_json({**result, "snapshot": RECORDER.snapshot()})
 
     def handle_recorder_tasks_add(self) -> None:
@@ -2095,8 +2188,28 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "缺少房间 ID。"}, HTTPStatus.BAD_REQUEST)
             return
         try:
-            snapshot = RECORDER.update_task(task_id, data)
-            self.send_json({"ok": True, "snapshot": snapshot})
+            res = RECORDER.update_task(task_id, data)
+            stopped = bool(res.pop("stopped", True))
+            settings_saved = bool(res.pop("settings_saved", True))
+            config_save_error = str(res.pop("config_save_error", "") or "")
+            warning = str(res.pop("warning", "") or "")
+            stop_requested = bool(res.pop("stop_requested", False))
+            ok = stopped if stop_requested else settings_saved
+            payload: dict[str, Any] = {
+                "ok": ok,
+                "stopped": stopped,
+                "settings_saved": settings_saved,
+                "config_save_error": config_save_error,
+                "warning": warning,
+                "snapshot": res,
+            }
+            if not ok:
+                payload["error"] = (
+                    config_save_error
+                    if not settings_saved and not stop_requested
+                    else "当前录制任务未能及时停止，请稍后重试。"
+                )
+            self.send_json(payload)
         except KeyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
 
@@ -2124,8 +2237,29 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "缺少房间 ID 或控制动作。"}, HTTPStatus.BAD_REQUEST)
             return
         try:
-            snapshot = RECORDER.control_task(task_id, action)
-            self.send_json({"ok": True, "snapshot": snapshot})
+            res = RECORDER.control_task(task_id, action)
+            stopped = bool(res.pop("stopped", True))
+            settings_saved = bool(res.pop("settings_saved", True))
+            config_save_error = str(res.pop("config_save_error", "") or "")
+            warning = str(res.pop("warning", "") or "")
+            action_status = str(res.pop("action_status", "") or "")
+            action_message = str(res.pop("action_message", "") or "")
+            started = bool(res.pop("started", False))
+            ok = stopped if action == "stop" else True
+            payload: dict[str, Any] = {
+                "ok": ok,
+                "stopped": stopped,
+                "settings_saved": settings_saved,
+                "config_save_error": config_save_error,
+                "warning": warning,
+                "started": started,
+                "action_status": action_status,
+                "action_message": action_message,
+                "snapshot": res,
+            }
+            if not ok:
+                payload["error"] = action_message or "停止录制任务超时，请稍后重试。"
+            self.send_json(payload)
         except KeyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except ValueError as exc:
@@ -2157,7 +2291,10 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         updated = NOTIFIER.update_config(data)
-        RECORDER.log("info", "已更新 PushPlus 开播推送配置。")
+        cfg = updated.get("config") or {}
+        state_text = "已启用" if cfg.get("enabled") else "已暂停"
+        ch_text = str(cfg.get("channel") or "wechat")
+        RECORDER.log("info", f"[PushPlus] 已更新推送配置（状态：{state_text}，渠道：{ch_text}）。", category="notify")
         self.send_json({"ok": True, **updated, "snapshot": RECORDER.snapshot()})
 
     def handle_recorder_notify_test(self) -> None:
@@ -2246,6 +2383,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json(result)
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except ValueError as exc:
@@ -2264,6 +2403,9 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                 folder_path=folder_path,
                 prune_missing=prune_missing,
             )
+            resumed_remux = RECORDER.resume_pending_remux_jobs()
+            if resumed_remux:
+                result["resumed_remux"] = resumed_remux
             self.send_json(result)
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
@@ -2391,6 +2533,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "asset": asset})
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except (ValueError, RuntimeError, OSError) as exc:
@@ -2409,6 +2553,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json(ASSET_STORE.move_assets([str(i) for i in ids], target_dir))
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except (ValueError, RuntimeError, OSError) as exc:
@@ -2443,6 +2589,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "asset": asset})
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except (ValueError, RuntimeError) as exc:
@@ -2461,6 +2609,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "asset": asset})
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except (ValueError, RuntimeError) as exc:
@@ -2494,6 +2644,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "asset": clip})
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except (ValueError, RuntimeError) as exc:
@@ -2512,6 +2664,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "asset": merged})
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except (ValueError, RuntimeError) as exc:
@@ -2536,6 +2690,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "asset": asset})
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except RuntimeError as exc:
@@ -2549,14 +2705,54 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if not asset_id:
             self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
             return
+        phase = str(data.get("phase", "")).strip().lower()
+        lease_id = str(data.get("lease_id", "")).strip()
         mode = str(data.get("mode", "record_only")).strip().lower()
+        dry_run = bool(data.get("dry_run", False))
+        trashed_raw = data.get("trashed_paths")
+        failed_raw = data.get("failed_paths")
+        trashed_paths = [str(p) for p in trashed_raw] if isinstance(trashed_raw, list) else None
+        failed_paths = [str(p) for p in failed_raw] if isinstance(failed_raw, list) else None
         try:
-            result = ASSET_STORE.delete_asset(asset_id, permanent=(mode == "permanent"))
+            if phase == "prepare":
+                result = ASSET_STORE.prepare_delete_asset(asset_id)
+            elif phase == "trashing":
+                result = ASSET_STORE.mark_delete_trashing(asset_id, lease_id=lease_id)
+            elif phase == "renew":
+                result = ASSET_STORE.renew_delete_lease(asset_id, lease_id=lease_id)
+            elif phase == "abort":
+                result = ASSET_STORE.abort_delete_asset(asset_id, lease_id=lease_id)
+            elif phase == "commit":
+                result = ASSET_STORE.commit_delete_asset(
+                    asset_id,
+                    lease_id=lease_id,
+                    permanent=(mode == "permanent"),
+                    trashed_paths=trashed_paths,
+                    failed_paths=failed_paths,
+                )
+            else:
+                result = ASSET_STORE.delete_asset(
+                    asset_id,
+                    permanent=(mode == "permanent"),
+                    dry_run=dry_run,
+                )
             self.send_json(result)
         except AssetNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except AssetLeaseError as exc:
+            self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except OSError as exc:
+            self.send_json(
+                {
+                    "error": f"保存素材索引失败，可稍后重试提交：{exc}",
+                    "error_code": "index_save_failed",
+                    "retryable": True,
+                    "lease_id": lease_id,
+                },
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
 
     def handle_recorder_subtitles(self, asset_id: str) -> None:
         if not self.require_local_control():

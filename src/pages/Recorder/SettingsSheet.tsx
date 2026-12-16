@@ -142,8 +142,8 @@ export function SettingsSheet({
     setSaving(true)
     try {
       const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateSettings, draft)
-      if (!res.serviceRunning && res.error) {
-        toast.error(res.error)
+      if (!res || res.ok === false || !res.serviceRunning || res.error) {
+        toast.error(res?.error || '保存录制设置失败')
         return
       }
       toast.success('录制设置已保存')

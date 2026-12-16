@@ -17,12 +17,18 @@ VARIABLES
     refCount,
     diskLow,
     hadCapturedData,
-    startedUnderLowDisk
+    startedUnderLowDisk,
+    probingSlots,
+    startingSlots,
+    cancelRequested,
+    wroteAfterCancel,
+    externalPartFile
 
 vars == <<
     appState, roomState, generation, writers, rawFile, partFile,
     finalFile, assetStatus, remuxActive, userOpActive, refCount,
-    diskLow, hadCapturedData, startedUnderLowDisk >>
+    diskLow, hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+    cancelRequested, wroteAfterCancel, externalPartFile >>
 
 Init ==
     /\ appState = "running"
@@ -39,49 +45,101 @@ Init ==
     /\ diskLow = FALSE
     /\ hadCapturedData = FALSE
     /\ startedUnderLowDisk = FALSE
+    /\ probingSlots = 0
+    /\ startingSlots = 0
+    /\ cancelRequested = FALSE
+    /\ wroteAfterCancel = FALSE
+    /\ externalPartFile = "present"
 
 StartMonitoring ==
     /\ appState = "running"
-    /\ roomState = "idle"
+    /\ roomState \in {"idle", "error"}
+    /\ writers = 0
+    /\ startingSlots = 0
     /\ roomState' = "monitoring"
     /\ UNCHANGED <<appState, generation, writers, rawFile, partFile, finalFile,
         assetStatus, remuxActive, userOpActive, refCount, diskLow,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
+
+BeginProbe ==
+    /\ appState = "running"
+    /\ roomState # "deleted"
+    /\ probingSlots < 2
+    /\ ~cancelRequested
+    /\ probingSlots' = probingSlots + 1
+    /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile, finalFile,
+        assetStatus, remuxActive, userOpActive, refCount, diskLow,
+        hadCapturedData, startedUnderLowDisk, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
+
+FinishProbeOffline ==
+    /\ appState \in {"running", "exiting"}
+    /\ probingSlots > 0
+    /\ probingSlots' = probingSlots - 1
+    /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile, finalFile,
+        assetStatus, remuxActive, userOpActive, refCount, diskLow,
+        hadCapturedData, startedUnderLowDisk, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 BeginResolveForCapture ==
     /\ appState = "running"
     /\ roomState \in {"idle", "monitoring"}
-    /\ writers = 0
-    /\ ~diskLow
+    /\ probingSlots > 0
+    /\ (startingSlots + writers) < 1
     /\ generation < MaxGen
+    /\ ~cancelRequested
+    /\ ~diskLow
     /\ rawFile = "none"
     /\ finalFile = "none"
     /\ roomState' = "starting"
     /\ generation' = generation + 1
+    /\ probingSlots' = probingSlots - 1
+    /\ startingSlots' = startingSlots + 1
     /\ UNCHANGED <<appState, writers, rawFile, partFile, finalFile, assetStatus,
         remuxActive, userOpActive, refCount, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, cancelRequested, wroteAfterCancel, externalPartFile>>
+
+CancelDuringStart ==
+    /\ appState = "running"
+    /\ roomState = "starting"
+    /\ startingSlots > 0
+    /\ ~cancelRequested
+    /\ cancelRequested' = TRUE
+    /\ roomState' = "stopping"
+    /\ UNCHANGED <<appState, generation, writers, rawFile, partFile, finalFile,
+        assetStatus, remuxActive, userOpActive, refCount, diskLow,
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        wroteAfterCancel, externalPartFile>>
 
 SpawnWriter ==
     /\ appState = "running"
     /\ roomState = "starting"
+    /\ startingSlots > 0
+    /\ ~cancelRequested
     /\ writers = 0
     /\ ~diskLow
     /\ roomState' = "recording"
+    /\ startingSlots' = startingSlots - 1
     /\ writers' = 1
     /\ rawFile' = "writing"
     /\ assetStatus' = "writing"
     /\ refCount' = 1
     /\ UNCHANGED <<appState, generation, partFile, finalFile, remuxActive,
-        userOpActive, diskLow, hadCapturedData, startedUnderLowDisk>>
+        userOpActive, diskLow, hadCapturedData, startedUnderLowDisk,
+        probingSlots, cancelRequested, wroteAfterCancel, externalPartFile>>
 
 AbortStartingBeforeSpawn ==
-    /\ appState = "running"
-    /\ roomState = "starting"
-    /\ roomState' = "monitoring"
+    /\ appState \in {"running", "exiting"}
+    /\ roomState \in {"starting", "stopping"}
+    /\ startingSlots > 0
+    /\ writers = 0
+    /\ startingSlots' = startingSlots - 1
+    /\ cancelRequested' = FALSE
+    /\ roomState' = IF appState = "exiting" THEN "idle" ELSE "monitoring"
     /\ UNCHANGED <<appState, generation, writers, rawFile, partFile, finalFile,
         assetStatus, remuxActive, userOpActive, refCount, diskLow,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, wroteAfterCancel, externalPartFile>>
 
 FinishCapture ==
     /\ appState \in {"running", "exiting"}
@@ -93,9 +151,27 @@ FinishCapture ==
     /\ assetStatus' = "ready"
     /\ refCount' = 0
     /\ hadCapturedData' = TRUE
+    /\ cancelRequested' = FALSE
     /\ roomState' = IF appState = "exiting" THEN "idle" ELSE "monitoring"
     /\ UNCHANGED <<appState, generation, partFile, finalFile, remuxActive,
-        userOpActive, diskLow, startedUnderLowDisk>>
+        userOpActive, diskLow, startedUnderLowDisk, probingSlots, startingSlots,
+        wroteAfterCancel, externalPartFile>>
+
+FinishCaptureIndexSaveFail ==
+    /\ appState \in {"running", "exiting"}
+    /\ roomState \in {"recording", "stopping"}
+    /\ writers = 1
+    /\ rawFile = "writing"
+    /\ writers' = 0
+    /\ rawFile' = "closed"
+    /\ assetStatus' = "none"
+    /\ refCount' = 0
+    /\ hadCapturedData' = TRUE
+    /\ cancelRequested' = FALSE
+    /\ roomState' = IF appState = "exiting" THEN "idle" ELSE "error"
+    /\ UNCHANGED <<appState, generation, partFile, finalFile, remuxActive,
+        userOpActive, diskLow, startedUnderLowDisk, probingSlots, startingSlots,
+        wroteAfterCancel, externalPartFile>>
 
 RequestGracefulStop ==
     /\ appState = "running"
@@ -104,7 +180,8 @@ RequestGracefulStop ==
     /\ roomState' = "stopping"
     /\ UNCHANGED <<appState, generation, writers, rawFile, partFile, finalFile,
         assetStatus, remuxActive, userOpActive, refCount, diskLow,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 BeginRemux ==
     /\ appState = "running"
@@ -119,7 +196,8 @@ BeginRemux ==
     /\ assetStatus' = "processing"
     /\ partFile' = "writing"
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, finalFile,
-        userOpActive, diskLow, hadCapturedData, startedUnderLowDisk>>
+        userOpActive, diskLow, hadCapturedData, startedUnderLowDisk,
+        probingSlots, startingSlots, cancelRequested, wroteAfterCancel, externalPartFile>>
 
 VerifyPart ==
     /\ appState = "running"
@@ -128,7 +206,8 @@ VerifyPart ==
     /\ partFile' = "verified"
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, finalFile,
         assetStatus, remuxActive, userOpActive, refCount, diskLow,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 AtomicPublishMp4 ==
     /\ appState = "running"
@@ -140,7 +219,8 @@ AtomicPublishMp4 ==
     /\ remuxActive' = FALSE
     /\ refCount' = 0
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, userOpActive,
-        diskLow, hadCapturedData, startedUnderLowDisk>>
+        diskLow, hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 DeleteRawAfterPublish ==
     /\ appState = "running"
@@ -152,7 +232,8 @@ DeleteRawAfterPublish ==
     /\ rawFile' = "deleted"
     /\ UNCHANGED <<appState, roomState, generation, writers, partFile, finalFile,
         assetStatus, remuxActive, userOpActive, refCount, diskLow,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 RemuxFailRollback ==
     /\ appState \in {"running", "exiting"}
@@ -163,7 +244,8 @@ RemuxFailRollback ==
     /\ refCount' = 0
     /\ assetStatus' = "ready"
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, finalFile,
-        userOpActive, diskLow, hadCapturedData, startedUnderLowDisk>>
+        userOpActive, diskLow, hadCapturedData, startedUnderLowDisk,
+        probingSlots, startingSlots, cancelRequested, wroteAfterCancel, externalPartFile>>
 
 BeginUserClip ==
     /\ appState = "running"
@@ -176,7 +258,8 @@ BeginUserClip ==
     /\ refCount' = 1
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile,
         finalFile, assetStatus, remuxActive, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, probingSlots, startingSlots, cancelRequested,
+        wroteAfterCancel, externalPartFile>>
 
 FinishUserClip ==
     /\ appState \in {"running", "exiting"}
@@ -185,7 +268,8 @@ FinishUserClip ==
     /\ refCount' = 0
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile,
         finalFile, assetStatus, remuxActive, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, probingSlots, startingSlots, cancelRequested,
+        wroteAfterCancel, externalPartFile>>
 
 UserDeleteAsset ==
     /\ appState = "running"
@@ -199,16 +283,19 @@ UserDeleteAsset ==
     /\ finalFile' = IF finalFile = "ready" THEN "deleted" ELSE finalFile
     /\ UNCHANGED <<appState, roomState, generation, writers, partFile, remuxActive,
         userOpActive, refCount, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, probingSlots, startingSlots, cancelRequested,
+        wroteAfterCancel, externalPartFile>>
 
 UserDeleteRoom ==
     /\ appState = "running"
-    /\ roomState \in {"idle", "monitoring"}
+    /\ roomState \in {"idle", "monitoring", "error"}
+    /\ startingSlots = 0
     /\ writers = 0
     /\ roomState' = "deleted"
     /\ UNCHANGED <<appState, generation, writers, rawFile, partFile, finalFile,
         assetStatus, remuxActive, userOpActive, refCount, diskLow,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 DiskBecomesLow ==
     /\ appState = "running"
@@ -216,7 +303,8 @@ DiskBecomesLow ==
     /\ diskLow' = TRUE
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile,
         finalFile, assetStatus, remuxActive, userOpActive, refCount,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 DiskRecovers ==
     /\ appState = "running"
@@ -224,7 +312,8 @@ DiskRecovers ==
     /\ diskLow' = FALSE
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile,
         finalFile, assetStatus, remuxActive, userOpActive, refCount,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 DiskGuardStopActive ==
     /\ appState = "running"
@@ -234,27 +323,32 @@ DiskGuardStopActive ==
     /\ roomState' = "stopping"
     /\ UNCHANGED <<appState, generation, writers, rawFile, partFile, finalFile,
         assetStatus, remuxActive, userOpActive, refCount, diskLow,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, probingSlots, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 BeginAppExit ==
     /\ appState = "running"
     /\ appState' = "exiting"
+    /\ cancelRequested' = IF startingSlots > 0 THEN TRUE ELSE cancelRequested
     /\ roomState' = IF roomState \in {"starting", "recording"} THEN "stopping" ELSE roomState
     /\ UNCHANGED <<generation, writers, rawFile, partFile, finalFile, assetStatus,
         remuxActive, userOpActive, refCount, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, probingSlots, startingSlots, wroteAfterCancel, externalPartFile>>
 
 CompleteAppExit ==
     /\ appState = "exiting"
+    /\ probingSlots = 0
+    /\ startingSlots = 0
     /\ writers = 0
     /\ ~remuxActive
     /\ ~userOpActive
     /\ partFile = "none"
     /\ appState' = "exited"
+    /\ cancelRequested' = FALSE
     /\ roomState' = IF roomState = "deleted" THEN "deleted" ELSE "idle"
     /\ UNCHANGED <<generation, writers, rawFile, partFile, finalFile, assetStatus,
         remuxActive, userOpActive, refCount, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, probingSlots, startingSlots, wroteAfterCancel, externalPartFile>>
 
 AppRestart ==
     /\ appState = "exited"
@@ -262,14 +356,19 @@ AppRestart ==
     /\ partFile' = "none"
     /\ UNCHANGED <<roomState, generation, writers, rawFile, finalFile, assetStatus,
         remuxActive, userOpActive, refCount, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, probingSlots, startingSlots, cancelRequested,
+        wroteAfterCancel, externalPartFile>>
 
 Next ==
     \/ StartMonitoring
+    \/ BeginProbe
+    \/ FinishProbeOffline
     \/ BeginResolveForCapture
+    \/ CancelDuringStart
     \/ SpawnWriter
     \/ AbortStartingBeforeSpawn
     \/ FinishCapture
+    \/ FinishCaptureIndexSaveFail
     \/ RequestGracefulStop
     \/ BeginRemux
     \/ VerifyPart
@@ -291,6 +390,12 @@ Spec == Init /\ [][Next]_vars
 
 NoDuplicateWriter == writers <= 1
 
+ConcurrencyBounded == (startingSlots + writers) <= 1
+
+NoWriteAfterCancel == ~wroteAfterCancel
+
+OnlyManagedTempDeleted == externalPartFile = "present"
+
 NoDataLossOnPostProcess ==
     (hadCapturedData /\ assetStatus # "deleted") => (rawFile = "closed" \/ finalFile = "ready")
 
@@ -303,6 +408,9 @@ AtomicPublishOnly ==
 DiskGuardRespected == ~startedUnderLowDisk
 
 CleanShutdownConvergence ==
-    (appState = "exited") => (writers = 0 /\ ~remuxActive /\ ~userOpActive /\ partFile = "none")
+    (appState = "exited") => (writers = 0 /\ startingSlots = 0 /\ probingSlots = 0 /\ ~remuxActive /\ ~userOpActive /\ partFile = "none")
+
+NoStuckActiveOnSaveFail ==
+    (roomState = "error") => (writers = 0 /\ startingSlots = 0 /\ refCount = 0 /\ assetStatus # "writing")
 
 ====

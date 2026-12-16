@@ -11,8 +11,8 @@ export function setupRecorderIpcHandlers() {
     return videoRecorderService.setMonitor(running)
   })
 
-  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.stopAll, () => {
-    return videoRecorderService.stopAll()
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.stopAll, (_, options) => {
+    return videoRecorderService.stopAll(options)
   })
 
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.addTasks, (_, items) => {
@@ -73,6 +73,10 @@ export function setupRecorderIpcHandlers() {
 
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.deleteAsset, (_, id, trashFile) => {
     return videoRecorderService.deleteAsset(id, trashFile)
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.retryDeleteCommit, (_, payload) => {
+    return videoRecorderService.retryDeleteCommit(payload)
   })
 
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.batchDeleteAssets, (_, ids, trashFile) => {

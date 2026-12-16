@@ -12,13 +12,14 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, Callable
+from urllib.parse import urlparse, urlunparse
 import uuid
 
 import requests
 
 DEFAULT_PUSHPLUS_URL = "https://www.pushplus.plus/send"
+DEFAULT_PUSHPLUS_BATCH_URL = "https://www.pushplus.plus/batchSend"
 DEFAULT_TITLE_TEMPLATE = "【开播通知】{anchor} 开播了"
 DEFAULT_CONTENT_TEMPLATE = (
     "<p><strong>主播：</strong>{anchor}</p>"
@@ -28,7 +29,15 @@ DEFAULT_CONTENT_TEMPLATE = (
     '<p><strong>链接：</strong><a href="{url}">{url}</a></p>'
 )
 
-ALLOWED_CHANNELS = ("wechat", "webhook", "cp", "mail", "sms", "app")
+ALLOWED_CHANNELS = ("wechat", "webhook", "cp", "sms", "app")
+OPTION_CHANNELS = ("webhook", "cp")
+CHANNEL_LABELS = {
+    "wechat": "微信",
+    "cp": "企业微信",
+    "webhook": "Webhook",
+    "sms": "短信",
+    "app": "PushPlus App",
+}
 ALLOWED_TEMPLATES = ("html", "txt", "markdown", "json")
 CIRCUIT_ERROR_CODES = {"888", "900", "905"}
 _TEMPLATE_TOKEN_RE = re.compile(r"\{(anchor|platform|title|url|time)\}")
@@ -45,16 +54,41 @@ def mask_token(token: str) -> str:
     return f"{clean[:4]}****{clean[-4:]}"
 
 
-def resolve_pushplus_url() -> str:
+def mask_secret(value: str) -> str:
+    """Mask shorter channel secrets such as webhook codes without exposing raw values."""
+    clean = value.strip()
+    if not clean:
+        return ""
+    if len(clean) <= 4:
+        return "*" * len(clean)
+    if len(clean) <= 8:
+        return f"{clean[:2]}****{clean[-2:]}"
+    return f"{clean[:4]}****{clean[-4:]}"
+
+
+def resolve_pushplus_url(*, batch: bool = False) -> str:
     """Resolve the PushPlus API URL, allowing localhost overrides for testing only."""
+    default_url = DEFAULT_PUSHPLUS_BATCH_URL if batch else DEFAULT_PUSHPLUS_URL
     override = os.environ.get("VIDEO_BOX_PUSHPLUS_URL", "").strip()
     if not override:
-        return DEFAULT_PUSHPLUS_URL
+        return default_url
     parsed = urlparse(override)
     hostname = (parsed.hostname or "").lower()
     if parsed.scheme in {"http", "https"} and hostname in {"127.0.0.1", "localhost", "::1"}:
-        return override
-    return DEFAULT_PUSHPLUS_URL
+        if not batch:
+            return override
+        path = parsed.path or ""
+        if path.endswith("/batchSend"):
+            next_path = path
+        elif path.endswith("/send"):
+            next_path = f"{path[:-5]}/batchSend"
+        elif path and path != "/":
+            base_dir = path.rsplit("/", 1)[0]
+            next_path = f"{base_dir}/batchSend"
+        else:
+            next_path = "/batchSend"
+        return urlunparse(parsed._replace(path=next_path))
+    return default_url
 
 
 def diagnose_pushplus_code(code: Any, message: str = "") -> tuple[str, bool, bool]:
@@ -127,6 +161,58 @@ def is_in_quiet_hours(now_dt: datetime, start_hhmm: str, end_hhmm: str) -> bool:
     return current_min >= start_min or current_min < end_min
 
 
+def _normalize_channels(raw_channels: Any, raw_channel: Any = "") -> list[str]:
+    candidates: list[str] = []
+    if isinstance(raw_channels, list):
+        candidates = [str(item or "").strip().lower() for item in raw_channels]
+    elif isinstance(raw_channel, str) and raw_channel.strip():
+        candidates = [part.strip().lower() for part in raw_channel.split(",")]
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for ch in candidates:
+        if ch in ALLOWED_CHANNELS and ch not in seen:
+            result.append(ch)
+            seen.add(ch)
+    return result or ["wechat"]
+
+
+def _normalize_channel_options(raw_options: Any, legacy_webhook: str = "") -> dict[str, str]:
+    options: dict[str, str] = {}
+    if isinstance(raw_options, dict):
+        for key in OPTION_CHANNELS:
+            val = str(raw_options.get(key) or "").replace(",", "").strip()
+            if val:
+                options[key] = val
+    clean_legacy = str(legacy_webhook or "").replace(",", "").strip()
+    if clean_legacy and "webhook" not in options:
+        options["webhook"] = clean_legacy
+    return options
+
+
+def build_pushplus_request(cfg: "PushPlusConfig", title: str, content: str) -> tuple[str, dict[str, Any]]:
+    """Build endpoint URL and JSON payload for single-channel (/send) or multi-channel (/batchSend)."""
+    channels = cfg.channels or ["wechat"]
+    is_batch = len(channels) > 1
+    endpoint = resolve_pushplus_url(batch=is_batch)
+    payload: dict[str, Any] = {
+        "token": cfg.token,
+        "title": title[:100],
+        "content": content,
+        "template": cfg.template,
+        "channel": ",".join(channels),
+    }
+    if cfg.topic:
+        payload["topic"] = cfg.topic
+    opts = [
+        cfg.channel_options.get(ch, "").replace(",", "").strip() if ch in OPTION_CHANNELS else ""
+        for ch in channels
+    ]
+    if any(opts):
+        payload["option"] = ",".join(opts)
+    return endpoint, payload
+
+
 def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(".json.tmp")
@@ -138,10 +224,12 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 class PushPlusConfig:
     enabled: bool = True
     token: str = ""
+    channels: list[str] = field(default_factory=lambda: ["wechat"])
     channel: str = "wechat"
     template: str = "html"
     topic: str = ""
     webhook: str = ""
+    channel_options: dict[str, str] = field(default_factory=dict)
     cooldown_sec: int = 300
     quiet_hours_enabled: bool = False
     quiet_start: str = "23:00"
@@ -157,9 +245,9 @@ class PushPlusConfig:
     def from_dict(cls, raw: dict[str, Any] | None) -> "PushPlusConfig":
         if not isinstance(raw, dict):
             return cls()
-        channel = str(raw.get("channel") or "wechat").strip().lower()
-        if channel not in ALLOWED_CHANNELS:
-            channel = "wechat"
+        channels = _normalize_channels(raw.get("channels"), raw.get("channel") or "wechat")
+        legacy_webhook = str(raw.get("webhook") or "").strip()
+        channel_options = _normalize_channel_options(raw.get("channel_options"), legacy_webhook)
         template = str(raw.get("template") or "html").strip().lower()
         if template not in ALLOWED_TEMPLATES:
             template = "html"
@@ -172,10 +260,12 @@ class PushPlusConfig:
         return cls(
             enabled=bool(raw.get("enabled", True)),
             token=str(raw.get("token") or "").strip(),
-            channel=channel,
+            channels=channels,
+            channel=",".join(channels),
             template=template,
             topic=str(raw.get("topic") or "").strip(),
-            webhook=str(raw.get("webhook") or "").strip(),
+            webhook=channel_options.get("webhook", ""),
+            channel_options=channel_options,
             cooldown_sec=cooldown_sec,
             quiet_hours_enabled=bool(raw.get("quiet_hours_enabled", False)),
             quiet_start=_valid_hhmm(str(raw.get("quiet_start") or "23:00"), "23:00"),
@@ -196,10 +286,20 @@ class PushPlusConfig:
             "enabled": self.enabled,
             "token_configured": bool(self.token),
             "token_preview": mask_token(self.token),
+            "channels": list(self.channels),
             "channel": self.channel,
             "template": self.template,
             "topic": self.topic,
-            "webhook": self.webhook,
+            "webhook": "",
+            "channel_options": {},
+            "channel_options_configured": {
+                ch: bool(self.channel_options.get(ch)) for ch in OPTION_CHANNELS
+            },
+            "channel_options_preview": {
+                ch: mask_secret(self.channel_options[ch])
+                for ch in OPTION_CHANNELS
+                if self.channel_options.get(ch)
+            },
             "cooldown_sec": self.cooldown_sec,
             "quiet_hours_enabled": self.quiet_hours_enabled,
             "quiet_start": self.quiet_start,
@@ -211,6 +311,66 @@ class PushPlusConfig:
             "title_template": self.title_template,
             "content_template": self.content_template,
         }
+
+
+def _apply_config_patch(base_dict: dict[str, Any], patch: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    merged = dict(base_dict)
+    for key in (
+        "enabled",
+        "template",
+        "topic",
+        "cooldown_sec",
+        "quiet_hours_enabled",
+        "quiet_start",
+        "quiet_end",
+        "notify_on_live_start",
+        "notify_on_live_end",
+        "notify_on_disk_low",
+        "notify_on_recording_error",
+        "title_template",
+        "content_template",
+    ):
+        if key in patch and patch[key] is not None:
+            merged[key] = patch[key]
+
+    if "channels" in patch and patch["channels"] is not None:
+        merged["channels"] = patch["channels"]
+        merged["channel"] = ""
+    elif "channel" in patch and patch["channel"] is not None:
+        merged["channel"] = patch["channel"]
+        merged["channels"] = None
+
+    next_opts = _normalize_channel_options(merged.get("channel_options"), str(merged.get("webhook") or ""))
+    clear_opts = patch.get("clear_channel_options")
+    if isinstance(clear_opts, list):
+        for raw_key in clear_opts:
+            opt_key = str(raw_key or "").strip().lower()
+            next_opts.pop(opt_key, None)
+
+    if "channel_options" in patch and isinstance(patch["channel_options"], dict):
+        for key in OPTION_CHANNELS:
+            if key in patch["channel_options"]:
+                clean_val = str(patch["channel_options"].get(key) or "").replace(",", "").strip()
+                if clean_val:
+                    next_opts[key] = clean_val
+    elif "webhook" in patch and patch["webhook"] is not None:
+        clean_wh = str(patch["webhook"] or "").replace(",", "").strip()
+        if clean_wh:
+            next_opts["webhook"] = clean_wh
+    merged["channel_options"] = next_opts
+    merged["webhook"] = next_opts.get("webhook", "")
+
+    token_updated = False
+    if bool(patch.get("clear_token")):
+        merged["token"] = ""
+        token_updated = True
+    elif "token" in patch and patch["token"] is not None:
+        candidate = str(patch["token"]).strip()
+        if candidate:
+            merged["token"] = candidate
+            token_updated = True
+
+    return merged, token_updated
 
 
 @dataclass
@@ -267,6 +427,9 @@ class PushHistoryEntry:
     error_message: str = ""
     diagnosis: str = ""
     retryable: bool = True
+    channels: list[str] = field(default_factory=list)
+    endpoint: str = ""
+    latency_ms: int = 0
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "PushHistoryEntry":
@@ -284,6 +447,9 @@ class PushHistoryEntry:
             error_message=str(raw.get("error_message") or ""),
             diagnosis=str(raw.get("diagnosis") or ""),
             retryable=bool(raw.get("retryable", True)),
+            channels=[str(x) for x in (raw.get("channels") or [])],
+            endpoint=str(raw.get("endpoint") or ""),
+            latency_ms=int(raw.get("latency_ms") or 0),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -315,10 +481,13 @@ class PushPlusNotifier:
         rate_limit_window_sec: float = 60.0,
         circuit_cooldown_sec: float = 1800.0,
         max_history: int = 50,
+        log_fn: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._wake = threading.Condition(self._lock)
         self._stop_event = threading.Event()
+        self._log_fn: Callable[[str, str, str], None] | None = log_fn
+        self._last_skip_reason: dict[str, str] = {}
         self._burst_merge_sec = max(0.0, float(burst_merge_sec))
         self._rate_limit_max = max(1, int(rate_limit_max))
         self._rate_limit_window_sec = max(1.0, float(rate_limit_window_sec))
@@ -341,6 +510,18 @@ class PushPlusNotifier:
 
         self._worker = threading.Thread(target=self._dispatch_loop, name="pushplus-dispatcher", daemon=True)
         self._worker.start()
+
+    def set_log_callback(self, log_fn: Callable[[str, str, str], None] | None) -> None:
+        self._log_fn = log_fn
+
+    def _emit_log(self, level: str, message: str, room_id: str = "") -> None:
+        cb = self._log_fn
+        if cb is None:
+            return
+        try:
+            cb(level, message, room_id)
+        except Exception:
+            pass
 
     @property
     def config_path(self) -> Path:
@@ -432,6 +613,7 @@ class PushPlusNotifier:
                 "enabled": self._config.enabled,
                 "token_configured": bool(self._config.token),
                 "token_preview": mask_token(self._config.token),
+                "channels": list(self._config.channels),
                 "channel": self._config.channel,
                 "circuit_open": circuit_open,
                 "circuit_open_until": self._circuit_open_until if circuit_open else 0.0,
@@ -466,49 +648,22 @@ class PushPlusNotifier:
             self._circuit_code = ""
             self._circuit_reason = ""
             self._save_state_locked()
-            return self.get_summary()
+            summary = self.get_summary()
+        self._emit_log("info", "[PushPlus] 已手动解除自动推送熔断保护。")
+        return summary
 
     def remove_room(self, room_id: str) -> None:
         with self._lock:
+            self._last_skip_reason.pop(room_id, None)
             if room_id in self._room_states:
                 del self._room_states[room_id]
                 self._save_state_locked()
 
     def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            current = self._config.to_storage_dict()
-            merged = dict(current)
-            for key in (
-                "enabled",
-                "channel",
-                "template",
-                "topic",
-                "webhook",
-                "cooldown_sec",
-                "quiet_hours_enabled",
-                "quiet_start",
-                "quiet_end",
-                "notify_on_live_start",
-                "notify_on_live_end",
-                "notify_on_disk_low",
-                "notify_on_recording_error",
-                "title_template",
-                "content_template",
-            ):
-                if key in payload and payload[key] is not None:
-                    merged[key] = payload[key]
-
-            token_updated = False
-            if bool(payload.get("clear_token")):
-                merged["token"] = ""
-                token_updated = True
-            elif "token" in payload and payload["token"] is not None:
-                candidate = str(payload["token"]).strip()
-                if candidate:
-                    merged["token"] = candidate
-                    token_updated = True
-
+            merged, token_updated = _apply_config_patch(self._config.to_storage_dict(), payload)
             self._config = PushPlusConfig.from_dict(merged)
+            self._last_skip_reason.clear()
             self._save_config_locked()
             if token_updated:
                 self._circuit_open_until = 0.0
@@ -540,6 +695,8 @@ class PushPlusNotifier:
     ) -> str | None:
         """Update per-room edge state and enqueue PushPlus notifications when triggered."""
         now = time.time()
+        outcome: str | None = None
+        pending_logs: list[tuple[str, str, str]] = []
         with self._lock:
             state = self._room_states.get(room_id)
             if state is None:
@@ -554,6 +711,8 @@ class PushPlusNotifier:
                 state.url = url
             if title:
                 state.title = title
+
+            display_anchor = state.anchor or anchor or url or room_id
 
             if is_live is None:
                 # Transient resolve failures must keep the current live/offline session state intact.
@@ -574,121 +733,180 @@ class PushPlusNotifier:
                     return None
 
                 if not self._config.enabled or not self._config.token:
-                    self._save_state_locked()
-                    return "skipped:not_configured"
-
-                state.notified_current_live = True
-                if state.last_notified_at > 0 and (now - state.last_notified_at) < self._config.cooldown_sec:
-                    self._record_history_locked(
-                        PushHistoryEntry(
-                            id=uuid.uuid4().hex[:12],
-                            created_at=now,
-                            event_type="live_start",
-                            title=f"{state.anchor or url} 开播（冷却跳过）",
-                            content="",
-                            room_ids=[room_id],
-                            room_names=[state.anchor or url],
-                            status="suppressed",
-                            diagnosis=f"距离上次推送不足 {self._config.cooldown_sec} 秒，已按冷却策略跳过",
-                            retryable=False,
+                    skip_key = "disabled" if not self._config.enabled else "missing_token"
+                    if self._last_skip_reason.get(room_id) != skip_key:
+                        self._last_skip_reason[room_id] = skip_key
+                        reason_text = "总开关未开启" if not self._config.enabled else "尚未配置 Token"
+                        pending_logs.append(
+                            (
+                                "warn",
+                                f"[PushPlus] 「{display_anchor}」已开播，但未触发推送（{reason_text}）。",
+                                room_id,
+                            )
                         )
-                    )
-                    return "suppressed:cooldown"
-
-                if self._config.quiet_hours_enabled and is_in_quiet_hours(
-                    datetime.now(), self._config.quiet_start, self._config.quiet_end
-                ):
-                    self._record_history_locked(
-                        PushHistoryEntry(
-                            id=uuid.uuid4().hex[:12],
-                            created_at=now,
-                            event_type="live_start",
-                            title=f"{state.anchor or url} 开播（免打扰跳过）",
-                            content="",
-                            room_ids=[room_id],
-                            room_names=[state.anchor or url],
-                            status="suppressed",
-                            diagnosis=f"当前处于免打扰时段（{self._config.quiet_start}-{self._config.quiet_end}）",
-                            retryable=False,
-                        )
-                    )
-                    return "suppressed:quiet_hours"
-
-                if self._refresh_circuit_locked(now):
-                    state.last_notified_at = now
-                    self._record_history_locked(
-                        PushHistoryEntry(
-                            id=uuid.uuid4().hex[:12],
-                            created_at=now,
-                            event_type="live_start",
-                            title=f"{state.anchor or url} 开播（熔断未发）",
-                            content="",
-                            room_ids=[room_id],
-                            room_names=[state.anchor or url],
-                            status="circuit_open",
-                            error_code=self._circuit_code,
-                            diagnosis=self._circuit_reason or "PushPlus 自动推送熔断中",
-                            retryable=True,
-                        )
-                    )
-                    return "circuit_open"
-
-                state.last_notified_at = now
-                self._enqueue_burst_item_locked(
-                    event_type="live_start",
-                    room_id=room_id,
-                    anchor=state.anchor or url,
-                    platform=state.platform or "未知平台",
-                    url=state.url or url,
-                    title=state.title or "正在直播",
-                    now=now,
-                )
-                self._save_state_locked()
-                return "queued:live_start"
-
-            # is_live is False
-            state.last_offline_at = now
-            if state.last_status == "live":
-                state.offline_streak += 1
-                if state.offline_streak < 2:
                     self._save_state_locked()
-                    return "debouncing:offline"
+                    outcome = "skipped:not_configured"
+                else:
+                    state.notified_current_live = True
+                    self._last_skip_reason.pop(room_id, None)
+                    if state.last_notified_at > 0 and (now - state.last_notified_at) < self._config.cooldown_sec:
+                        self._record_history_locked(
+                            PushHistoryEntry(
+                                id=uuid.uuid4().hex[:12],
+                                created_at=now,
+                                event_type="live_start",
+                                title=f"{display_anchor} 开播（冷却跳过）",
+                                content="",
+                                room_ids=[room_id],
+                                room_names=[display_anchor],
+                                status="suppressed",
+                                diagnosis=f"距离上次推送不足 {self._config.cooldown_sec} 秒，已按冷却策略跳过",
+                                retryable=False,
+                            )
+                        )
+                        pending_logs.append(
+                            (
+                                "info",
+                                f"[PushPlus] 「{display_anchor}」开播推送已跳过（距离上次推送不足 {self._config.cooldown_sec} 秒）。",
+                                room_id,
+                            )
+                        )
+                        outcome = "suppressed:cooldown"
+                    elif self._config.quiet_hours_enabled and is_in_quiet_hours(
+                        datetime.now(), self._config.quiet_start, self._config.quiet_end
+                    ):
+                        self._record_history_locked(
+                            PushHistoryEntry(
+                                id=uuid.uuid4().hex[:12],
+                                created_at=now,
+                                event_type="live_start",
+                                title=f"{display_anchor} 开播（免打扰跳过）",
+                                content="",
+                                room_ids=[room_id],
+                                room_names=[display_anchor],
+                                status="suppressed",
+                                diagnosis=f"当前处于免打扰时段（{self._config.quiet_start}-{self._config.quiet_end}）",
+                                retryable=False,
+                            )
+                        )
+                        pending_logs.append(
+                            (
+                                "info",
+                                f"[PushPlus] 「{display_anchor}」开播推送已跳过（免打扰时段 {self._config.quiet_start}-{self._config.quiet_end}）。",
+                                room_id,
+                            )
+                        )
+                        outcome = "suppressed:quiet_hours"
+                    elif self._refresh_circuit_locked(now):
+                        state.last_notified_at = now
+                        self._record_history_locked(
+                            PushHistoryEntry(
+                                id=uuid.uuid4().hex[:12],
+                                created_at=now,
+                                event_type="live_start",
+                                title=f"{display_anchor} 开播（熔断未发）",
+                                content="",
+                                room_ids=[room_id],
+                                room_names=[display_anchor],
+                                status="circuit_open",
+                                error_code=self._circuit_code,
+                                diagnosis=self._circuit_reason or "PushPlus 自动推送熔断中",
+                                retryable=True,
+                            )
+                        )
+                        pending_logs.append(
+                            (
+                                "warn",
+                                f"[PushPlus] 「{display_anchor}」开播推送被熔断拦截（code={self._circuit_code or '受限'}，{self._circuit_reason or '请检查推送配置'}）。",
+                                room_id,
+                            )
+                        )
+                        outcome = "circuit_open"
+                    else:
+                        state.last_notified_at = now
+                        self._enqueue_burst_item_locked(
+                            event_type="live_start",
+                            room_id=room_id,
+                            anchor=display_anchor,
+                            platform=state.platform or "未知平台",
+                            url=state.url or url,
+                            title=state.title or "正在直播",
+                            now=now,
+                        )
+                        pending_logs.append(
+                            (
+                                "info",
+                                f"[PushPlus] 检测到「{display_anchor}」开播，已加入推送队列（{self._burst_merge_sec:.0f}s 合并窗口）。",
+                                room_id,
+                            )
+                        )
+                        self._save_state_locked()
+                        outcome = "queued:live_start"
+            else:
+                # is_live is False
+                state.last_offline_at = now
+                if state.last_status == "live":
+                    state.offline_streak += 1
+                    if state.offline_streak < 2:
+                        self._save_state_locked()
+                        outcome = "debouncing:offline"
+                    else:
+                        state.last_status = "offline"
+                        state.offline_streak = 0
+                        state.notified_current_live = False
+                        self._last_skip_reason.pop(room_id, None)
 
-                state.last_status = "offline"
-                state.offline_streak = 0
-                state.notified_current_live = False
-
-                if (
-                    notify_enabled
-                    and self._config.notify_on_live_end
-                    and self._config.enabled
-                    and self._config.token
-                    and not (
-                        self._config.quiet_hours_enabled
-                        and is_in_quiet_hours(datetime.now(), self._config.quiet_start, self._config.quiet_end)
-                    )
-                    and not self._refresh_circuit_locked(now)
-                ):
-                    self._enqueue_burst_item_locked(
-                        event_type="live_end",
-                        room_id=room_id,
-                        anchor=state.anchor or url,
-                        platform=state.platform or "未知平台",
-                        url=state.url or url,
-                        title=state.title or "直播已结束",
-                        now=now,
-                    )
+                        if (
+                            notify_enabled
+                            and self._config.notify_on_live_end
+                            and self._config.enabled
+                            and self._config.token
+                            and not (
+                                self._config.quiet_hours_enabled
+                                and is_in_quiet_hours(datetime.now(), self._config.quiet_start, self._config.quiet_end)
+                            )
+                            and not self._refresh_circuit_locked(now)
+                        ):
+                            self._enqueue_burst_item_locked(
+                                event_type="live_end",
+                                room_id=room_id,
+                                anchor=display_anchor,
+                                platform=state.platform or "未知平台",
+                                url=state.url or url,
+                                title=state.title or "直播已结束",
+                                now=now,
+                            )
+                            pending_logs.append(
+                                (
+                                    "info",
+                                    f"[PushPlus] 检测到「{display_anchor}」已下播，已加入下播通知队列。",
+                                    room_id,
+                                )
+                            )
+                            self._save_state_locked()
+                            outcome = "queued:live_end"
+                        else:
+                            if notify_enabled:
+                                pending_logs.append(
+                                    (
+                                        "info",
+                                        f"[PushPlus] 「{display_anchor}」已确认下播，本场开播推送去重已重置。",
+                                        room_id,
+                                    )
+                                )
+                            self._save_state_locked()
+                            outcome = "rearmed:offline"
+                else:
+                    state.last_status = "offline"
+                    state.offline_streak = 0
+                    state.notified_current_live = False
+                    self._last_skip_reason.pop(room_id, None)
                     self._save_state_locked()
-                    return "queued:live_end"
+                    outcome = None
 
-                self._save_state_locked()
-                return "rearmed:offline"
-
-            state.last_status = "offline"
-            state.offline_streak = 0
-            state.notified_current_live = False
-            self._save_state_locked()
-            return None
+        for lvl, msg, rid in pending_logs:
+            self._emit_log(lvl, msg, rid)
+        return outcome
 
     def emit_alert(
         self,
@@ -727,16 +945,14 @@ class PushPlusNotifier:
     def send_test(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send an immediate verification notification, optionally overriding unsaved fields."""
         with self._lock:
-            override = payload or {}
-            merged = self._config.to_storage_dict()
-            for key in ("channel", "template", "topic", "webhook", "title_template", "content_template"):
-                if key in override and override[key] is not None:
-                    merged[key] = override[key]
-            if "token" in override and str(override.get("token") or "").strip():
-                merged["token"] = str(override["token"]).strip()
+            override = dict(payload or {})
+            override.pop("clear_token", None)
+            override.pop("clear_channel_options", None)
+            merged, _ = _apply_config_patch(self._config.to_storage_dict(), override)
             effective_cfg = PushPlusConfig.from_dict(merged)
 
         if not effective_cfg.token:
+            self._emit_log("warn", "[PushPlus] 测试推送失败：尚未填写 PushPlus Token。")
             return {
                 "ok": False,
                 "entry": PushHistoryEntry(
@@ -959,7 +1175,8 @@ class PushPlusNotifier:
                 cutoff = now - self._rate_limit_window_sec
                 while self._send_timestamps and self._send_timestamps[0] < cutoff:
                     self._send_timestamps.popleft()
-                if len(self._send_timestamps) >= self._rate_limit_max:
+                channel_cost = max(1, len(self._config.channels))
+                if self._send_timestamps and len(self._send_timestamps) + channel_cost > self._rate_limit_max:
                     wait_for = max(0.05, self._send_timestamps[0] + self._rate_limit_window_sec - now)
                     self._wake.wait(timeout=min(0.5, wait_for))
                     continue
@@ -984,35 +1201,38 @@ class PushPlusNotifier:
     ) -> PushHistoryEntry:
         with self._lock:
             cfg = config_override or PushPlusConfig.from_dict(self._config.to_storage_dict())
-            if not bypass_rate_limit:
-                now = time.time()
-                cutoff = now - self._rate_limit_window_sec
-                while self._send_timestamps and self._send_timestamps[0] < cutoff:
-                    self._send_timestamps.popleft()
-                if len(self._send_timestamps) >= self._rate_limit_max:
-                    entry.status = "failed"
-                    entry.error_code = "local_rate_limit"
-                    entry.error_message = "触发本地每分钟最多 4 次限流保护"
-                    entry.diagnosis = "已触发本地 4 次/分钟防封流控，请稍后重试"
-                    entry.retryable = True
-                    self._record_history_locked(entry)
-                    return entry
+            channel_cost = max(1, len(cfg.channels))
+            entry.channels = list(cfg.channels)
+            entry.endpoint = "/batchSend" if len(cfg.channels) > 1 else "/send"
+            ch_text = "、".join(CHANNEL_LABELS.get(ch, ch) for ch in cfg.channels)
+            rid = entry.room_ids[0] if entry.room_ids else ""
+            now = time.time()
+            cutoff = now - self._rate_limit_window_sec
+            while self._send_timestamps and self._send_timestamps[0] < cutoff:
+                self._send_timestamps.popleft()
+            if not bypass_rate_limit and self._send_timestamps and (len(self._send_timestamps) + channel_cost) > self._rate_limit_max:
+                entry.status = "failed"
+                entry.error_code = "local_rate_limit"
+                entry.error_message = "触发本地每分钟最多 4 次限流保护"
+                entry.diagnosis = "已触发本地 4 次/分钟防封流控，请稍后重试"
+                entry.retryable = True
+                self._record_history_locked(entry)
+                blocked_msg = f"[PushPlus] 推送受限「{entry.title}」（触发本地 4 次/分钟防封流控）。"
+                limited = True
+            else:
+                limited = False
+                blocked_msg = ""
+                for _ in range(min(channel_cost, self._rate_limit_max)):
+                    self._send_timestamps.append(now)
 
-            self._send_timestamps.append(time.time())
+        if limited:
+            self._emit_log("warn", blocked_msg, rid)
+            return entry
 
-        payload: dict[str, Any] = {
-            "token": cfg.token,
-            "title": entry.title[:100],
-            "content": entry.content,
-            "template": cfg.template,
-            "channel": cfg.channel,
-        }
-        if cfg.topic:
-            payload["topic"] = cfg.topic
-        if cfg.webhook:
-            payload["webhook"] = cfg.webhook
-
-        endpoint = resolve_pushplus_url()
+        endpoint, payload = build_pushplus_request(cfg, entry.title, entry.content)
+        started_mono = time.monotonic()
+        log_level = "info"
+        log_msg = ""
         try:
             response = requests.post(
                 endpoint,
@@ -1020,6 +1240,7 @@ class PushPlusNotifier:
                 timeout=10,
                 proxies={"http": None, "https": None},
             )
+            entry.latency_ms = max(0, int((time.monotonic() - started_mono) * 1000))
             data: dict[str, Any] = {}
             try:
                 parsed = response.json()
@@ -1040,8 +1261,13 @@ class PushPlusNotifier:
                 entry.sent_at = time.time()
                 entry.error_code = "200"
                 entry.error_message = ""
-                entry.diagnosis = diagnosis
+                if len(cfg.channels) > 1:
+                    entry.diagnosis = f"推送成功（{len(cfg.channels)} 个渠道：{ch_text}）"
+                else:
+                    entry.diagnosis = diagnosis
                 entry.retryable = False
+                log_level = "info"
+                log_msg = f"[PushPlus] 推送成功「{entry.title}」-> {ch_text}（{entry.endpoint}，code=200，{entry.latency_ms}ms）"
             else:
                 entry.status = "circuit_open" if open_circuit else "failed"
                 entry.error_code = code_str
@@ -1053,16 +1279,23 @@ class PushPlusNotifier:
                         self._circuit_open_until = time.time() + self._circuit_cooldown_sec
                         self._circuit_code = code_str
                         self._circuit_reason = diagnosis
+                log_level = "error"
+                log_msg = f"[PushPlus] 推送失败「{entry.title}」-> {ch_text}（code={code_str}，{diagnosis}，{entry.latency_ms}ms）"
         except Exception as exc:
+            entry.latency_ms = max(0, int((time.monotonic() - started_mono) * 1000))
             diagnosis, _, retryable = diagnose_pushplus_code("network", str(exc))
             entry.status = "failed"
             entry.error_code = "network"
             entry.error_message = str(exc)
             entry.diagnosis = diagnosis
             entry.retryable = retryable
+            log_level = "error"
+            log_msg = f"[PushPlus] 推送网络异常「{entry.title}」（{diagnosis}，{entry.latency_ms}ms）"
 
         with self._lock:
             self._record_history_locked(entry)
+        if log_msg:
+            self._emit_log(log_level, log_msg, rid)
         return entry
 
     def stop(self) -> None:

@@ -23,7 +23,7 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AssetDirectoryInfo,
   AssetListFacets,
@@ -228,6 +228,32 @@ export function AssetLibrary({
   const [removeDirTarget, setRemoveDirTarget] = useState<AssetDirectoryInfo | null>(null)
   const [deleteSubTarget, setDeleteSubTarget] = useState<AssetSubfolderNode | null>(null)
   const [singleDeleteTarget, setSingleDeleteTarget] = useState<MediaAsset | null>(null)
+  const [pendingDeleteCommit, setPendingDeleteCommit] = useState<{
+    id: string
+    title: string
+    leaseId: string
+    trashedPaths: string[]
+    failedPaths: string[]
+  } | null>(null)
+  const [retryingDeleteCommit, setRetryingDeleteCommit] = useState(false)
+  const [searchInput, setSearchInput] = useState(filter.q ?? '')
+  const filterRef = useRef(filter)
+  const onFilterChangeRef = useRef(onFilterChange)
+  filterRef.current = filter
+  onFilterChangeRef.current = onFilterChange
+
+  useEffect(() => {
+    setSearchInput(filter.q ?? '')
+  }, [filter.q])
+
+  useEffect(() => {
+    const nextQ = searchInput
+    if (nextQ === (filterRef.current.q ?? '')) return
+    const timer = window.setTimeout(() => {
+      onFilterChangeRef.current({ ...filterRef.current, q: nextQ })
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [searchInput])
 
   useEffect(() => {
     const visibleSet = new Set(assets.map(item => item.id))
@@ -498,11 +524,53 @@ export function AssetLibrary({
     )
     if (!res.ok) {
       toast.error(res.error || '删除素材失败')
+      if (res.commitPending && res.leaseId) {
+        setPendingDeleteCommit({
+          id: singleDeleteTarget.id,
+          title: singleDeleteTarget.title || singleDeleteTarget.file_name || singleDeleteTarget.id,
+          leaseId: res.leaseId,
+          trashedPaths: res.trashedPaths ?? [],
+          failedPaths: (res.failedFiles ?? []).map(item => item.path),
+        })
+        setSingleDeleteTarget(null)
+        return
+      }
+      if (res.partial) {
+        setSingleDeleteTarget(null)
+        await onRefresh()
+      }
       return
     }
+    setPendingDeleteCommit(null)
     toast.success('素材已移至系统回收站')
     setSingleDeleteTarget(null)
     await onRefresh()
+  }
+
+  const handleRetryPendingDeleteCommit = async () => {
+    if (!pendingDeleteCommit) return
+    setRetryingDeleteCommit(true)
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.retryDeleteCommit, {
+        id: pendingDeleteCommit.id,
+        leaseId: pendingDeleteCommit.leaseId,
+        trashedPaths: pendingDeleteCommit.trashedPaths,
+        failedPaths: pendingDeleteCommit.failedPaths,
+      })
+      if (!res.ok) {
+        toast.error(res.error || '重试提交删除索引失败')
+        if (res.partial) {
+          setPendingDeleteCommit(null)
+          await onRefresh()
+        }
+        return
+      }
+      setPendingDeleteCommit(null)
+      toast.success('已补提交删除索引并更新素材库')
+      await onRefresh()
+    } finally {
+      setRetryingDeleteCommit(false)
+    }
   }
 
   const handlePruneMissing = async () => {
@@ -643,9 +711,13 @@ export function AssetLibrary({
         .then(res => {
           if (!res.ok && res.error) toast.error(res.error)
         }),
-    onCopyPath: (asset: MediaAsset) => {
-      void navigator.clipboard.writeText(asset.file_path)
-      toast.success('已复制文件路径')
+    onCopyPath: async (asset: MediaAsset) => {
+      try {
+        await navigator.clipboard.writeText(asset.file_path)
+        toast.success('已复制文件路径')
+      } catch {
+        toast.error('复制文件路径失败')
+      }
     },
     onRename: (asset: MediaAsset) => setPromptModal({ kind: 'rename_asset', asset }),
     onMove: (asset: MediaAsset) => setMoveTargetIds([asset.id]),
@@ -925,8 +997,8 @@ export function AssetLibrary({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <Input
-              value={filter.q ?? ''}
-              onChange={e => onFilterChange({ ...filter, q: e.target.value })}
+              value={searchInput}
+              onChange={e => setSearchInput(e.target.value)}
               placeholder="搜索标题、文件名或标签..."
               className="h-8 min-w-[160px] flex-1 text-xs sm:max-w-[220px]"
               data-testid="asset-search-input"
@@ -1156,6 +1228,31 @@ export function AssetLibrary({
                 删除
               </Button>
             </div>
+          </div>
+        )}
+
+        {pendingDeleteCommit && (
+          <div
+            data-testid="pending-delete-commit-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>
+                素材「{pendingDeleteCommit.title}
+                」已移至系统回收站，但索引尚未提交，可点击右侧重试或重启后自动对账。
+              </span>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="retry-delete-commit-btn"
+              className="h-7 px-2.5 text-xs"
+              disabled={retryingDeleteCommit}
+              onClick={() => void handleRetryPendingDeleteCommit()}
+            >
+              {retryingDeleteCommit ? '正在提交...' : '重试提交索引'}
+            </Button>
           </div>
         )}
 
@@ -1574,8 +1671,11 @@ export function AssetLibrary({
           <AlertDialogHeader>
             <AlertDialogTitle>将文件夹「{deleteSubTarget?.name}」移至回收站？</AlertDialogTitle>
             <AlertDialogDescription>
-              该文件夹及其中 {deleteSubTarget?.asset_count ?? 0}{' '}
-              条录像文件都将被移至系统回收站。如果内部存在正在录制或转封装的视频，操作将被安全拦截。
+              该文件夹及其中 {deleteSubTarget?.asset_count ?? 0} 条录像文件
+              {(deleteSubTarget?.companion_count ?? 0) > 0
+                ? `以及 ${deleteSubTarget?.companion_count} 条关联原片或字幕文件`
+                : ''}
+              都将被移至系统回收站。如果内部存在正在录制或转封装的视频，操作将被安全拦截。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

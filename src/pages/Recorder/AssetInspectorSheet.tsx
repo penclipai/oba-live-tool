@@ -47,7 +47,13 @@ import { type PlaybackRate, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
-import { formatBytes, formatDurationSec, formatTimecode, parseTimecode } from './recorderModel'
+import {
+  formatBytes,
+  formatDurationSec,
+  formatTimecode,
+  isHevcCodec,
+  parseTimecode,
+} from './recorderModel'
 
 interface AssetInspectorSheetProps {
   asset: MediaAsset | null
@@ -88,6 +94,12 @@ export function AssetInspectorSheet({
   const [cues, setCues] = useState<SubtitleCue[]>([])
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [pendingDeleteCommit, setPendingDeleteCommit] = useState<{
+    id: string
+    leaseId: string
+    trashedPaths: string[]
+    failedPaths: string[]
+  } | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [renameOpen, setRenameOpen] = useState(false)
   const [moveOpen, setMoveOpen] = useState(false)
@@ -107,6 +119,7 @@ export function AssetInspectorSheet({
     setTrimEndText(formatTimecode(Math.max(1, asset.duration_sec || 10)))
     setTrimTitle('')
     setCues([])
+    setPendingDeleteCommit(null)
 
     if (asset.has_subtitles) {
       void window.ipcRenderer
@@ -318,10 +331,53 @@ export function AssetInspectorSheet({
       )
       if (!res.ok) {
         toast.error(res.error || '删除素材失败')
+        if (res.commitPending && res.leaseId) {
+          setPendingDeleteCommit({
+            id: asset.id,
+            leaseId: res.leaseId,
+            trashedPaths: res.trashedPaths ?? [],
+            failedPaths: (res.failedFiles ?? []).map(item => item.path),
+          })
+          setDeleteOpen(false)
+          return
+        }
+        if (res.partial) {
+          setDeleteOpen(false)
+          await onChanged(null)
+        }
         return
       }
+      setPendingDeleteCommit(null)
       toast.success(trashFile ? '素材已移至系统回收站' : '已清理失效记录')
       setDeleteOpen(false)
+      onOpenChange(false)
+      await onChanged(null)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleRetryDeleteCommit = async () => {
+    if (!pendingDeleteCommit) return
+    setBusyAction('retry-delete-commit')
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.retryDeleteCommit, {
+        id: pendingDeleteCommit.id,
+        leaseId: pendingDeleteCommit.leaseId,
+        trashedPaths: pendingDeleteCommit.trashedPaths,
+        failedPaths: pendingDeleteCommit.failedPaths,
+      })
+      if (!res.ok) {
+        toast.error(res.error || '重试提交删除索引失败')
+        if (res.partial) {
+          setPendingDeleteCommit(null)
+          onOpenChange(false)
+          await onChanged(null)
+        }
+        return
+      }
+      setPendingDeleteCommit(null)
+      toast.success('已补提交删除索引')
       onOpenChange(false)
       await onChanged(null)
     } finally {
@@ -375,6 +431,28 @@ export function AssetInspectorSheet({
 
               <ScrollArea className="min-h-0 flex-1 px-5 py-4">
                 <div className="space-y-4">
+                  {pendingDeleteCommit && (
+                    <div
+                      data-testid="inspector-pending-delete-commit-banner"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+                    >
+                      <div className="flex items-center gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
+                        <span>文件已移至回收站，但索引尚未提交，可点击重试或重启后自动对账。</span>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        data-testid="retry-delete-commit-btn"
+                        className="h-7 px-2.5 text-xs"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRetryDeleteCommit()}
+                      >
+                        {busyAction === 'retry-delete-commit' ? '正在提交...' : '重试提交索引'}
+                      </Button>
+                    </div>
+                  )}
+
                   {!asset.file_exists && asset.status !== 'writing' && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
                       <div className="flex items-center gap-2">
@@ -700,9 +778,13 @@ export function AssetInspectorSheet({
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(asset.file_path)
-                          toast.success('已复制文件路径')
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(asset.file_path)
+                            toast.success('已复制文件路径')
+                          } catch {
+                            toast.error('复制文件路径失败，请检查剪贴板权限')
+                          }
                         }}
                       >
                         <Copy className="mr-1.5 h-3.5 w-3.5" />
@@ -770,7 +852,7 @@ export function AssetInspectorSheet({
                           无损转 MP4
                         </Button>
                       )}
-                      {asset.codec === 'h265' && (
+                      {isHevcCodec(asset.codec) && (
                         <Button
                           variant="outline"
                           size="sm"

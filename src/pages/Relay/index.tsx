@@ -720,6 +720,8 @@ export default function Relay() {
   const [loadingAction, setLoadingAction] = useState<string | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [portInput, setPortInput] = useState('5000')
+  const [monitorRestoreError, setMonitorRestoreError] = useState<string | null>(null)
+  const [restoringMonitor, setRestoringMonitor] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewLoading, setPreviewLoading] = useState(false)
@@ -1152,11 +1154,23 @@ export default function Relay() {
     const capturedFormRevision = relayUiState.currentFormRevision()
     const mutationEpoch = beginStoreMutation()
     setLoadingAction(action)
+    setMonitorRestoreError(null)
     try {
       const nextStatus = await relayInvoke(IPC_CHANNELS.tasks.relay.setPort, nextPort)
       applyStatus(nextStatus, token, capturedFormRevision, true, mutationEpoch)
-      if (nextStatus.port === nextPort && nextStatus.errorCode !== 'operation') {
-        toast.success(`本地端口已切换为 ${nextPort}`)
+      if (nextStatus.port === nextPort && nextStatus.monitorRestorePending) {
+        const msg =
+          nextStatus.monitorRestoreError ||
+          nextStatus.error ||
+          '端口已切换，但后台自动巡检尚未恢复，请点击恢复自动巡检。'
+        setMonitorRestoreError(msg)
+        toast.error(msg)
+      } else if (nextStatus.port === nextPort && nextStatus.errorCode !== 'operation') {
+        toast.success(
+          nextStatus.monitorRestored
+            ? `本地端口已切换为 ${nextPort}，后台自动巡检已恢复`
+            : `本地端口已切换为 ${nextPort}`,
+        )
       } else {
         toast.error(nextStatus.error || '端口切换失败')
       }
@@ -1168,6 +1182,28 @@ export default function Relay() {
       setLoadingAction(current => (current === action ? null : current))
     }
   }, [applyStatus, beginStoreMutation, endStoreMutation, portInput, toast])
+
+  const restoreBackgroundMonitor = useCallback(async () => {
+    setRestoringMonitor(true)
+    try {
+      const recStatus = await relayInvoke(IPC_CHANNELS.tasks.recorder.status, true)
+      if (recStatus.serviceRunning && recStatus.data?.monitor_running) {
+        setMonitorRestoreError(null)
+        toast.success('后台自动巡检已恢复')
+        await refreshStatus(false)
+      } else {
+        const msg = recStatus.error || '后台自动巡检仍未就绪，请稍后重试'
+        setMonitorRestoreError(msg)
+        toast.error(msg)
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '恢复后台自动巡检失败'
+      setMonitorRestoreError(msg)
+      toast.error(msg)
+    } finally {
+      setRestoringMonitor(false)
+    }
+  }, [refreshStatus, toast])
 
   const copyWithFeedback = useCallback(
     async (key: string, text: string, successMessage: string) => {
@@ -1287,6 +1323,26 @@ export default function Relay() {
       {isUnsupported && (
         <div className="rounded-md border border-destructive/30 px-3 py-2 text-sm text-destructive">
           转播功能当前仅支持 Windows。macOS 版本暂不托管 video-box 后台服务。
+        </div>
+      )}
+
+      {monitorRestoreError && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+          data-testid="relay-monitor-restore-banner"
+        >
+          <span>{monitorRestoreError}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 px-2.5 text-xs"
+            disabled={restoringMonitor}
+            onClick={() => void restoreBackgroundMonitor()}
+            data-testid="relay-restore-monitor-btn"
+          >
+            {restoringMonitor ? '正在恢复...' : '恢复后台巡检'}
+          </Button>
         </div>
       )}
 

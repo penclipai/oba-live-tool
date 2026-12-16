@@ -24,10 +24,23 @@ import { videoRelayService } from './VideoRelayService'
 const LONG_POST_PROCESS_TIMEOUT_MS = 180000
 
 export class VideoRecorderService {
+  private lastInstanceId: string | null = null
   private lastNotifiedEventSeq = 0
   private lastData: RecorderSnapshot | null = null
+  private lastUpdatedAt = 0
+  private deleteRenewIntervalMs = 20000
 
   private notifyEvents(snapshot: RecorderSnapshot) {
+    if (
+      snapshot.instance_id &&
+      this.lastInstanceId &&
+      snapshot.instance_id !== this.lastInstanceId
+    ) {
+      this.lastNotifiedEventSeq = 0
+    }
+    if (snapshot.instance_id) {
+      this.lastInstanceId = snapshot.instance_id
+    }
     if (!snapshot.settings.desktop_notifications) {
       const latestSeq = snapshot.events.at(-1)?.seq
       if (latestSeq && latestSeq > this.lastNotifiedEventSeq) {
@@ -43,17 +56,34 @@ export class VideoRecorderService {
       }
     }
     if (fresh.length === 0 || !Notification.isSupported()) return
-    for (const ev of fresh.slice(-2)) {
-      if (
-        ev.kind === 'recording_started' ||
-        ev.kind === 'recording_finished' ||
-        ev.kind === 'disk_low' ||
-        ev.kind === 'recording_error'
-      ) {
+    const critical = fresh.filter(ev => ev.kind === 'disk_low' || ev.kind === 'recording_error')
+    const routine = fresh.filter(
+      ev => ev.kind === 'recording_started' || ev.kind === 'recording_finished',
+    )
+    for (const ev of critical) {
+      try {
+        new Notification({ title: ev.title, body: ev.message }).show()
+      } catch {}
+    }
+    if (routine.length <= 2) {
+      for (const ev of routine) {
         try {
           new Notification({ title: ev.title, body: ev.message }).show()
         } catch {}
       }
+    } else {
+      const startedCount = routine.filter(ev => ev.kind === 'recording_started').length
+      const finishedCount = routine.filter(ev => ev.kind === 'recording_finished').length
+      const summaryParts: string[] = []
+      if (startedCount > 0) summaryParts.push(`${startedCount} 个开始录制`)
+      if (finishedCount > 0) summaryParts.push(`${finishedCount} 个录制完成`)
+      const latestMsg = routine.at(-1)?.message ?? ''
+      try {
+        new Notification({
+          title: '录制状态更新',
+          body: `${summaryParts.join('，')}${latestMsg ? ` · ${latestMsg}` : ''}`,
+        }).show()
+      } catch {}
     }
   }
 
@@ -61,18 +91,44 @@ export class VideoRecorderService {
     relayState: Awaited<ReturnType<typeof videoRelayService.status>>,
     data?: RecorderSnapshot,
     error?: string,
+    options?: Partial<RecorderServiceStatus>,
   ): RecorderServiceStatus {
     if (data) {
+      if (data.instance_id && this.lastInstanceId && data.instance_id !== this.lastInstanceId) {
+        this.lastData = null
+        this.lastNotifiedEventSeq = 0
+      }
       this.lastData = data
+      this.lastUpdatedAt = Date.now()
       this.notifyEvents(data)
     }
+    const effectiveError = error ?? relayState.error
+    const isOk =
+      options?.ok ??
+      (!effectiveError &&
+        relayState.serviceRunning &&
+        relayState.state === 'running' &&
+        Boolean(data))
+    const isStale = options?.stale ?? (!data && Boolean(this.lastData) && relayState.serviceRunning)
     return {
+      ok: isOk,
+      ...(isStale ? { stale: true } : {}),
+      ...(this.lastUpdatedAt ? { lastUpdatedAt: this.lastUpdatedAt } : {}),
+      ...(options?.stopped !== undefined ? { stopped: options.stopped } : {}),
+      ...(options?.settingsSaved !== undefined ? { settingsSaved: options.settingsSaved } : {}),
+      ...(options?.configSaveError ? { configSaveError: options.configSaveError } : {}),
+      ...(options?.warning ? { warning: options.warning } : {}),
+      ...(options?.actionStatus ? { actionStatus: options.actionStatus } : {}),
+      ...(options?.actionMessage ? { actionMessage: options.actionMessage } : {}),
+      ...(options?.autoRecordRemaining !== undefined
+        ? { autoRecordRemaining: options.autoRecordRemaining }
+        : {}),
       supported: relayState.supported,
       serviceRunning: relayState.serviceRunning,
       resourceReady: relayState.resourceReady,
       mediaBaseUrl: relayState.panelUrl,
       state: relayState.state,
-      ...(error ? { error } : relayState.error ? { error: relayState.error } : {}),
+      ...(effectiveError ? { error: effectiveError } : {}),
       ...(relayState.errorCode ? { errorCode: relayState.errorCode } : {}),
       ...(data
         ? { data }
@@ -92,31 +148,43 @@ export class VideoRecorderService {
     return null
   }
 
+  async autoStartIfConfigured(): Promise<boolean> {
+    if (!videoRelayService.supported) return false
+    if (!videoRelayService.hasConfiguredRecorderWatchers()) return false
+    try {
+      await videoRelayService.start()
+      return true
+    } catch {
+      return false
+    }
+  }
+
   async status(autoStart = false): Promise<RecorderServiceStatus> {
     const relayState = autoStart
       ? await videoRelayService.start()
       : await videoRelayService.status(false)
     if (!relayState.supported || !relayState.serviceRunning || relayState.state !== 'running') {
-      return this.wrapStatus(relayState)
+      return this.wrapStatus(relayState, undefined, relayState.error, { ok: false })
     }
     try {
       const snapshot = await videoRelayService.requestSidecarJson<RecorderSnapshot>(
         'api/recorder/status',
         { timeoutMs: 2500 },
       )
-      return this.wrapStatus(relayState, snapshot)
+      return this.wrapStatus(relayState, snapshot, undefined, { ok: true, stale: false })
     } catch (error) {
       return this.wrapStatus(
         relayState,
         undefined,
         error instanceof Error ? error.message : '无法获取录制状态。',
+        { ok: false, stale: Boolean(this.lastData) },
       )
     }
   }
 
   async setMonitor(running: boolean): Promise<RecorderServiceStatus> {
     const failure = await this.ensureRunning()
-    if (failure) return this.wrapStatus(failure)
+    if (failure) return this.wrapStatus(failure, undefined, failure.error, { ok: false })
     try {
       const res = await videoRelayService.requestSidecarJson<{
         ok: boolean
@@ -127,37 +195,67 @@ export class VideoRecorderService {
         timeoutMs: 10000,
       })
       const relayState = await videoRelayService.status(false)
-      return this.wrapStatus(relayState, res.snapshot)
+      return this.wrapStatus(relayState, res.snapshot, undefined, { ok: true, stale: false })
     } catch (error) {
       const relayState = await videoRelayService.status(false)
       return this.wrapStatus(
         relayState,
         undefined,
         error instanceof Error ? error.message : '切换监控状态失败。',
+        { ok: false },
       )
     }
   }
 
-  async stopAll(): Promise<RecorderServiceStatus> {
+  async stopAll(options?: { pauseMonitors?: boolean }): Promise<RecorderServiceStatus> {
     const relayState = await videoRelayService.status(false)
     if (!relayState.serviceRunning || relayState.state !== 'running') {
-      return this.wrapStatus(relayState)
+      return this.wrapStatus(relayState, undefined, relayState.error ?? '录制服务未运行。', {
+        ok: false,
+      })
     }
     try {
       const res = await videoRelayService.requestSidecarJson<{
         ok: boolean
+        stopped?: boolean
+        active_recordings?: number
+        remaining_task_ids?: string[]
+        settings_saved?: boolean
+        config_save_error?: string
+        warning?: string
+        auto_record_remaining?: number
+        error?: string
         snapshot: RecorderSnapshot
       }>('api/recorder/stop-all', {
         method: 'POST',
-        body: JSON.stringify({ shutdown: false }),
+        body: JSON.stringify({
+          shutdown: false,
+          pause_monitors: Boolean(options?.pauseMonitors),
+        }),
         timeoutMs: 10000,
       })
-      return this.wrapStatus(relayState, res.snapshot)
+      const remaining = res.active_recordings ?? res.snapshot?.active_recordings ?? 0
+      const succeeded = res.ok !== false && remaining === 0
+      return this.wrapStatus(
+        relayState,
+        res.snapshot,
+        succeeded ? undefined : (res.error ?? `仍有 ${remaining} 个录制任务未停止。`),
+        {
+          ok: succeeded,
+          stale: false,
+          stopped: res.stopped ?? succeeded,
+          settingsSaved: res.settings_saved,
+          configSaveError: res.config_save_error,
+          warning: res.warning,
+          autoRecordRemaining: res.auto_record_remaining,
+        },
+      )
     } catch (error) {
       return this.wrapStatus(
         relayState,
         undefined,
         error instanceof Error ? error.message : '停止全部录制失败。',
+        { ok: false },
       )
     }
   }
@@ -167,7 +265,11 @@ export class VideoRecorderService {
   ): Promise<RecorderMutationResult<{ added: number; skipped: number }>> {
     const failure = await this.ensureRunning()
     if (failure) {
-      return { ...this.wrapStatus(failure), added: 0, skipped: items.length }
+      return {
+        ...this.wrapStatus(failure, undefined, failure.error, { ok: false }),
+        added: 0,
+        skipped: items.length,
+      }
     }
     try {
       const res = await videoRelayService.requestSidecarJson<{
@@ -182,7 +284,7 @@ export class VideoRecorderService {
       })
       const relayState = await videoRelayService.status(false)
       return {
-        ...this.wrapStatus(relayState, res.snapshot),
+        ...this.wrapStatus(relayState, res.snapshot, undefined, { ok: true, stale: false }),
         added: res.added,
         skipped: res.skipped,
       }
@@ -193,6 +295,7 @@ export class VideoRecorderService {
           relayState,
           undefined,
           error instanceof Error ? error.message : '添加录制房间失败。',
+          { ok: false },
         ),
         added: 0,
         skipped: items.length,
@@ -202,10 +305,15 @@ export class VideoRecorderService {
 
   async updateTask(id: string, patch: RecorderUpdateTaskInput): Promise<RecorderServiceStatus> {
     const failure = await this.ensureRunning()
-    if (failure) return this.wrapStatus(failure)
+    if (failure) return this.wrapStatus(failure, undefined, failure.error, { ok: false })
     try {
       const res = await videoRelayService.requestSidecarJson<{
         ok: boolean
+        stopped?: boolean
+        settings_saved?: boolean
+        config_save_error?: string
+        warning?: string
+        error?: string
         snapshot: RecorderSnapshot
       }>('api/recorder/tasks/update', {
         method: 'POST',
@@ -213,20 +321,28 @@ export class VideoRecorderService {
         timeoutMs: 10000,
       })
       const relayState = await videoRelayService.status(false)
-      return this.wrapStatus(relayState, res.snapshot)
+      return this.wrapStatus(relayState, res.snapshot, res.error, {
+        ok: res.ok !== false,
+        stale: false,
+        stopped: res.stopped,
+        settingsSaved: res.settings_saved,
+        configSaveError: res.config_save_error,
+        warning: res.warning,
+      })
     } catch (error) {
       const relayState = await videoRelayService.status(false)
       return this.wrapStatus(
         relayState,
         undefined,
         error instanceof Error ? error.message : '更新房间设置失败。',
+        { ok: false },
       )
     }
   }
 
   async deleteTask(id: string): Promise<RecorderServiceStatus> {
     const failure = await this.ensureRunning()
-    if (failure) return this.wrapStatus(failure)
+    if (failure) return this.wrapStatus(failure, undefined, failure.error, { ok: false })
     try {
       const res = await videoRelayService.requestSidecarJson<{
         ok: boolean
@@ -237,23 +353,32 @@ export class VideoRecorderService {
         timeoutMs: 10000,
       })
       const relayState = await videoRelayService.status(false)
-      return this.wrapStatus(relayState, res.snapshot)
+      return this.wrapStatus(relayState, res.snapshot, undefined, { ok: true, stale: false })
     } catch (error) {
       const relayState = await videoRelayService.status(false)
       return this.wrapStatus(
         relayState,
         undefined,
         error instanceof Error ? error.message : '删除房间失败。',
+        { ok: false },
       )
     }
   }
 
   async controlTask(id: string, action: 'start' | 'stop'): Promise<RecorderServiceStatus> {
     const failure = await this.ensureRunning()
-    if (failure) return this.wrapStatus(failure)
+    if (failure) return this.wrapStatus(failure, undefined, failure.error, { ok: false })
     try {
       const res = await videoRelayService.requestSidecarJson<{
         ok: boolean
+        stopped?: boolean
+        settings_saved?: boolean
+        config_save_error?: string
+        warning?: string
+        started?: boolean
+        action_status?: string
+        action_message?: string
+        error?: string
         snapshot: RecorderSnapshot
       }>('api/recorder/tasks/control', {
         method: 'POST',
@@ -261,20 +386,30 @@ export class VideoRecorderService {
         timeoutMs: action === 'start' ? 45000 : 12000,
       })
       const relayState = await videoRelayService.status(false)
-      return this.wrapStatus(relayState, res.snapshot)
+      return this.wrapStatus(relayState, res.snapshot, res.error, {
+        ok: res.ok !== false,
+        stale: false,
+        stopped: res.stopped,
+        settingsSaved: res.settings_saved,
+        configSaveError: res.config_save_error,
+        warning: res.warning,
+        actionStatus: res.action_status,
+        actionMessage: res.action_message,
+      })
     } catch (error) {
       const relayState = await videoRelayService.status(false)
       return this.wrapStatus(
         relayState,
         undefined,
         error instanceof Error ? error.message : '控制录制任务失败。',
+        { ok: false },
       )
     }
   }
 
   async updateSettings(patch: Partial<RecorderSettings>): Promise<RecorderServiceStatus> {
     const failure = await this.ensureRunning()
-    if (failure) return this.wrapStatus(failure)
+    if (failure) return this.wrapStatus(failure, undefined, failure.error, { ok: false })
     try {
       const res = await videoRelayService.requestSidecarJson<{
         ok: boolean
@@ -285,13 +420,14 @@ export class VideoRecorderService {
         timeoutMs: 10000,
       })
       const relayState = await videoRelayService.status(false)
-      return this.wrapStatus(relayState, res.snapshot)
+      return this.wrapStatus(relayState, res.snapshot, undefined, { ok: true, stale: false })
     } catch (error) {
       const relayState = await videoRelayService.status(false)
       return this.wrapStatus(
         relayState,
         undefined,
         error instanceof Error ? error.message : '保存录制设置失败。',
+        { ok: false },
       )
     }
   }
@@ -523,20 +659,184 @@ export class VideoRecorderService {
     const failure = await this.ensureRunning()
     if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
     try {
-      const deleted = await videoRelayService.requestSidecarJson<{
+      if (!trashFile) {
+        await videoRelayService.requestSidecarJson<{
+          ok: boolean
+          id: string
+          file_paths?: string[]
+        }>('api/recorder/assets/delete', {
+          method: 'POST',
+          body: JSON.stringify({ id, mode: 'index_only' }),
+          timeoutMs: 10000,
+        })
+        return { ok: true }
+      }
+
+      const prepRes = await videoRelayService.requestSidecarJson<{
         ok: boolean
         id: string
+        lease_id?: string
         file_paths?: string[]
       }>('api/recorder/assets/delete', {
         method: 'POST',
-        body: JSON.stringify({ id, mode: 'record_only' }),
+        body: JSON.stringify({ id, phase: 'prepare' }),
         timeoutMs: 10000,
       })
-      if (trashFile && deleted.file_paths?.length) {
-        for (const targetPath of deleted.file_paths) {
-          if (fs.existsSync(targetPath)) {
-            await shell.trashItem(targetPath)
+      const leaseId = prepRes.lease_id ?? ''
+      const filesToTrash = (prepRes.file_paths ?? []).filter(targetPath =>
+        fs.existsSync(targetPath),
+      )
+      if (filesToTrash.length > 0 && leaseId) {
+        try {
+          await videoRelayService.requestSidecarJson('api/recorder/assets/delete', {
+            method: 'POST',
+            body: JSON.stringify({ id, phase: 'trashing', lease_id: leaseId }),
+            timeoutMs: 5000,
+          })
+        } catch (trashingErr) {
+          await videoRelayService
+            .requestSidecarJson('api/recorder/assets/delete', {
+              method: 'POST',
+              body: JSON.stringify({ id, phase: 'abort', lease_id: leaseId }),
+              timeoutMs: 5000,
+            })
+            .catch(() => {})
+          return {
+            ok: false,
+            partial: false,
+            error:
+              trashingErr instanceof Error
+                ? trashingErr.message
+                : '无法锁定删除租约，已中止移至回收站。',
           }
+        }
+      }
+
+      const trashedPaths: string[] = []
+      const failedFiles: Array<{ path: string; error: string }> = []
+      let leaseLostError = ''
+      let stopRenew = false
+      const renewTimer =
+        leaseId !== '' && filesToTrash.length > 0
+          ? setInterval(() => {
+              if (stopRenew || leaseLostError) return
+              void videoRelayService
+                .requestSidecarJson('api/recorder/assets/delete', {
+                  method: 'POST',
+                  body: JSON.stringify({ id, phase: 'renew', lease_id: leaseId }),
+                  timeoutMs: 5000,
+                })
+                .catch(err => {
+                  leaseLostError = err instanceof Error ? err.message : '删除租约续期失败'
+                  stopRenew = true
+                })
+            }, this.deleteRenewIntervalMs)
+          : null
+      renewTimer?.unref?.()
+
+      try {
+        for (let i = 0; i < filesToTrash.length; i += 1) {
+          if (leaseLostError) {
+            for (const remainingPath of filesToTrash.slice(i)) {
+              failedFiles.push({
+                path: remainingPath,
+                error: `删除租约已失效，已停止后续回收操作：${leaseLostError}`,
+              })
+            }
+            break
+          }
+          const targetPath = filesToTrash[i]
+          try {
+            await shell.trashItem(targetPath)
+            trashedPaths.push(targetPath)
+          } catch (trashErr) {
+            failedFiles.push({
+              path: targetPath,
+              error: trashErr instanceof Error ? trashErr.message : String(trashErr),
+            })
+          }
+        }
+      } finally {
+        stopRenew = true
+        if (renewTimer) clearInterval(renewTimer)
+      }
+
+      if (failedFiles.length > 0 && trashedPaths.length === 0) {
+        if (leaseId) {
+          await videoRelayService
+            .requestSidecarJson('api/recorder/assets/delete', {
+              method: 'POST',
+              body: JSON.stringify({ id, phase: 'abort', lease_id: leaseId }),
+              timeoutMs: 5000,
+            })
+            .catch(() => {})
+        }
+        return {
+          ok: false,
+          partial: false,
+          error: `移至回收站失败，素材索引已保留：${failedFiles[0].error}`,
+        }
+      }
+
+      const commitBody = JSON.stringify({
+        id,
+        phase: 'commit',
+        mode: 'record_only',
+        lease_id: leaseId,
+        trashed_paths: trashedPaths,
+        failed_paths: failedFiles.map(item => item.path),
+      })
+      let commitRes: {
+        ok?: boolean
+        partial?: boolean
+        trashed_paths?: string[]
+        failed_paths?: string[]
+      } | null = null
+      try {
+        commitRes = await videoRelayService.requestSidecarJson('api/recorder/assets/delete', {
+          method: 'POST',
+          body: commitBody,
+          timeoutMs: 10000,
+        })
+      } catch (commitErr) {
+        const msg = commitErr instanceof Error ? commitErr.message : String(commitErr)
+        if (/超时|timeout|保存素材索引失败|index_save_failed|HTTP 500/i.test(msg)) {
+          try {
+            commitRes = await videoRelayService.requestSidecarJson('api/recorder/assets/delete', {
+              method: 'POST',
+              body: commitBody,
+              timeoutMs: 10000,
+            })
+          } catch (retryErr) {
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+            return {
+              ok: false,
+              commitPending: true,
+              leaseId,
+              trashedPaths,
+              failedFiles,
+              error: `文件已移至回收站，但索引提交失败（可重试或重启后自动对账）：${retryMsg}`,
+            }
+          }
+        } else {
+          return {
+            ok: false,
+            commitPending: Boolean(leaseId && trashedPaths.length > 0),
+            leaseId: leaseId || undefined,
+            trashedPaths,
+            failedFiles,
+            error: msg,
+          }
+        }
+      }
+
+      if (failedFiles.length > 0 || commitRes?.partial) {
+        return {
+          ok: false,
+          partial: true,
+          trashedPaths,
+          failedFiles,
+          error: `部分文件已移至回收站，但仍有文件因占用删除失败（可从回收站还原或解除占用后重试）：${failedFiles[0]?.error ?? ''}`,
         }
       }
       return { ok: true }
@@ -544,6 +844,48 @@ export class VideoRecorderService {
       return {
         ok: false,
         error: error instanceof Error ? error.message : '删除素材失败。',
+      }
+    }
+  }
+
+  async retryDeleteCommit(payload: {
+    id: string
+    leaseId: string
+    trashedPaths: string[]
+    failedPaths?: string[]
+  }) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      const commitRes = await videoRelayService.requestSidecarJson<{
+        ok?: boolean
+        partial?: boolean
+      }>('api/recorder/assets/delete', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: payload.id,
+          phase: 'commit',
+          mode: 'record_only',
+          lease_id: payload.leaseId,
+          trashed_paths: payload.trashedPaths,
+          failed_paths: payload.failedPaths ?? [],
+        }),
+        timeoutMs: 10000,
+      })
+      if (commitRes?.partial) {
+        return {
+          ok: false,
+          partial: true,
+          error: '部分文件已移至回收站，但仍有伴随文件因占用未移除。',
+        }
+      }
+      return { ok: true }
+    } catch (error) {
+      return {
+        ok: false,
+        commitPending: true,
+        leaseId: payload.leaseId,
+        error: error instanceof Error ? error.message : '重试提交删除索引失败。',
       }
     }
   }

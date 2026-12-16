@@ -73,6 +73,7 @@ export const IPC_CHANNELS = {
       concatAssets: 'tasks:recorder:concatAssets',
       remuxAsset: 'tasks:recorder:remuxAsset',
       deleteAsset: 'tasks:recorder:deleteAsset',
+      retryDeleteCommit: 'tasks:recorder:retryDeleteCommit',
       batchDeleteAssets: 'tasks:recorder:batchDeleteAssets',
       renameAsset: 'tasks:recorder:renameAsset',
       moveAssets: 'tasks:recorder:moveAssets',

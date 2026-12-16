@@ -17,6 +17,7 @@ export type RecorderMainTab = 'monitor' | 'assets'
 export type MonitorFilterTab = 'all' | 'recording' | 'monitoring' | 'paused' | 'error'
 export type AssetViewMode = 'grid' | 'table'
 export type RecorderSettingsTab = 'storage' | 'format' | 'network' | 'cookies' | 'notify'
+export type RecorderLogCategoryFilter = 'all' | 'recorder' | 'notify'
 export type PlaybackRate = 0.5 | 1 | 1.5 | 2
 
 interface RecorderStoreState {
@@ -36,6 +37,7 @@ interface RecorderStoreState {
   playbackRate: PlaybackRate
   logExpanded: boolean
   logOnlyErrors: boolean
+  logCategoryFilter: RecorderLogCategoryFilter
   logClearedSeq: number
   settingsTab: RecorderSettingsTab
   selectedCookiePlatform: string
@@ -52,6 +54,7 @@ interface RecorderStoreState {
   setPlaybackRate: (rate: PlaybackRate) => void
   setLogExpanded: (expanded: boolean) => void
   setLogOnlyErrors: (onlyErrors: boolean) => void
+  setLogCategoryFilter: (category: RecorderLogCategoryFilter) => void
   setLogClearedSeq: (seq: number) => void
   setSettingsTab: (tab: RecorderSettingsTab) => void
   setSelectedCookiePlatform: (platform: string) => void
@@ -72,10 +75,12 @@ interface RecorderStoreState {
 }
 
 let subscribers = 0
-let timer: number | null = null
+let pollTimer: number | null = null
+let pollInFlight = false
 let mutationEpoch = 0
 let activeMutations = 0
 let pollSeq = 0
+let assetFetchSeq = 0
 let lastAssetFingerprint = ''
 let ensurePromise: Promise<RecorderServiceStatus | null> | null = null
 
@@ -92,18 +97,31 @@ function durableAssetFilter(filter: RecorderAssetFilter): RecorderAssetFilter {
 }
 
 function stopTimer() {
-  if (timer !== null) {
-    window.clearInterval(timer)
-    timer = null
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer)
+    pollTimer = null
   }
 }
 
-function ensureTimer(getState: () => RecorderStoreState) {
-  if (timer !== null || subscribers <= 0) return
+function scheduleNextPoll(getState: () => RecorderStoreState) {
+  stopTimer()
+  if (subscribers <= 0) return
   if (getState().status?.supported === false) return
-  timer = window.setInterval(() => {
-    void getState().pollOnce()
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null
+    void runPollCycle(getState)
   }, RECORDER_POLL_INTERVAL_MS)
+}
+
+async function runPollCycle(getState: () => RecorderStoreState) {
+  if (subscribers <= 0) return
+  try {
+    await getState().pollOnce()
+  } finally {
+    if (subscribers > 0 && getState().status?.supported !== false) {
+      scheduleNextPoll(getState)
+    }
+  }
 }
 
 function assetFingerprint(status: RecorderServiceStatus | null): string {
@@ -131,6 +149,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
       playbackRate: 1,
       logExpanded: false,
       logOnlyErrors: false,
+      logCategoryFilter: 'all',
       logClearedSeq: 0,
       settingsTab: 'storage',
       selectedCookiePlatform: '抖音直播',
@@ -200,6 +219,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
       setPlaybackRate: playbackRate => set({ playbackRate }),
       setLogExpanded: logExpanded => set({ logExpanded }),
       setLogOnlyErrors: logOnlyErrors => set({ logOnlyErrors }),
+      setLogCategoryFilter: logCategoryFilter => set({ logCategoryFilter }),
       setLogClearedSeq: logClearedSeq => set({ logClearedSeq }),
       setSettingsTab: settingsTab => set({ settingsTab }),
       setSelectedCookiePlatform: selectedCookiePlatform => set({ selectedCookiePlatform }),
@@ -247,11 +267,15 @@ export const useRecorderStore = create<RecorderStoreState>()(
       },
       refreshAssets: async overrideFilter => {
         const filter = overrideFilter ?? get().assetFilter
+        const seq = ++assetFetchSeq
         try {
           const res = await window.ipcRenderer.invoke(
             IPC_CHANNELS.tasks.recorder.listAssets,
             filter,
           )
+          if (seq < assetFetchSeq) {
+            return get().assets
+          }
           if (res.ok) {
             get().setAssets(res.assets, res.mediaBaseUrl, {
               tags: res.all_tags ?? [],
@@ -265,7 +289,8 @@ export const useRecorderStore = create<RecorderStoreState>()(
         return get().assets
       },
       pollOnce: async () => {
-        if (activeMutations > 0) return null
+        if (activeMutations > 0 || pollInFlight) return null
+        pollInFlight = true
         const capturedEpoch = mutationEpoch
         const seq = ++pollSeq
         try {
@@ -283,6 +308,8 @@ export const useRecorderStore = create<RecorderStoreState>()(
           return next
         } catch {
           return null
+        } finally {
+          pollInFlight = false
         }
       },
       ensureReady: async () => {
@@ -312,9 +339,10 @@ export const useRecorderStore = create<RecorderStoreState>()(
       acquirePolling: () => {
         subscribers += 1
         if (subscribers === 1) {
-          void get().pollOnce()
+          void runPollCycle(get)
+        } else if (pollTimer === null && !pollInFlight) {
+          scheduleNextPoll(get)
         }
-        ensureTimer(get)
       },
       releasePolling: () => {
         subscribers = Math.max(0, subscribers - 1)
@@ -334,6 +362,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
         collapsedDirs: state.collapsedDirs,
         playbackRate: state.playbackRate,
         logOnlyErrors: state.logOnlyErrors,
+        logCategoryFilter: state.logCategoryFilter,
         settingsTab: state.settingsTab,
         selectedCookiePlatform: state.selectedCookiePlatform,
         assetFilter: durableAssetFilter(state.assetFilter),

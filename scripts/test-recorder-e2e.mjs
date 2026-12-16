@@ -169,7 +169,10 @@ async function startFixtureServer() {
 
 async function startMockPushPlusServer() {
   mockPushPlusServer = http.createServer((req, res) => {
-    if (req.method !== 'POST' || !req.url?.startsWith('/send')) {
+    if (
+      req.method !== 'POST' ||
+      (!req.url?.startsWith('/send') && !req.url?.startsWith('/batchSend'))
+    ) {
       res.writeHead(404)
       res.end()
       return
@@ -179,7 +182,7 @@ async function startMockPushPlusServer() {
     req.once('end', () => {
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}')
-        mockPushPlusSent.push(parsed)
+        mockPushPlusSent.push({ path: req.url, ...parsed })
       } catch {}
       const payload = JSON.stringify({ code: 200, msg: 'ok', data: 'e2e-msg-id' })
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
@@ -333,42 +336,46 @@ try {
   })
 
   let activeAssetId = ''
-  await step('start live capture via UI and reject delete while busy (409)', async () => {
-    await page.getByTestId('recorder-add-input').fill(fixtureUrl)
-    await page.getByTestId('recorder-add-btn').click()
+  await step(
+    'auto monitoring starts live capture via UI and rejects delete while busy (409)',
+    async () => {
+      await page.getByTestId('recorder-add-input').fill(fixtureUrl)
+      await page.getByTestId('recorder-add-btn').click()
 
-    const startBtn = page.getByRole('button', { name: '立即录制' }).first()
-    await startBtn.waitFor({ state: 'visible' })
-    await startBtn.click()
+      await page.getByTestId('recorder-auto-monitor-badge').waitFor({ state: 'visible' })
 
-    await eventually(async () => {
-      const res = await fetch('http://127.0.0.1:5000/api/recorder/status')
-      const snap = await res.json()
-      const task = snap.tasks[0]
-      if (task?.state === 'recording' && task.bytes_written > 0 && task.active_asset_id) {
-        activeAssetId = task.active_asset_id
-        return true
-      }
-      return false
-    }, 'live recording failed to capture bytes')
+      await eventually(async () => {
+        const res = await fetch('http://127.0.0.1:5000/api/recorder/status')
+        const snap = await res.json()
+        const task = snap.tasks[0]
+        if (task?.state === 'recording' && task.bytes_written > 0 && task.active_asset_id) {
+          activeAssetId = task.active_asset_id
+          return true
+        }
+        return false
+      }, 'auto monitoring failed to start live recording and capture bytes')
 
-    const sidebarDot = page.locator('aside a[href="#/recorder"] [role="status"]')
-    await sidebarDot.waitFor({ state: 'visible' })
-    const dotClass = await sidebarDot.getAttribute('class')
-    assert.ok(
-      dotClass?.includes('bg-emerald-500'),
-      `Expected green recording indicator, got ${dotClass}`,
-    )
+      const sidebarDot = page.locator('aside a[href="#/recorder"] [role="status"]')
+      await sidebarDot.waitFor({ state: 'visible' })
+      await eventually(
+        async () => {
+          const dotClass = await sidebarDot.getAttribute('class')
+          return Boolean(dotClass?.includes('bg-emerald-500'))
+        },
+        'Expected green recording indicator in sidebar',
+        10000,
+      )
 
-    await page.screenshot({ path: path.join(reportDir, 'recorder-recording-1280.png') })
+      await page.screenshot({ path: path.join(reportDir, 'recorder-recording-1280.png') })
 
-    const delRes = await fetch('http://127.0.0.1:5000/api/recorder/assets/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: activeAssetId, mode: 'permanent' }),
-    })
-    assert.equal(delRes.status, 409)
-  })
+      const delRes = await fetch('http://127.0.0.1:5000/api/recorder/assets/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: activeAssetId, mode: 'permanent' }),
+      })
+      assert.equal(delRes.status, 409)
+    },
+  )
 
   let readyAsset
   await step(
@@ -637,6 +644,17 @@ try {
 
       const tokenInput = page.getByTestId('pushplus-token-input')
       await tokenInput.waitFor({ state: 'visible', timeout: 15000 })
+      assert.equal(
+        await page.getByTestId('pushplus-channel-wechat').getAttribute('aria-pressed'),
+        'true',
+      )
+      assert.equal(await page.getByTestId('pushplus-option-webhook').count(), 0)
+
+      await page.getByTestId('pushplus-channel-webhook').click()
+      const webhookOpt = page.getByTestId('pushplus-option-webhook')
+      await webhookOpt.waitFor({ state: 'visible' })
+      await webhookOpt.fill('e2e_bot')
+
       await tokenInput.fill('E2E_SECRET_PUSHPLUS_TOKEN_9999')
       await page.getByTestId('pushplus-save-btn').click()
 
@@ -644,23 +662,39 @@ try {
         const res = await fetch('http://127.0.0.1:5000/api/recorder/notify/config')
         const txt = await res.text()
         const json = JSON.parse(txt)
-        if (json.config?.token_configured) {
+        if (json.config?.token_configured && json.config?.channels?.includes('webhook')) {
           assert.equal(
             txt.includes('E2E_SECRET_PUSHPLUS_TOKEN_9999'),
             false,
             'GET notify/config must never expose plaintext token',
           )
+          assert.equal(
+            txt.includes('e2e_bot'),
+            false,
+            'GET notify/config must never expose plaintext channel_options secret',
+          )
           return json
         }
         return false
-      }, 'PushPlus token save did not persist masked config')
+      }, 'PushPlus token save did not persist masked multi-channel config')
       assert.equal(cfgRes.config.token_preview, 'E2E_****9999')
+      assert.deepEqual(cfgRes.config.channels, ['wechat', 'webhook'])
+      assert.equal(Object.keys(cfgRes.config.channel_options || {}).length, 0)
+      assert.equal(cfgRes.config.channel_options_configured?.webhook, true)
+      assert.ok(cfgRes.config.channel_options_preview?.webhook)
 
       await page.getByTestId('pushplus-test-btn').click()
       await page.getByTestId('pushplus-test-feedback').waitFor({ state: 'visible' })
       await eventually(
-        async () => mockPushPlusSent.some(item => String(item.title || '').includes('[测试]')),
-        'Mock PushPlus endpoint did not receive test push',
+        async () =>
+          mockPushPlusSent.some(
+            item =>
+              item.path === '/batchSend' &&
+              item.channel === 'wechat,webhook' &&
+              item.option === ',e2e_bot' &&
+              String(item.title || '').includes('[测试]'),
+          ),
+        'Mock PushPlus /batchSend endpoint did not receive multi-channel test push',
       )
       await assertNoHorizontalOverflow()
       await page.screenshot({ path: path.join(reportDir, 'recorder-notify-settings-1280.png') })
@@ -671,44 +705,39 @@ try {
         .click()
       await page.locator('[data-slot="sheet-overlay"]').waitFor({ state: 'detached' })
 
-      // Pause monitor_enabled on the existing recording room so only the notify-only room polls
       const initialSnap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
       const mainTaskId = initialSnap.tasks[0]?.id
       assert.ok(mainTaskId, 'Expected primary fixture room task')
-      await page.evaluate(
-        id =>
-          window.ipcRenderer.invoke('tasks:recorder:updateTask', id, { monitor_enabled: false }),
-        mainTaskId,
-      )
-
-      const addMonitorBtn = page.getByTestId('add-mode-monitor')
-      const addNotifyBtn = page.getByTestId('add-mode-notify')
-      await addMonitorBtn.click()
-      assert.equal(await addMonitorBtn.getAttribute('aria-pressed'), 'false')
-      assert.equal(await addNotifyBtn.getAttribute('aria-pressed'), 'true')
+      const mainModeSelect = page.getByTestId(`room-mode-select-${mainTaskId}`)
+      await mainModeSelect.waitFor({ state: 'visible' })
+      assert.match((await mainModeSelect.textContent()) ?? '', /已暂停/)
 
       const notifyOnlyUrl = `${fixtureUrl}?notify=1`
-      await page.getByTestId('recorder-add-input').fill(notifyOnlyUrl)
-      await page.getByTestId('recorder-add-btn').click()
+      const addedNotifyRes = await page.evaluate(
+        url =>
+          window.ipcRenderer.invoke('tasks:recorder:addTasks', [
+            { room_url: url, monitor_enabled: false, notify_enabled: true },
+          ]),
+        notifyOnlyUrl,
+      )
+      assert.equal(addedNotifyRes.added, 1)
+      const notifyTaskId = addedNotifyRes.data.tasks.find(t => t.room_url === notifyOnlyUrl)?.id
+      assert.ok(notifyTaskId, 'Notify-only room was not added')
 
-      const notifyTaskId = await eventually(async () => {
-        const snap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
-        return snap.tasks.find(t => t.room_url === notifyOnlyUrl)?.id ?? false
-      }, 'Notify-only room was not added')
-
-      // Restore add mode toggles and start global monitor
-      await addMonitorBtn.click()
-      await addNotifyBtn.click()
-      await page.getByTestId('recorder-monitor-toggle').click()
+      const notifyModeSelect = page.getByTestId(`room-mode-select-${notifyTaskId}`)
+      await notifyModeSelect.waitFor({ state: 'visible' })
+      assert.match((await notifyModeSelect.textContent()) ?? '', /仅通知/)
+      await page.getByTestId('recorder-auto-monitor-badge').waitFor({ state: 'visible' })
 
       await eventually(
         async () =>
           mockPushPlusSent.some(
             item =>
+              item.path === '/batchSend' &&
               !String(item.title || '').includes('[测试]') &&
               String(item.title || '').includes('开播'),
           ),
-        'Notify-only room did not emit live_start PushPlus message',
+        'Notify-only room did not auto-monitor and emit live_start PushPlus message',
       )
 
       const duringMonitorSnap = await (
@@ -720,16 +749,67 @@ try {
         'Notify-only room must NOT start FFmpeg recording',
       )
 
-      await page.getByTestId('recorder-monitor-toggle').click()
+      // Switch notify-only room to paused via single 4-way mode selector
+      await notifyModeSelect.click()
+      await page.getByRole('option', { name: /已暂停/ }).click()
+      await eventually(async () => {
+        const snap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+        return snap.monitor_running === false
+      }, 'Auto monitor should stop when all rooms are paused')
+
       await page.evaluate(
-        ([nId, mId]) =>
-          Promise.all([
-            window.ipcRenderer.invoke('tasks:recorder:deleteTask', nId),
-            window.ipcRenderer.invoke('tasks:recorder:updateTask', mId, { monitor_enabled: true }),
-          ]),
-        [notifyTaskId, mainTaskId],
+        nId => window.ipcRenderer.invoke('tasks:recorder:deleteTask', nId),
+        notifyTaskId,
       )
-      await page.evaluate(() => window.ipcRenderer.invoke('tasks:recorder:setMonitor', false))
+    },
+  )
+
+  await step(
+    'switching actively recording room mode to paused stops capture immediately',
+    async () => {
+      const initialSnap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+      const mainTaskId = initialSnap.tasks[0]?.id
+      assert.ok(mainTaskId, 'Expected primary fixture room task')
+      const beforeAssets = await (await fetch('http://127.0.0.1:5000/api/recorder/assets')).json()
+      const beforeAssetIds = new Set(beforeAssets.assets.map(a => a.id))
+
+      const modeSelect = page.getByTestId(`room-mode-select-${mainTaskId}`)
+      await modeSelect.click()
+      await page.getByRole('option', { name: /^自动录制/ }).click()
+
+      await eventually(async () => {
+        const snap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+        return (
+          snap.active_recordings === 1 &&
+          snap.tasks[0]?.state === 'recording' &&
+          snap.tasks[0]?.bytes_written > 1024
+        )
+      }, 'Expected primary room to begin recording after switching to auto record')
+
+      await modeSelect.click()
+      await page.getByRole('option', { name: /^已暂停/ }).click()
+
+      await eventually(async () => {
+        const snap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+        return (
+          snap.active_recordings === 0 &&
+          snap.tasks[0]?.state === 'idle' &&
+          snap.tasks[0]?.monitor_enabled === false
+        )
+      }, 'Switching actively recording room mode to paused did not stop capture immediately')
+
+      const settledAsset = await eventually(async () => {
+        const assetsBody = await (await fetch('http://127.0.0.1:5000/api/recorder/assets')).json()
+        if (assetsBody.assets.some(a => a.status === 'processing' || a.status === 'writing')) {
+          return false
+        }
+        return (
+          assetsBody.assets.find(
+            a => !beforeAssetIds.has(a.id) && a.status === 'ready' && a.container === 'mp4',
+          ) || false
+        )
+      }, 'Post-pause MP4 remux did not produce a ready asset')
+      await verifyPlayableWithFfmpeg(settledAsset.file_path)
     },
   )
 

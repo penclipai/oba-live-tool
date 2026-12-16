@@ -1,4 +1,4 @@
-import { ChevronDown, HardDrive, Loader2, Play, Settings, Square, Trash2 } from 'lucide-react'
+import { ChevronDown, HardDrive, Settings, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type {
   RecorderAddTaskInput,
@@ -15,14 +15,23 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { type RecorderMainTab, useRecorderStore } from '@/hooks/useRecorderStore'
+import {
+  type RecorderLogCategoryFilter,
+  type RecorderMainTab,
+  useRecorderStore,
+} from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { AssetInspectorSheet } from './AssetInspectorSheet'
 import { AssetLibrary } from './AssetLibrary'
 import { MonitorPanel } from './MonitorPanel'
 import { RoomInspectorSheet } from './RoomInspectorSheet'
-import { deriveRecorderSummary } from './recorderModel'
+import {
+  deriveMonitorHealth,
+  deriveRecorderSummary,
+  type RoomMode,
+  roomModeToFlags,
+} from './recorderModel'
 import { SettingsSheet } from './SettingsSheet'
 
 function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
@@ -30,19 +39,30 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
   const setExpanded = useRecorderStore(state => state.setLogExpanded)
   const onlyErrors = useRecorderStore(state => state.logOnlyErrors)
   const setOnlyErrors = useRecorderStore(state => state.setLogOnlyErrors)
+  const categoryFilter = useRecorderStore(state => state.logCategoryFilter)
+  const setCategoryFilter = useRecorderStore(state => state.setLogCategoryFilter)
   const clearedSeq = useRecorderStore(state => state.logClearedSeq)
   const setClearedSeq = useRecorderStore(state => state.setLogClearedSeq)
   const scrollAreaRef = useRef<HTMLDivElement>(null)
   const onlyErrorsId = useId()
 
   const activeLogs = useMemo(() => logs.filter(entry => entry.seq > clearedSeq), [logs, clearedSeq])
-  const visibleLogs = useMemo(
-    () =>
-      onlyErrors
-        ? activeLogs.filter(entry => ['error', 'fatal', 'warn'].includes(entry.level))
-        : activeLogs,
-    [activeLogs, onlyErrors],
+  const notifyCount = useMemo(
+    () => activeLogs.filter(entry => entry.category === 'notify').length,
+    [activeLogs],
   )
+  const visibleLogs = useMemo(() => {
+    let list = activeLogs
+    if (categoryFilter === 'notify') {
+      list = list.filter(entry => entry.category === 'notify')
+    } else if (categoryFilter === 'recorder') {
+      list = list.filter(entry => entry.category !== 'notify')
+    }
+    if (onlyErrors) {
+      list = list.filter(entry => ['error', 'fatal', 'warn'].includes(entry.level))
+    }
+    return list
+  }, [activeLogs, categoryFilter, onlyErrors])
   const errorCount = activeLogs.filter(entry => ['error', 'fatal'].includes(entry.level)).length
   const latest = activeLogs.at(-1)
 
@@ -53,6 +73,12 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
     )
     if (viewport) viewport.scrollTop = viewport.scrollHeight
   }, [expanded, visibleLogs])
+
+  const categoryButtons: Array<{ key: RecorderLogCategoryFilter; label: string }> = [
+    { key: 'all', label: '全部' },
+    { key: 'recorder', label: '录制' },
+    { key: 'notify', label: notifyCount > 0 ? `推送 ${notifyCount}` : '推送' },
+  ]
 
   return (
     <Collapsible open={expanded} onOpenChange={setExpanded}>
@@ -83,16 +109,44 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
               latest && ['error', 'fatal'].includes(latest.level) && 'text-destructive',
             )}
           >
-            {latest ? latest.message : '等待添加房间或开始监控'}
+            {latest ? (
+              <>
+                {latest.category === 'notify' && (
+                  <span className="mr-1.5 rounded bg-sky-500/15 px-1 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                    推送
+                  </span>
+                )}
+                {latest.message}
+              </>
+            ) : (
+              '等待添加房间或开始监控'
+            )}
           </span>
         </div>
 
         <CollapsibleContent className="border-t bg-muted/20">
-          <div className="flex items-center justify-between border-b px-3 py-2">
-            <label htmlFor={onlyErrorsId} className="flex items-center gap-2 text-xs">
-              <Switch id={onlyErrorsId} checked={onlyErrors} onCheckedChange={setOnlyErrors} />
-              只看错误
-            </label>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1">
+                {categoryButtons.map(btn => (
+                  <Button
+                    key={btn.key}
+                    variant={categoryFilter === btn.key ? 'secondary' : 'ghost'}
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    aria-pressed={categoryFilter === btn.key}
+                    data-testid={`recorder-log-filter-${btn.key}`}
+                    onClick={() => setCategoryFilter(btn.key)}
+                  >
+                    {btn.label}
+                  </Button>
+                ))}
+              </div>
+              <label htmlFor={onlyErrorsId} className="flex items-center gap-2 text-xs">
+                <Switch id={onlyErrorsId} checked={onlyErrors} onCheckedChange={setOnlyErrors} />
+                只看错误
+              </label>
+            </div>
             <Button
               variant="ghost"
               size="sm"
@@ -106,7 +160,7 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
           </div>
           <ScrollArea ref={scrollAreaRef} className="h-40 px-3 py-2">
             {visibleLogs.length === 0 ? (
-              <div className="py-6 text-center text-xs text-muted-foreground">暂无录制日志</div>
+              <div className="py-6 text-center text-xs text-muted-foreground">暂无匹配日志</div>
             ) : (
               <div className="space-y-1 font-mono text-xs">
                 {visibleLogs.map(entry => (
@@ -120,7 +174,13 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
                           : 'text-muted-foreground'
                     }
                   >
-                    [{new Date(entry.time * 1000).toLocaleTimeString()}] {entry.message}
+                    [{new Date(entry.time * 1000).toLocaleTimeString()}]{' '}
+                    {entry.category === 'notify' && (
+                      <span className="mr-1 rounded bg-sky-500/15 px-1 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                        [推送]
+                      </span>
+                    )}
+                    {entry.message}
                   </div>
                 ))}
               </div>
@@ -157,9 +217,10 @@ export default function Recorder() {
   const setActiveTab = useRecorderStore(state => state.setActiveTab)
   const setSettingsTab = useRecorderStore(state => state.setSettingsTab)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [busyRoomIds, setBusyRoomIds] = useState<Record<string, boolean>>({})
+  const busyRoomIdsRef = useRef<Record<string, boolean>>({})
   const [inspectedRoomId, setInspectedRoomId] = useState<string | null>(null)
   const [inspectedAssetId, setInspectedAssetId] = useState<string | null>(null)
-  const [togglingMonitor, setTogglingMonitor] = useState(false)
 
   useEffect(() => {
     acquirePolling()
@@ -170,7 +231,11 @@ export default function Recorder() {
   const data = status?.data ?? null
   const isUnsupported = status?.supported === false
   const summary = useMemo(() => deriveRecorderSummary(status), [status])
-  const monitorRunning = Boolean(data?.monitor_running)
+  const activeWatchCount = useMemo(
+    () => (data?.tasks ?? []).filter(t => t.monitor_enabled || t.notify_enabled).length,
+    [data?.tasks],
+  )
+  const monitorHealth = useMemo(() => deriveMonitorHealth(data), [data])
 
   const inspectedRoom = useMemo(
     () => (inspectedRoomId ? (data?.tasks.find(t => t.id === inspectedRoomId) ?? null) : null),
@@ -199,51 +264,69 @@ export default function Recorder() {
     void ensureReady()
   }, [ensureReady])
 
-  const handleToggleGlobalMonitor = async () => {
-    setTogglingMonitor(true)
-    try {
-      const res = await runMutation(() =>
-        window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.setMonitor, !monitorRunning),
-      )
-      if (res && !res.serviceRunning && res.error) toast.error(res.error)
-    } finally {
-      setTogglingMonitor(false)
-    }
-  }
-
-  const handleAddTasks = async (items: RecorderAddTaskInput[]) => {
+  const handleAddTasks = async (
+    items: RecorderAddTaskInput[],
+  ): Promise<{ ok: boolean; added: number; skipped: number; error?: string }> => {
     const res = await runMutation(() =>
       window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.addTasks, items),
     )
-    if (!res) return
-    if (!res.serviceRunning && res.error) {
-      toast.error(res.error)
-      return
+    if (!res) {
+      toast.error('添加录制房间失败')
+      return { ok: false, added: 0, skipped: items.length, error: '请求失败' }
     }
-    if (res.added > 0) {
+    if (res.ok === false || !res.serviceRunning || res.error) {
+      const errMsg = res.error || '添加录制房间失败'
+      toast.error(errMsg)
+      return { ok: false, added: 0, skipped: res.skipped ?? items.length, error: errMsg }
+    }
+    if (res.added > 0 && res.skipped > 0) {
+      toast.success(`已添加 ${res.added} 个录制房间，跳过 ${res.skipped} 个重复或无效链接`)
+    } else if (res.added > 0) {
       toast.success(`已添加 ${res.added} 个录制房间`)
     } else if (res.skipped > 0) {
       toast.error('房间已存在或链接格式不受支持')
     }
+    return { ok: true, added: res.added, skipped: res.skipped }
   }
 
-  const handleToggleRoomMonitor = async (task: RecorderRoomTask, enabled: boolean) => {
-    await runMutation(() =>
-      window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateTask, task.id, {
-        monitor_enabled: enabled,
-      }),
-    )
-  }
-
-  const handleToggleRoomNotify = async (task: RecorderRoomTask, enabled: boolean) => {
-    const res = await runMutation(() =>
-      window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateTask, task.id, {
-        notify_enabled: enabled,
-      }),
-    )
-    if (res?.serviceRunning) {
-      toast.success(enabled ? '已开启该房间的开播推送' : '已关闭该房间的开播推送')
+  const runRoomAction = useCallback(async (taskId: string, fn: () => Promise<void>) => {
+    if (busyRoomIdsRef.current[taskId]) return
+    busyRoomIdsRef.current[taskId] = true
+    setBusyRoomIds(prev => ({ ...prev, [taskId]: true }))
+    try {
+      await fn()
+    } finally {
+      delete busyRoomIdsRef.current[taskId]
+      setBusyRoomIds(prev => {
+        const next = { ...prev }
+        delete next[taskId]
+        return next
+      })
     }
+  }, [])
+
+  const handleChangeRoomMode = async (task: RecorderRoomTask, mode: RoomMode) => {
+    await runRoomAction(task.id, async () => {
+      const patch = roomModeToFlags(mode)
+      const wasRecording =
+        task.state === 'recording' || task.state === 'starting' || task.state === 'stopping'
+      const res = await runMutation(() =>
+        window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateTask, task.id, patch),
+      )
+      if (!res || res.ok === false || res.error) {
+        toast.error(res?.error || '切换运行模式失败')
+        return
+      }
+      if (res.warning) {
+        toast.error(res.warning)
+        return
+      }
+      if (!patch.monitor_enabled && wasRecording) {
+        toast.success(
+          mode === 'paused' ? '已暂停该房间并安全停止当前录制' : '已切换为仅通知并安全停止当前录制',
+        )
+      }
+    })
   }
 
   const handleOpenNotifySettings = useCallback(() => {
@@ -252,32 +335,78 @@ export default function Recorder() {
   }, [setSettingsTab])
 
   const handleControlTask = async (task: RecorderRoomTask, action: 'start' | 'stop') => {
-    const res = await runMutation(() =>
-      window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.controlTask, task.id, action),
-    )
-    if (res?.error) toast.error(res.error)
+    await runRoomAction(task.id, async () => {
+      const res = await runMutation(() =>
+        window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.controlTask, task.id, action),
+      )
+      if (!res || res.ok === false || res.error) {
+        toast.error(res?.error || '控制录制任务失败')
+        return
+      }
+      if (res.warning) {
+        toast.error(res.warning)
+        return
+      }
+      if (action === 'start' && res.actionStatus) {
+        if (res.actionStatus === 'started') {
+          toast.success(res.actionMessage || '已开始录制')
+        } else {
+          toast.error(res.actionMessage || '当前无法启动录制')
+        }
+      }
+    })
   }
 
   const handleDeleteTask = async (task: RecorderRoomTask) => {
-    await runMutation(() =>
-      window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.deleteTask, task.id),
-    )
-    toast.success('已移除录制房间')
+    await runRoomAction(task.id, async () => {
+      const res = await runMutation(() =>
+        window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.deleteTask, task.id),
+      )
+      if (!res || res.ok === false || res.error) {
+        toast.error(res?.error || '移除房间失败')
+        return
+      }
+      toast.success('已移除录制房间')
+    })
   }
 
   const handleSaveRoomOverrides = async (id: string, patch: RecorderUpdateTaskInput) => {
-    const res = await runMutation(() =>
-      window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateTask, id, patch),
-    )
-    if (res?.serviceRunning) {
+    await runRoomAction(id, async () => {
+      const res = await runMutation(() =>
+        window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateTask, id, patch),
+      )
+      if (!res || res.ok === false || !res.serviceRunning || res.error) {
+        toast.error(res?.error || '更新房间配置失败')
+        return
+      }
+      if (res.warning) {
+        toast.error(res.warning)
+        return
+      }
       toast.success('房间配置已更新')
       setInspectedRoomId(null)
-    }
+    })
   }
 
-  const handleStopAll = async () => {
-    await runMutation(() => window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.stopAll))
-    toast.success('已请求停止所有录制任务')
+  const handleStopAll = async (pauseMonitors: boolean) => {
+    const res = await runMutation(() =>
+      window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.stopAll, { pauseMonitors }),
+    )
+    const remaining = res?.data?.active_recordings ?? 0
+    if (!res || res.ok === false || res.error || remaining > 0) {
+      toast.error(res?.error || `仍有 ${remaining} 个录制任务未停止`)
+      return
+    }
+    if (res.warning) {
+      toast.error(res.warning)
+      return
+    }
+    const stillWatching = res.autoRecordRemaining ?? 0
+    if (!pauseMonitors && stillWatching > 0) {
+      toast.success(`已停止当前录制，另有 ${stillWatching} 个房间保持自动录制`)
+      return
+    }
+    toast.success(pauseMonitors ? '已停止全部录制并暂停所有自动录制' : '已停止所有当前录制任务')
   }
 
   return (
@@ -304,30 +433,56 @@ export default function Recorder() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {status?.stale && (
+            <Badge
+              variant="outline"
+              className="h-8 gap-1.5 border-amber-500/40 bg-amber-500/10 px-2.5 text-xs font-normal text-amber-700 dark:text-amber-300"
+              data-testid="recorder-stale-badge"
+            >
+              连接波动 · 显示上次状态
+            </Badge>
+          )}
+
           <Badge
-            variant={summary.diskLow ? 'destructive' : 'outline'}
+            variant={summary.diskLow || summary.diskUnavailable ? 'destructive' : 'outline'}
             className="h-8 gap-1.5 px-2.5 font-mono text-xs tabular-nums"
             data-testid="recorder-disk-badge"
+            title={summary.diskError || undefined}
           >
             <HardDrive className="h-3.5 w-3.5" />
-            {summary.diskLow ? `空间不足 · ${summary.freeLabel}` : summary.freeLabel}
+            {summary.diskUnavailable
+              ? summary.freeLabel
+              : summary.diskLow
+                ? `空间不足 · ${summary.freeLabel}`
+                : summary.freeLabel}
           </Badge>
 
-          <Button
-            variant={monitorRunning ? 'secondary' : 'default'}
-            disabled={isUnsupported || togglingMonitor}
-            onClick={() => void handleToggleGlobalMonitor()}
-            data-testid="recorder-monitor-toggle"
-          >
-            {togglingMonitor ? (
-              <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-            ) : monitorRunning ? (
-              <Square className="mr-1.5 h-4 w-4" />
-            ) : (
-              <Play className="mr-1.5 h-4 w-4" />
-            )}
-            {monitorRunning ? '停止监控' : '开始监控'}
-          </Button>
+          {activeWatchCount > 0 && (
+            <Badge
+              variant={monitorHealth.status === 'error' ? 'destructive' : 'outline'}
+              className={cn(
+                'h-8 gap-1.5 px-2.5 text-xs font-normal',
+                monitorHealth.status === 'delayed' &&
+                  'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+              )}
+              title={monitorHealth.detail || undefined}
+              data-testid="recorder-auto-monitor-badge"
+            >
+              <span
+                className={cn(
+                  'h-2 w-2 rounded-full',
+                  monitorHealth.status === 'healthy'
+                    ? 'bg-emerald-500 animate-pulse'
+                    : monitorHealth.status === 'starting'
+                      ? 'bg-sky-500 animate-pulse'
+                      : monitorHealth.status === 'delayed'
+                        ? 'bg-amber-500'
+                        : 'bg-muted-foreground/50',
+                )}
+              />
+              {monitorHealth.label}
+            </Badge>
+          )}
 
           <Button
             variant="outline"
@@ -338,12 +493,17 @@ export default function Recorder() {
           >
             <Settings className="mr-1.5 h-4 w-4" />
             录制设置
-            {data?.notify?.circuit_open && (
+            {data?.notify?.circuit_open ? (
               <span
                 className="ml-1.5 h-2 w-2 rounded-full bg-destructive"
                 title="PushPlus 自动推送当前处于熔断保护状态"
               />
-            )}
+            ) : (data?.notify?.recent_failed_count ?? 0) > 0 ? (
+              <span
+                className="ml-1.5 h-2 w-2 rounded-full bg-amber-500"
+                title="最近存在 PushPlus 推送失败记录，点击查看详情"
+              />
+            ) : null}
           </Button>
         </div>
       </div>
@@ -362,13 +522,13 @@ export default function Recorder() {
             <MonitorPanel
               tasks={data?.tasks ?? []}
               defaultQuality={data?.settings.quality ?? 'OD'}
+              defaultFormat={data?.settings.format ?? 'ts'}
               diskLow={summary.diskLow}
               disabled={isUnsupported}
-              monitorRunning={monitorRunning}
+              busyRoomIds={busyRoomIds}
               notifySummary={data?.notify ?? null}
               onAddTasks={handleAddTasks}
-              onToggleMonitor={handleToggleRoomMonitor}
-              onToggleNotify={handleToggleRoomNotify}
+              onChangeRoomMode={handleChangeRoomMode}
               onControlTask={handleControlTask}
               onDeleteTask={handleDeleteTask}
               onInspectTask={task => setInspectedRoomId(task.id)}
@@ -402,6 +562,7 @@ export default function Recorder() {
         task={inspectedRoom}
         assets={assets}
         logs={data?.logs ?? []}
+        savingDisabled={Boolean(inspectedRoom && busyRoomIds[inspectedRoom.id])}
         onOpenChange={open => {
           if (!open) setInspectedRoomId(null)
         }}

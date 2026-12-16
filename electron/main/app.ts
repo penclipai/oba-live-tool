@@ -7,6 +7,7 @@ import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { emitter } from './event/eventBus'
 import { updateManager } from './managers/UpdateManager'
 import { providerService } from './services/ProviderService'
+import { videoRecorderService } from './services/VideoRecorderService'
 import { videoRelayService } from './services/VideoRelayService'
 import windowManager from './windowManager'
 import './ipc'
@@ -141,6 +142,9 @@ app
   .then(logStartupInfo)
   .then(() => providerService.initialize())
   .then(createWindow)
+  .then(() => {
+    void videoRecorderService.autoStartIfConfigured()
+  })
 
 app.on('window-all-closed', async () => {
   win = null

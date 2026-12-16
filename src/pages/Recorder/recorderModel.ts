@@ -7,6 +7,7 @@ import type {
   RecorderRoomState,
   RecorderRoomTask,
   RecorderServiceStatus,
+  RecorderSnapshot,
 } from 'shared/electron-api'
 import { detectRelayPlatform } from '../Relay/platformMatcher'
 
@@ -101,8 +102,123 @@ export function parseBatchRoomLines(
   return { valid, invalid }
 }
 
+export interface MonitorHealthInfo {
+  status: 'stopped' | 'error' | 'delayed' | 'starting' | 'healthy'
+  label: string
+  detail: string
+}
+
+export function deriveMonitorHealth(
+  data: RecorderSnapshot | null,
+  nowSec = Date.now() / 1000,
+): MonitorHealthInfo {
+  if (!data) {
+    return { status: 'stopped', label: '巡检未就绪', detail: '后台录制服务尚未返回状态' }
+  }
+  const watched = data.tasks.filter(t => t.monitor_enabled || t.notify_enabled)
+  if (watched.length === 0) {
+    return { status: 'stopped', label: '暂无启用巡检', detail: '' }
+  }
+  if (data.monitor_error) {
+    return {
+      status: 'error',
+      label: `巡检异常 · ${watched.length}`,
+      detail: data.monitor_error,
+    }
+  }
+  if (!data.monitor_running) {
+    return {
+      status: 'stopped',
+      label: `巡检未运行 · ${watched.length}`,
+      detail: '已启用监控房间但后台巡检未启动',
+    }
+  }
+  const pollInterval = Math.max(10, data.settings?.poll_interval_sec ?? 60)
+  const staleThreshold = Math.max(pollInterval * 2 + 15, 45)
+  const heartbeat = data.monitor_heartbeat_at ?? 0
+  const hasStalledProbe = watched.some(
+    t =>
+      t.last_checked_at != null &&
+      nowSec - t.last_checked_at > staleThreshold &&
+      (t.last_check_completed_at == null || t.last_check_completed_at < t.last_checked_at),
+  )
+  if ((heartbeat > 0 && nowSec - heartbeat > staleThreshold) || hasStalledProbe) {
+    const lag =
+      heartbeat > 0
+        ? Math.round(nowSec - heartbeat)
+        : Math.max(
+            0,
+            Math.round(
+              Math.max(
+                ...watched.map(t => (t.last_checked_at != null ? nowSec - t.last_checked_at : 0)),
+              ),
+            ),
+          )
+    return {
+      status: 'delayed',
+      label: `巡检延迟 · ${watched.length}`,
+      detail: `最近巡检响应距今 ${lag} 秒，超出常规周期`,
+    }
+  }
+  const uncheckedCount = watched.filter(t =>
+    t.last_check_completed_at !== undefined
+      ? t.last_check_completed_at == null
+      : t.last_checked_at == null,
+  ).length
+  if (uncheckedCount > 0) {
+    return {
+      status: 'starting',
+      label: `自动巡检 · ${watched.length}（${uncheckedCount} 待首检）`,
+      detail: `仍有 ${uncheckedCount} 个房间等待首次巡检结果`,
+    }
+  }
+  return {
+    status: 'healthy',
+    label: `自动巡检 · ${watched.length}`,
+    detail: heartbeat > 0 ? `最近心跳：${new Date(heartbeat * 1000).toLocaleTimeString()}` : '',
+  }
+}
+
 export function roomDisplayName(task: RecorderRoomTask): string {
   return task.custom_name || task.anchor_name || task.platform || task.room_url
+}
+
+export type RoomMode = 'record' | 'record_notify' | 'notify' | 'paused'
+
+export const ROOM_MODE_OPTIONS: ReadonlyArray<{
+  value: RoomMode
+  label: string
+  description: string
+}> = [
+  { value: 'record', label: '自动录制', description: '开播自动录制，不推通知' },
+  { value: 'record_notify', label: '录制 + 通知', description: '开播自动录制并推 PushPlus' },
+  { value: 'notify', label: '仅通知', description: '只检测开播并推送，不录制' },
+  { value: 'paused', label: '已暂停', description: '暂停巡检、录制与通知' },
+]
+
+export function deriveRoomMode(
+  task: Pick<RecorderRoomTask, 'monitor_enabled' | 'notify_enabled'>,
+): RoomMode {
+  if (task.monitor_enabled && task.notify_enabled) return 'record_notify'
+  if (task.monitor_enabled) return 'record'
+  if (task.notify_enabled) return 'notify'
+  return 'paused'
+}
+
+export function roomModeToFlags(mode: RoomMode): {
+  monitor_enabled: boolean
+  notify_enabled: boolean
+} {
+  switch (mode) {
+    case 'record':
+      return { monitor_enabled: true, notify_enabled: false }
+    case 'record_notify':
+      return { monitor_enabled: true, notify_enabled: true }
+    case 'notify':
+      return { monitor_enabled: false, notify_enabled: true }
+    default:
+      return { monitor_enabled: false, notify_enabled: false }
+  }
 }
 
 export function roomStateLabel(state: RecorderRoomState): string {
@@ -122,6 +238,24 @@ export function roomStateLabel(state: RecorderRoomState): string {
   }
 }
 
+export function roomWriteHealthLabel(
+  task: Pick<RecorderRoomTask, 'state' | 'write_health'>,
+): string {
+  if (task.state === 'recording') {
+    if (task.write_health === 'stalled') return '写入停滞'
+    if (task.write_health === 'connecting') return '正在连接'
+    return '录制中'
+  }
+  return roomStateLabel(task.state)
+}
+
+export function isHevcCodec(codec?: string | null): boolean {
+  const normalized = (codec ?? '').trim().toLowerCase()
+  return (
+    normalized === 'h265' || normalized === 'hevc' || normalized === 'hev1' || normalized === 'hvc1'
+  )
+}
+
 export interface RecorderSummary {
   recordingCount: number
   monitoringCount: number
@@ -129,6 +263,8 @@ export interface RecorderSummary {
   errorCount: number
   postProcessCount: number
   diskLow: boolean
+  diskUnavailable: boolean
+  diskError: string
   freeBytes: number
   freeLabel: string
 }
@@ -142,16 +278,18 @@ export function deriveRecorderSummary(status: RecorderServiceStatus | null): Rec
   for (const task of tasks) {
     if (task.state === 'recording' || task.state === 'starting' || task.state === 'stopping') {
       recordingCount += 1
-    } else if (task.state === 'monitoring') {
-      monitoringCount += 1
     } else if (task.state === 'error') {
       errorCount += 1
+    } else if (task.state === 'monitoring' || task.monitor_enabled || task.notify_enabled) {
+      monitoringCount += 1
     } else {
       pausedCount += 1
     }
   }
   const disk = status?.data?.disk
   const freeBytes = disk?.free_bytes ?? 0
+  const diskUnavailable = disk?.disk_state === 'unavailable'
+  const diskError = disk?.disk_error ?? ''
   return {
     recordingCount,
     monitoringCount,
@@ -159,8 +297,14 @@ export function deriveRecorderSummary(status: RecorderServiceStatus | null): Rec
     errorCount,
     postProcessCount: status?.data?.active_post_processes ?? 0,
     diskLow: Boolean(disk?.disk_low),
+    diskUnavailable,
+    diskError,
     freeBytes,
-    freeLabel: disk ? `剩余 ${formatBytes(freeBytes)}` : '待检测磁盘',
+    freeLabel: diskUnavailable
+      ? '磁盘不可用'
+      : disk
+        ? `剩余 ${formatBytes(freeBytes)}`
+        : '待检测磁盘',
   }
 }
 

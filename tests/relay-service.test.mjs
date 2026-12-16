@@ -422,6 +422,31 @@ test('setPort validates bounds, stops only owned child, and persists config', as
   assert.ok(urls.some(u => u.startsWith('http://127.0.0.1:5055/')))
 })
 
+test('setPort refuses port switch when recordings or post-processes are active without killing child', async () => {
+  const activePayload = payload()
+  activePayload.active_recordings = 1
+  const h = harness({
+    fetchImpl: async () => response(activePayload),
+  })
+  const owned = new EventEmitter()
+  Object.assign(owned, { exitCode: null, signalCode: null, killed: false, pid: 991 })
+  h.children.push(owned)
+  const service = new h.Service()
+  service.child = owned
+
+  const blockedRec = await service.setPort(5066)
+  assert.equal(blockedRec.errorCode, 'operation')
+  assert.match(blockedRec.error ?? '', /录制或转码任务正在进行/)
+  assert.equal(service.child, owned)
+  assert.equal(owned.killed, false)
+
+  activePayload.active_recordings = 0
+  activePayload.active_post_processes = 2
+  const blockedPost = await service.setPort(5066)
+  assert.equal(blockedPost.errorCode, 'operation')
+  assert.equal(service.child, owned)
+})
+
 test('preview checks service identity and maps frame response', async () => {
   const h = harness({
     fetchImpl: async url => {
@@ -442,4 +467,138 @@ test('preview checks service identity and maps frame response', async () => {
   assert.equal(result.imageDataUrl, 'data:image/jpeg;base64,TEST')
   assert.equal(result.width, 480)
   assert.equal(result.hasAudio, true)
+})
+
+test('setPort is fail-closed on status timeout and aborts on 409 require_idle without killing child', async () => {
+  const hTimeout = harness({
+    fetchImpl: async () => {
+      throw new DOMException('aborted', 'AbortError')
+    },
+  })
+  const owned1 = new EventEmitter()
+  Object.assign(owned1, { exitCode: null, signalCode: null, killed: false, pid: 701 })
+  hTimeout.children.push(owned1)
+  const svc1 = new hTimeout.Service()
+  svc1.child = owned1
+  const res1 = await svc1.setPort(5077)
+  assert.equal(svc1.child, owned1)
+  assert.equal(owned1.killed, false)
+  assert.equal(svc1.getPort(), 5000)
+  assert.match(res1.error ?? '', /无法确认后台服务当前状态/)
+
+  const shutdownBodies = []
+  const hBusy409 = harness({
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/status')) {
+        return response({ ...payload(), pid: 702 })
+      }
+      if (url.endsWith('/api/shutdown')) {
+        shutdownBodies.push(JSON.parse(options.body || '{}'))
+        return response({ ok: false, error: '当前有录制或后处理任务正在进行' }, false, 409)
+      }
+      return response()
+    },
+  })
+  const owned2 = new EventEmitter()
+  Object.assign(owned2, { exitCode: null, signalCode: null, killed: false, pid: 702 })
+  hBusy409.children.push(owned2)
+  const svc2 = new hBusy409.Service()
+  svc2.child = owned2
+  const res2 = await svc2.setPort(5088)
+  assert.equal(shutdownBodies.length, 1)
+  assert.equal(shutdownBodies[0].require_idle, true)
+  assert.equal(owned2.killed, false)
+  assert.equal(svc2.getPort(), 5000)
+  assert.match(res2.error ?? '', /录制或后处理任务正在进行|HTTP 409/)
+})
+
+test('setPort restores monitor heartbeat after sidecar restart and reports pending failure banner when heartbeat stays down', async () => {
+  const jsonResp = body => ({
+    ok: true,
+    status: 200,
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  })
+  let phase = 'before-switch'
+  let port = 5000
+  const hOk = harness({
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/shutdown')) {
+        const owned = hOk.children.at(-1)
+        if (owned) {
+          owned.exitCode = 0
+          owned.emit('exit')
+        }
+        phase = 'restarted'
+        return jsonResp({ ok: true })
+      }
+      if (url.endsWith('/api/status')) {
+        if (phase === 'restarted' && url.includes(':5091/')) {
+          return jsonResp({
+            ...payload(),
+            settings: { ...payload().settings, port: 5091 },
+            pid: 801,
+          })
+        }
+        return jsonResp({
+          ...payload(),
+          settings: { ...payload().settings, port },
+          pid: 800,
+          monitor_running: true,
+          watched_rooms: 1,
+        })
+      }
+      if (url.endsWith('/api/recorder/status')) {
+        return jsonResp({ monitor_running: true, monitor_heartbeat_at: 12345 })
+      }
+      if (url.endsWith('/api/settings')) {
+        port = JSON.parse(options.body || '{}').port ?? port
+      }
+      return jsonResp(payload())
+    },
+  })
+  const svcOk = new hOk.Service()
+  const ownedOk = new EventEmitter()
+  Object.assign(ownedOk, { exitCode: null, signalCode: null, killed: false, pid: 800 })
+  hOk.children.push(ownedOk)
+  svcOk.child = ownedOk
+  const okRes = await svcOk.setPort(5091)
+  assert.equal(okRes.port, 5091)
+  assert.equal(okRes.monitorRestored, true)
+  assert.equal(okRes.monitorRestorePending, false)
+
+  const hPending = harness({
+    fetchImpl: async url => {
+      if (url.endsWith('/api/shutdown')) {
+        const owned = hPending.children.at(-1)
+        if (owned) {
+          owned.exitCode = 0
+          owned.emit('exit')
+        }
+        return jsonResp({ ok: true })
+      }
+      if (url.includes(':5092/') && url.endsWith('/api/recorder/status')) {
+        return jsonResp({ monitor_running: false, monitor_heartbeat_at: 0 })
+      }
+      if (url.includes(':5092/') && url.endsWith('/api/status')) {
+        return jsonResp({ ...payload(), settings: { ...payload().settings, port: 5092 }, pid: 803 })
+      }
+      return jsonResp({
+        ...payload(),
+        pid: 802,
+        monitor_running: true,
+        watched_rooms: 1,
+      })
+    },
+  })
+  const svcPending = new hPending.Service()
+  const ownedPending = new EventEmitter()
+  Object.assign(ownedPending, { exitCode: null, signalCode: null, killed: false, pid: 802 })
+  hPending.children.push(ownedPending)
+  svcPending.child = ownedPending
+  const pendingRes = await svcPending.setPort(5092)
+  assert.equal(pendingRes.port, 5092)
+  assert.equal(pendingRes.monitorRestored, false)
+  assert.equal(pendingRes.monitorRestorePending, true)
+  assert.match(pendingRes.monitorRestoreError ?? '', /恢复自动巡检/)
 })

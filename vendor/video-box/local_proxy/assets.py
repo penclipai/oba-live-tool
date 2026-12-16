@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import re
@@ -10,9 +12,9 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 
 CONTAINER_TO_FFMPEG_FORMAT = {
@@ -28,6 +30,9 @@ CONTAINER_TO_FFMPEG_FORMAT = {
 
 SCAN_MEDIA_EXTENSIONS = {".mp4", ".ts", ".flv", ".mkv", ".mov", ".webm", ".mp3", ".m4a"}
 IGNORED_DIR_NAMES = {"$recycle.bin", "system volume information", "__pycache__"}
+MANAGED_PART_SUFFIX = ".oba.part"
+MANAGED_CONCAT_SUFFIX = ".oba.concat.txt"
+PENDING_SRT_NOTICE = "伴随字幕暂未发布，将在下次扫描或重启时自动补齐"
 
 SRT_TIME_RE = re.compile(
     r"^\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
@@ -36,6 +41,10 @@ SRT_TIME_RE = re.compile(
 
 class AssetBusyError(RuntimeError):
     """Raised when attempting a destructive operation on a locked asset."""
+
+
+class AssetLeaseError(AssetBusyError):
+    """Raised when a delete commit lease is missing, expired, or stale."""
 
 
 class AssetNotFoundError(LookupError):
@@ -59,6 +68,13 @@ def _is_within_dir(target: Path, root: Path) -> bool:
         return False
 
 
+def _asset_paths_in_folder(asset: "MediaAsset", target: Path) -> tuple[bool, bool, bool]:
+    file_in = bool(asset.file_path and _is_within_dir(Path(asset.file_path).parent, target))
+    raw_in = bool(asset.raw_path and _is_within_dir(Path(asset.raw_path).parent, target))
+    srt_in = bool(asset.subtitle_path and _is_within_dir(Path(asset.subtitle_path).parent, target))
+    return file_in, raw_in, srt_in
+
+
 def _validate_folder_name(raw: str) -> str:
     name = (raw or "").strip().strip(". ")
     if not name or name in {".", ".."}:
@@ -70,41 +86,152 @@ def _validate_folder_name(raw: str) -> str:
     return name[:80]
 
 
-def _unique_target_path(target_dir: Path, filename: str) -> Path:
-    candidate = target_dir / filename
-    if not candidate.exists():
-        return candidate
+def _unique_target_group(
+    target_dir: Path,
+    filename: str,
+    companion_suffixes: Iterable[str] = (),
+    reserved: set[str] | None = None,
+) -> tuple[Path, list[Path]]:
+    suffixes = tuple(dict.fromkeys(s for s in companion_suffixes if s))
+
+    def is_taken(path: Path) -> bool:
+        return path.exists() or (reserved is not None and _norm_key(path) in reserved)
+
+    def group_for(name: str) -> tuple[Path, list[Path]]:
+        primary = target_dir / name
+        companions = [primary.with_suffix(suf) for suf in suffixes]
+        return primary, companions
+
+    def group_taken(primary: Path, companions: list[Path]) -> bool:
+        return is_taken(primary) or any(is_taken(comp) for comp in companions)
+
+    primary, companions = group_for(filename)
+    if not group_taken(primary, companions):
+        return primary, companions
     stem = Path(filename).stem
     suffix = Path(filename).suffix
     idx = 1
     while True:
-        alt = target_dir / f"{stem}_{idx}{suffix}"
-        if not alt.exists():
-            return alt
+        primary, companions = group_for(f"{stem}_{idx}{suffix}")
+        if not group_taken(primary, companions):
+            return primary, companions
         idx += 1
 
 
-def _atomic_copy_file(src: Path, dst: Path) -> None:
+def _unique_target_path(
+    target_dir: Path,
+    filename: str,
+    reserved: set[str] | None = None,
+) -> Path:
+    primary, _ = _unique_target_group(target_dir, filename, (), reserved)
+    return primary
+
+
+_FINGERPRINT_CHUNK_BYTES = 65536
+
+
+def _compute_file_fingerprint(path: Path) -> tuple[int, str]:
+    """Return (byte_size, sha256) using head/tail chunks so multi-GB files hash in O(1)."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return 0, ""
+    if size <= 0:
+        return 0, ""
+    hasher = hashlib.sha256(f"{size}:".encode("ascii"))
+    try:
+        with path.open("rb") as fp:
+            if size <= 2 * _FINGERPRINT_CHUNK_BYTES:
+                hasher.update(fp.read())
+            else:
+                hasher.update(fp.read(_FINGERPRINT_CHUNK_BYTES))
+                fp.seek(size - _FINGERPRINT_CHUNK_BYTES)
+                hasher.update(fp.read(_FINGERPRINT_CHUNK_BYTES))
+    except OSError:
+        return 0, ""
+    return size, hasher.hexdigest()
+
+
+def _file_matches_fingerprint(path: Path, expected_size: int, expected_fp: str) -> bool:
+    if expected_size <= 0 or not expected_fp:
+        return False
+    try:
+        if not path.is_file() or path.stat().st_size != expected_size:
+            return False
+    except OSError:
+        return False
+    return _compute_file_fingerprint(path) == (expected_size, expected_fp)
+
+
+def _is_cross_device_error(exc: OSError) -> bool:
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+
+
+def _publish_no_overwrite(src: Path, dst: Path) -> None:
+    """Publish src to dst without overwriting an existing destination file."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    part = dst.with_name(f"{dst.name}.part")
+    if sys.platform.startswith("win"):
+        os.rename(src, dst)
+        return
+    os.link(src, dst)
+    src.unlink()
+
+
+def _copy_no_overwrite(
+    src: Path,
+    dst: Path,
+    *,
+    on_register: Callable[[Path], None] | None = None,
+    on_unregister: Callable[[Path], None] | None = None,
+) -> int:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src_size = src.stat().st_size
+    part = dst.with_name(f"{dst.name}.{uuid.uuid4().hex[:6]}{MANAGED_PART_SUFFIX}")
+    if on_register is not None:
+        on_register(part)
     try:
         with src.open("rb") as rfp, part.open("wb") as wfp:
             shutil.copyfileobj(rfp, wfp, length=1024 * 1024)
             wfp.flush()
             os.fsync(wfp.fileno())
-        os.replace(part, dst)
+        if not part.is_file() or part.stat().st_size != src_size:
+            raise OSError("跨目录复制后的文件大小与源文件不一致，已中止并保留源文件。")
+        _publish_no_overwrite(part, dst)
+        if not dst.is_file() or dst.stat().st_size != src_size:
+            raise OSError("目标文件校验未通过，已保留源文件。")
+        return src_size
     except Exception:
         part.unlink(missing_ok=True)
         raise
+    finally:
+        if on_unregister is not None:
+            on_unregister(part)
 
 
-def _atomic_move_file(src: Path, dst: Path) -> None:
+def _move_no_overwrite(
+    src: Path,
+    dst: Path,
+    *,
+    on_register: Callable[[Path], None] | None = None,
+    on_unregister: Callable[[Path], None] | None = None,
+) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.replace(src, dst)
+        _publish_no_overwrite(src, dst)
         return
-    except OSError:
-        _atomic_copy_file(src, dst)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if not _is_cross_device_error(exc):
+            raise
+        src_size = _copy_no_overwrite(
+            src,
+            dst,
+            on_register=on_register,
+            on_unregister=on_unregister,
+        )
+        if not dst.is_file() or dst.stat().st_size != src_size:
+            raise OSError("跨盘复制校验未通过，已保留源文件。")
         src.unlink()
 
 
@@ -167,6 +294,8 @@ class MediaAsset:
     clip_range: list[float] | None = None
     file_mtime_ns: int = 0
     source: str = "recorded"
+    pending_remux: dict[str, Any] | None = None
+    version: int = 1
     created_at: float = 0.0
     updated_at: float = 0.0
 
@@ -175,18 +304,87 @@ class MediaAsset:
         *,
         directory_id: str = "",
         relative_dir: str = "",
+        file_exists_override: bool | None = None,
     ) -> dict[str, Any]:
         data = asdict(self)
         version = int(self.updated_at * 1000) if self.updated_at else 0
         data["thumb_url"] = f"/api/recorder/thumb/{self.id}?v={version}" if self.has_thumb else ""
         data["media_url"] = f"/api/recorder/media/{self.id}" if self.status == "ready" else ""
-        file_obj = Path(self.file_path) if self.file_path else None
-        data["file_exists"] = bool(file_obj and file_obj.is_file())
+        if file_exists_override is not None:
+            file_exists = bool(self.file_path) and file_exists_override
+            folder_path = os.path.dirname(self.file_path) if self.file_path else ""
+            file_name = os.path.basename(self.file_path) if self.file_path else ""
+        else:
+            file_obj = Path(self.file_path) if self.file_path else None
+            file_exists = bool(file_obj and file_obj.is_file())
+            folder_path = str(file_obj.parent) if file_obj and self.file_path else ""
+            file_name = file_obj.name if file_obj and self.file_path else ""
+        data["file_exists"] = file_exists
         data["directory_id"] = directory_id
-        data["folder_path"] = str(file_obj.parent) if file_obj and self.file_path else ""
+        data["folder_path"] = folder_path
         data["relative_dir"] = relative_dir
-        data["file_name"] = file_obj.name if file_obj and self.file_path else ""
+        data["file_name"] = file_name
         return data
+
+
+@dataclass
+class _DeleteLease:
+    lease_id: str
+    asset_id: str
+    asset_version: int
+    primary_path_key: str
+    file_paths: list[str]
+    expires_at: float
+    state: str = "prepared"
+
+
+@dataclass
+class _DeleteJournalEntry:
+    lease_id: str
+    asset_id: str
+    asset_version: int
+    primary_path: str
+    file_paths: list[str]
+    state: str = "prepared"
+    permanent: bool = False
+    trashed_paths: list[str] = field(default_factory=list)
+    failed_paths: list[str] = field(default_factory=list)
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    result: dict[str, Any] | None = None
+
+
+@dataclass
+class _PublishPlanItem:
+    asset_id: str
+    staged_path: str
+    staged_srt: str = ""
+    target_path: str = ""
+    target_srt: str = ""
+    source_size: int = 0
+    source_fingerprint: str = ""
+    srt_size: int = 0
+    srt_fingerprint: str = ""
+    published: bool = False
+    saved: bool = False
+    srt_published: bool = False
+    srt_saved: bool = False
+    committed_version: int = 0
+
+
+@dataclass
+class _PublishPlan:
+    plan_id: str
+    primary_asset_id: str
+    room_id: str
+    platform: str
+    anchor_name: str
+    title: str
+    container: str
+    session_dir: str
+    publish_dir: str
+    created_at: float = 0.0
+    items: list[_PublishPlanItem] = field(default_factory=list)
 
 
 class AssetStore:
@@ -206,6 +404,9 @@ class AssetStore:
         self._recorder_dir = data_dir / "recorder"
         self._assets_file = self._recorder_dir / "assets.json"
         self._directories_file = self._recorder_dir / "directories.json"
+        self._temp_registry_file = self._recorder_dir / "temp_registry.json"
+        self._delete_journal_file = self._recorder_dir / "delete_journal.json"
+        self._publish_journal_file = self._recorder_dir / "publish_journal.json"
         self._thumbs_dir = self._recorder_dir / "thumbs"
         self._assets: dict[str, MediaAsset] = {}
         self._directories: dict[str, AssetDirectory] = {}
@@ -218,7 +419,24 @@ class AssetStore:
             last_scanned_at=0.0,
         )
         self._ref_counts: dict[str, int] = {}
+        self._managed_temps: dict[str, dict[str, Any]] = {}
+        self._reserved_paths: set[str] = set()
+        self._missing_ids: set[str] = set()
+        self._delete_leases: dict[str, _DeleteLease] = {}
+        self._completed_delete_commits: dict[str, tuple[dict[str, Any], float]] = {}
+        self._delete_journal: dict[str, _DeleteJournalEntry] = {}
+        self._publish_journal: dict[str, _PublishPlan] = {}
+        self._durable_publish_asset_ids: set[str] | None = None
+        self._active_publish_plans: set[str] = set()
+        self._deleted_asset_ids: list[str] = []
+        self._recently_deleted_ids: set[str] = set()
+        self._active_post_procs: dict[str, subprocess.Popen[Any]] = {}
+        self._shutdown_requested = False
+        self._pending_remux_jobs: list[tuple[str, bool, bool]] = []
         self._load_directories_locked()
+        self._load_temp_registry_locked()
+        self._load_delete_journal_locked()
+        self._load_publish_journal_locked()
         self._load_locked()
 
     def rebind(self, data_dir: Path) -> None:
@@ -227,6 +445,9 @@ class AssetStore:
             self._recorder_dir = data_dir / "recorder"
             self._assets_file = self._recorder_dir / "assets.json"
             self._directories_file = self._recorder_dir / "directories.json"
+            self._temp_registry_file = self._recorder_dir / "temp_registry.json"
+            self._delete_journal_file = self._recorder_dir / "delete_journal.json"
+            self._publish_journal_file = self._recorder_dir / "publish_journal.json"
             self._thumbs_dir = self._recorder_dir / "thumbs"
             self._assets = {}
             self._directories = {}
@@ -239,7 +460,23 @@ class AssetStore:
                 last_scanned_at=0.0,
             )
             self._ref_counts = {}
+            self._managed_temps = {}
+            self._reserved_paths = set()
+            self._missing_ids = set()
+            self._delete_leases = {}
+            self._completed_delete_commits = {}
+            self._delete_journal = {}
+            self._publish_journal = {}
+            self._active_publish_plans = set()
+            self._deleted_asset_ids = []
+            self._recently_deleted_ids = set()
+            self._active_post_procs = {}
+            self._shutdown_requested = False
+            self._pending_remux_jobs = []
             self._load_directories_locked()
+            self._load_temp_registry_locked()
+            self._load_delete_journal_locked()
+            self._load_publish_journal_locked()
             self._load_locked()
 
     def _load_directories_locked(self) -> None:
@@ -354,6 +591,23 @@ class AssetStore:
         with self._lock:
             return any(_is_within_dir(target, Path(entry.path)) for entry in self._all_roots_locked())
 
+    def _record_deleted_asset_id_locked(self, asset_id: str) -> None:
+        aid = (asset_id or "").strip()
+        if not aid:
+            return
+        if aid in self._deleted_asset_ids:
+            self._deleted_asset_ids = [x for x in self._deleted_asset_ids if x != aid]
+        self._deleted_asset_ids.append(aid)
+        if len(self._deleted_asset_ids) > 2000 and self._durable_publish_asset_ids is not None:
+            protected = self._durable_publish_asset_ids | self._publish_asset_ids_locked()
+            recent = set(self._deleted_asset_ids[-1000:])
+            self._deleted_asset_ids = [
+                x for x in self._deleted_asset_ids if x in protected or x in recent
+            ]
+        self._recently_deleted_ids.add(aid)
+        if len(self._recently_deleted_ids) > 2000:
+            self._recently_deleted_ids = set(list(self._recently_deleted_ids)[-500:])
+
     def _load_locked(self) -> None:
         if not self._assets_file.is_file():
             return
@@ -361,10 +615,28 @@ class AssetStore:
             raw = json.loads(self._assets_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        if not isinstance(raw, list):
+        if isinstance(raw, dict):
+            items_raw = raw.get("assets")
+            deleted_raw = raw.get("deleted_ids") or []
+            if not isinstance(items_raw, list):
+                return
+            if isinstance(deleted_raw, list):
+                deduped_deleted: list[str] = []
+                seen_deleted: set[str] = set()
+                for entry in deleted_raw:
+                    aid = str(entry).strip() if entry is not None else ""
+                    if aid and aid not in seen_deleted:
+                        seen_deleted.add(aid)
+                        deduped_deleted.append(aid)
+                self._deleted_asset_ids = deduped_deleted
+                self._recently_deleted_ids.update(self._deleted_asset_ids[-500:])
+        elif isinstance(raw, list):
+            items_raw = raw
+            self._deleted_asset_ids = []
+        else:
             return
         loaded: dict[str, MediaAsset] = {}
-        for item in raw:
+        for item in items_raw:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
             asset = MediaAsset(
@@ -398,6 +670,8 @@ class AssetStore:
                     item.get("source")
                     or ("clip" if item.get("parent_asset_id") else "recorded")
                 ),
+                pending_remux=item.get("pending_remux") if isinstance(item.get("pending_remux"), dict) else None,
+                version=max(1, int(item.get("version", 1) or 1)),
                 created_at=float(item.get("created_at", 0.0) or 0.0),
                 updated_at=float(item.get("updated_at", 0.0) or 0.0),
             )
@@ -408,14 +682,625 @@ class AssetStore:
         self._recorder_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = self._assets_file.with_suffix(".json.tmp")
         ordered = sorted(self._assets.values(), key=lambda item: item.created_at, reverse=True)
-        payload = json.dumps([asdict(item) for item in ordered], ensure_ascii=False, indent=2)
+        assets_data = [asdict(item) for item in ordered]
+        body: Any = (
+            {"schema": 2, "assets": assets_data, "deleted_ids": list(self._deleted_asset_ids)}
+            if self._deleted_asset_ids
+            else assets_data
+        )
+        payload = json.dumps(body, ensure_ascii=False, indent=2)
         tmp_path.write_text(payload, encoding="utf-8")
         os.replace(tmp_path, self._assets_file)
+
+    def _load_temp_registry_locked(self) -> None:
+        if not self._temp_registry_file.is_file():
+            self._managed_temps = {}
+            return
+        try:
+            raw = json.loads(self._temp_registry_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._managed_temps = {}
+            return
+        if not isinstance(raw, list):
+            self._managed_temps = {}
+            return
+        loaded: dict[str, dict[str, Any]] = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            path_str = str(item.get("path", "")).strip()
+            if not path_str:
+                continue
+            loaded[_norm_key(path_str)] = {
+                "path": path_str,
+                "asset_id": str(item.get("asset_id", "")),
+                "created_at": float(item.get("created_at", 0.0) or 0.0),
+            }
+        self._managed_temps = loaded
+
+    def _save_temp_registry_locked(self) -> None:
+        self._recorder_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._temp_registry_file.with_suffix(".json.tmp")
+        entries = list(self._managed_temps.values())
+        payload = json.dumps(entries, ensure_ascii=False, indent=2)
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, self._temp_registry_file)
+
+    def _load_delete_journal_locked(self) -> None:
+        if not self._delete_journal_file.is_file():
+            self._delete_journal = {}
+            return
+        try:
+            raw = json.loads(self._delete_journal_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._delete_journal = {}
+            return
+        if not isinstance(raw, list):
+            self._delete_journal = {}
+            return
+        loaded: dict[str, _DeleteJournalEntry] = {}
+        for item in raw:
+            if not isinstance(item, dict) or not item.get("lease_id") or not item.get("asset_id"):
+                continue
+            lid = str(item["lease_id"]).strip()
+            if not lid:
+                continue
+            raw_res = item.get("result")
+            loaded[lid] = _DeleteJournalEntry(
+                lease_id=lid,
+                asset_id=str(item["asset_id"]).strip(),
+                asset_version=int(item.get("asset_version", 1) or 1),
+                primary_path=str(item.get("primary_path", "")),
+                file_paths=[str(p) for p in (item.get("file_paths") or []) if p],
+                state=str(item.get("state", "prepared") or "prepared"),
+                permanent=bool(item.get("permanent", False)),
+                trashed_paths=[str(p) for p in (item.get("trashed_paths") or []) if p],
+                failed_paths=[str(p) for p in (item.get("failed_paths") or []) if p],
+                created_at=float(item.get("created_at", 0.0) or 0.0),
+                updated_at=float(item.get("updated_at", 0.0) or 0.0),
+                result=dict(raw_res) if isinstance(raw_res, dict) else None,
+            )
+        self._delete_journal = loaded
+
+    def _save_delete_journal_locked(self) -> None:
+        self._recorder_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._delete_journal_file.with_suffix(".json.tmp")
+        entries = [asdict(entry) for entry in self._delete_journal.values()]
+        payload = json.dumps(entries, ensure_ascii=False, indent=2)
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, self._delete_journal_file)
+
+    def _prune_delete_journal_locked(self, now_wall: float | None = None) -> bool:
+        now_ts = time.time() if now_wall is None else now_wall
+        expired_lids = [
+            lid
+            for lid, entry in self._delete_journal.items()
+            if entry.state == "committed" and (now_ts - entry.updated_at) >= 300.0
+        ]
+        for lid in expired_lids:
+            self._delete_journal.pop(lid, None)
+        return bool(expired_lids)
+
+    def _publish_asset_ids_locked(self) -> set[str]:
+        return {item.asset_id for plan in self._publish_journal.values() for item in plan.items}
+
+    def _load_publish_journal_locked(self) -> None:
+        self._durable_publish_asset_ids = None
+        try:
+            raw = json.loads(self._publish_journal_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            self._publish_journal = {}
+            self._durable_publish_asset_ids = set()
+            return
+        except (OSError, ValueError):
+            self._publish_journal = {}
+            return
+        if not isinstance(raw, list):
+            self._publish_journal = {}
+            return
+        loaded: dict[str, _PublishPlan] = {}
+        for entry in raw:
+            if not isinstance(entry, dict) or not entry.get("plan_id") or not entry.get("primary_asset_id"):
+                continue
+            pid = str(entry["plan_id"]).strip()
+            if not pid:
+                continue
+            raw_items = entry.get("items") or []
+            parsed_items: list[_PublishPlanItem] = []
+            if isinstance(raw_items, list):
+                for item in raw_items:
+                    if not isinstance(item, dict) or not item.get("asset_id") or not item.get("staged_path"):
+                        continue
+                    parsed_items.append(
+                        _PublishPlanItem(
+                            asset_id=str(item["asset_id"]).strip(),
+                            staged_path=str(item["staged_path"]),
+                            staged_srt=str(item.get("staged_srt", "")),
+                            target_path=str(item.get("target_path", "")),
+                            target_srt=str(item.get("target_srt", "")),
+                            source_size=int(item.get("source_size", 0) or 0),
+                            source_fingerprint=str(item.get("source_fingerprint", "")),
+                            srt_size=int(item.get("srt_size", 0) or 0),
+                            srt_fingerprint=str(item.get("srt_fingerprint", "")),
+                            published=bool(item.get("published", False)),
+                            saved=bool(item.get("saved", False)),
+                            srt_published=bool(item.get("srt_published", False)),
+                            srt_saved=bool(item.get("srt_saved", False)),
+                            committed_version=int(item.get("committed_version", 0) or 0),
+                        )
+                    )
+            loaded[pid] = _PublishPlan(
+                plan_id=pid,
+                primary_asset_id=str(entry["primary_asset_id"]).strip(),
+                room_id=str(entry.get("room_id", "")),
+                platform=str(entry.get("platform", "")),
+                anchor_name=str(entry.get("anchor_name", "")),
+                title=str(entry.get("title", "")),
+                container=str(entry.get("container", "ts") or "ts"),
+                session_dir=str(entry.get("session_dir", "")),
+                publish_dir=str(entry.get("publish_dir", "")),
+                created_at=float(entry.get("created_at", 0.0) or 0.0),
+                items=parsed_items,
+            )
+        self._publish_journal = loaded
+        self._durable_publish_asset_ids = self._publish_asset_ids_locked()
+
+    def _save_publish_journal_locked(self) -> None:
+        self._recorder_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._publish_journal_file.with_suffix(".json.tmp")
+        entries = [asdict(plan) for plan in self._publish_journal.values()]
+        payload = json.dumps(entries, ensure_ascii=False, indent=2)
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, self._publish_journal_file)
+        self._durable_publish_asset_ids = self._publish_asset_ids_locked()
+
+    def _is_path_parent_accessible_locked(self, path_str: str) -> bool:
+        if not path_str:
+            return False
+        parent = Path(path_str).parent
+        owner, _ = self._resolve_owner_directory_locked(parent)
+        if owner is not None and not Path(owner.path).is_dir():
+            return False
+        return parent.is_dir()
+
+    def _register_temp_path(self, path: Path, asset_id: str = "") -> Path:
+        key = _norm_key(path)
+        with self._lock:
+            self._managed_temps[key] = {
+                "path": str(path),
+                "asset_id": asset_id,
+                "created_at": time.time(),
+            }
+            self._save_temp_registry_locked()
+        return path
+
+    def _unregister_temp_path(self, path: Path) -> None:
+        key = _norm_key(path)
+        with self._lock:
+            if key in self._managed_temps:
+                self._managed_temps.pop(key, None)
+                self._save_temp_registry_locked()
+
+    def _reserve_unique_group_locked(
+        self,
+        target_dir: Path,
+        filename: str,
+        companion_suffixes: Iterable[str] = (),
+    ) -> tuple[Path, list[Path]]:
+        primary, companions = _unique_target_group(
+            target_dir,
+            filename,
+            companion_suffixes,
+            self._reserved_paths,
+        )
+        self._reserved_paths.add(_norm_key(primary))
+        for comp in companions:
+            self._reserved_paths.add(_norm_key(comp))
+        return primary, companions
+
+    def _reserve_unique_path_locked(self, target_dir: Path, filename: str) -> Path:
+        primary, _ = self._reserve_unique_group_locked(target_dir, filename)
+        return primary
+
+    def _release_reserved_path(self, path: Path) -> None:
+        with self._lock:
+            self._reserved_paths.discard(_norm_key(path))
+
+    def _release_reserved_paths(self, paths: Iterable[Path]) -> None:
+        keys = [_norm_key(p) for p in paths]
+        if not keys:
+            return
+        with self._lock:
+            for key in keys:
+                self._reserved_paths.discard(key)
+
+    def release_reserved_paths(self, paths: Iterable[Path]) -> None:
+        self._release_reserved_paths(paths)
+
+    def _owned_path_keys_locked(self) -> set[str]:
+        owned: set[str] = set()
+        for item in self._assets.values():
+            if item.file_path:
+                owned.add(_norm_key(item.file_path))
+            if item.raw_path:
+                owned.add(_norm_key(item.raw_path))
+            if item.subtitle_path:
+                owned.add(_norm_key(item.subtitle_path))
+        return owned
+
+    def create_capture_session_dir(self, target_dir: Path, session_id: str) -> Path:
+        """Create an OS-exclusive capture staging directory inside target_dir."""
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for attempt in range(32):
+            suffix = "" if attempt == 0 else f"_{uuid.uuid4().hex[:6]}"
+            cand = target_dir / f".oba_session_{session_id}{suffix}"
+            try:
+                os.mkdir(cand)
+                self._register_temp_path(cand, asset_id="session")
+                return cand
+            except FileExistsError:
+                continue
+        raise FileExistsError(f"无法在 {target_dir} 创建独占录制会话目录。")
+
+    def cleanup_capture_session_dir(self, session_dir: Path) -> None:
+        """Remove 0-byte staging leftovers and unlink the empty session directory."""
+        if not session_dir.name.startswith(".oba_session_"):
+            return
+        if session_dir.is_dir():
+            try:
+                for entry in list(session_dir.iterdir()):
+                    try:
+                        if entry.is_file() and entry.stat().st_size <= 0:
+                            entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                session_dir.rmdir()
+            except OSError:
+                pass
+        if not session_dir.exists():
+            self._unregister_temp_path(session_dir)
+
+    def _publish_journal_target_keys_locked(self) -> set[str]:
+        keys: set[str] = set()
+        for plan in self._publish_journal.values():
+            for item in plan.items:
+                if item.target_path:
+                    keys.add(_norm_key(item.target_path))
+                if item.target_srt:
+                    keys.add(_norm_key(item.target_srt))
+        return keys
+
+    def _record_plan_item_target(
+        self,
+        item: _PublishPlanItem,
+        cand_file: Path,
+        cand_srt: Path | None,
+    ) -> None:
+        new_target = str(cand_file)
+        new_srt = str(cand_srt) if cand_srt is not None else ""
+        with self._lock:
+            if item.target_path == new_target and item.target_srt == new_srt:
+                return
+            prev_target = item.target_path
+            prev_srt = item.target_srt
+            item.target_path = new_target
+            item.target_srt = new_srt
+            try:
+                self._save_publish_journal_locked()
+            except OSError:
+                item.target_path = prev_target
+                item.target_srt = prev_srt
+                raise
+
+    def _publish_companion_srt(
+        self,
+        staged_srt: Path,
+        final_file: Path,
+        publish_dir: Path,
+        *,
+        asset_id: str = "",
+        on_target_reserved: Callable[[Path, Path | None], None] | None = None,
+    ) -> Path | None:
+        try:
+            if not staged_srt.is_file() or staged_srt.stat().st_size <= 0:
+                return None
+        except OSError:
+            return None
+        srt_target = final_file.with_suffix(".srt")
+        try:
+            if on_target_reserved is not None:
+                on_target_reserved(final_file, srt_target)
+            _move_no_overwrite(
+                staged_srt,
+                srt_target,
+                on_register=lambda p, aid=asset_id: self._register_temp_path(p, aid),
+                on_unregister=self._unregister_temp_path,
+            )
+            return srt_target
+        except FileExistsError:
+            for _ in range(16):
+                with self._lock:
+                    alt_srt = self._reserve_unique_path_locked(publish_dir, srt_target.name)
+                try:
+                    if on_target_reserved is not None:
+                        on_target_reserved(final_file, alt_srt)
+                    _move_no_overwrite(
+                        staged_srt,
+                        alt_srt,
+                        on_register=lambda p, aid=asset_id: self._register_temp_path(p, aid),
+                        on_unregister=self._unregister_temp_path,
+                    )
+                    return alt_srt
+                except FileExistsError:
+                    self._release_reserved_path(alt_srt)
+                except OSError:
+                    self._release_reserved_path(alt_srt)
+                    return None
+                finally:
+                    self._release_reserved_path(alt_srt)
+        except OSError:
+            return None
+        return None
+
+    def _publish_staged_file(
+        self,
+        staged_file: Path,
+        publish_dir: Path,
+        *,
+        asset_id: str = "",
+        on_target_reserved: Callable[[Path, Path | None], None] | None = None,
+    ) -> tuple[Path, Path | None]:
+        """Atomically publish a staged capture file and companion SRT without overwriting."""
+        staged_srt = staged_file.with_suffix(".srt")
+        has_srt = staged_srt.is_file() and staged_srt.stat().st_size > 0
+        final_file: Path | None = None
+        for _ in range(32):
+            reserved: list[Path] = []
+            with self._lock:
+                combined = set(self._reserved_paths) | self._owned_path_keys_locked()
+                cand_file, cand_comps = _unique_target_group(
+                    publish_dir,
+                    staged_file.name,
+                    (".srt",) if has_srt else (),
+                    combined,
+                )
+                self._reserved_paths.add(_norm_key(cand_file))
+                reserved.append(cand_file)
+                for comp in cand_comps:
+                    self._reserved_paths.add(_norm_key(comp))
+                    reserved.append(comp)
+            try:
+                if on_target_reserved is not None:
+                    on_target_reserved(cand_file, cand_comps[0] if cand_comps else None)
+                _move_no_overwrite(
+                    staged_file,
+                    cand_file,
+                    on_register=lambda p, aid=asset_id: self._register_temp_path(p, aid),
+                    on_unregister=self._unregister_temp_path,
+                )
+                final_file = cand_file
+                break
+            except FileExistsError:
+                self._release_reserved_paths(reserved)
+                continue
+            except Exception:
+                self._release_reserved_paths(reserved)
+                raise
+
+        if final_file is None:
+            raise FileExistsError(f"无法为「{staged_file.name}」分配不冲突的发布文件名。")
+
+        final_srt: Path | None = None
+        try:
+            if has_srt:
+                final_srt = self._publish_companion_srt(
+                    staged_srt,
+                    final_file,
+                    publish_dir,
+                    asset_id=asset_id,
+                    on_target_reserved=on_target_reserved,
+                )
+        finally:
+            self._release_reserved_paths(reserved)
+        return final_file, final_srt
+
+    def reserve_capture_paths(
+        self,
+        target_dir: Path,
+        base_stem: str,
+        ext: str,
+        *,
+        split: bool = False,
+        include_subtitle: bool = False,
+    ) -> tuple[str, Path, Path | None, list[Path]]:
+        """Reserve conflict-free output paths for direct or segmented capture."""
+        clean_ext = ext.lstrip(".").lower() or "ts"
+        with self._lock:
+            owned_keys: set[str] = set()
+            for item in self._assets.values():
+                if item.file_path:
+                    owned_keys.add(_norm_key(item.file_path))
+                if item.raw_path:
+                    owned_keys.add(_norm_key(item.raw_path))
+                if item.subtitle_path:
+                    owned_keys.add(_norm_key(item.subtitle_path))
+
+            dir_entries: set[str] = set()
+            if target_dir.is_dir():
+                try:
+                    dir_entries = {os.path.normcase(entry.name) for entry in target_dir.iterdir()}
+                except OSError:
+                    dir_entries = set()
+
+            def _is_taken(path: Path) -> bool:
+                key = _norm_key(path)
+                return key in self._reserved_paths or key in owned_keys or path.exists()
+
+            idx = 0
+            while True:
+                cand_stem = base_stem if idx == 0 else f"{base_stem}_{idx}"
+                if split:
+                    primary = target_dir / f"{cand_stem}_000.{clean_ext}"
+                    sub = primary.with_suffix(".srt") if include_subtitle else None
+                    seg_prefix_key = _norm_key(target_dir / f"{cand_stem}_")
+                    seg_prefix_name = os.path.normcase(f"{cand_stem}_")
+                    collision = (
+                        _is_taken(primary)
+                        or (sub is not None and _is_taken(sub))
+                        or any(k.startswith(seg_prefix_key) for k in self._reserved_paths)
+                        or any(k.startswith(seg_prefix_key) for k in owned_keys)
+                        or any(name.startswith(seg_prefix_name) for name in dir_entries)
+                    )
+                else:
+                    primary = target_dir / f"{cand_stem}.{clean_ext}"
+                    sub = primary.with_suffix(".srt") if include_subtitle else None
+                    collision = _is_taken(primary) or (sub is not None and _is_taken(sub))
+
+                if not collision:
+                    reserved = [primary]
+                    self._reserved_paths.add(_norm_key(primary))
+                    if sub is not None:
+                        self._reserved_paths.add(_norm_key(sub))
+                        reserved.append(sub)
+                    return cand_stem, primary, sub, reserved
+                idx += 1
+
+    def _publish_part_no_overwrite(
+        self,
+        part_path: Path,
+        target_dir: Path,
+        desired_name: str,
+        reserved_path: Path,
+    ) -> Path:
+        """Move finished part_path to a unique destination without overwriting existing files."""
+        current_target = reserved_path
+        for _ in range(32):
+            with self._lock:
+                if current_target.exists():
+                    self._reserved_paths.discard(_norm_key(current_target))
+                    current_target = self._reserve_unique_path_locked(target_dir, desired_name)
+                try:
+                    _publish_no_overwrite(part_path, current_target)
+                    return current_target
+                except FileExistsError:
+                    self._reserved_paths.discard(_norm_key(current_target))
+                    current_target = self._reserve_unique_path_locked(target_dir, desired_name)
+        self._release_reserved_path(current_target)
+        raise FileExistsError(f"无法为「{desired_name}」分配不冲突的目标文件名。")
+
+    def refresh_missing_cache(self, *, only_roots: set[str] | None = None) -> None:
+        """Synchronize in-memory missing asset ID cache outside locks."""
+        with self._lock:
+            roots = list(self._all_roots_locked())
+            items = [
+                (
+                    a.id,
+                    a.status,
+                    a.file_path,
+                    self._ref_counts.get(a.id, 0),
+                )
+                for a in self._assets.values()
+            ]
+        accessible_roots = {_norm_key(r.path): Path(r.path).is_dir() for r in roots}
+        root_paths = [Path(r.path) for r in roots]
+        scoped_keys = {_norm_key(p) for p in only_roots} if only_roots else None
+        computed_missing: set[str] = set()
+        present_or_ignored: set[str] = set()
+
+        for aid, status, file_path_str, ref_count in items:
+            if ref_count > 0 or status in {"writing", "processing"}:
+                present_or_ignored.add(aid)
+                continue
+            if not file_path_str:
+                computed_missing.add(aid)
+                continue
+            file_path = Path(file_path_str)
+            parent = file_path.parent
+            matched_root: Path | None = None
+            owner_accessible = True
+            for rpath in root_paths:
+                if _is_within_dir(parent, rpath):
+                    matched_root = rpath
+                    owner_accessible = accessible_roots.get(_norm_key(rpath), True)
+                    break
+            if scoped_keys is not None and (
+                matched_root is None or _norm_key(matched_root) not in scoped_keys
+            ):
+                continue
+            if owner_accessible and not file_path.is_file():
+                computed_missing.add(aid)
+            else:
+                present_or_ignored.add(aid)
+
+        with self._lock:
+            active_ids = set(self._assets.keys())
+            self._missing_ids &= active_ids
+            self._missing_ids -= present_or_ignored
+            self._missing_ids |= (computed_missing & active_ids)
+
+    def _dec_ref_locked(self, asset_id: str) -> None:
+        next_count = self._ref_counts.get(asset_id, 0) - 1
+        if next_count <= 0:
+            self._ref_counts.pop(asset_id, None)
+        else:
+            self._ref_counts[asset_id] = next_count
+
+    def _purge_expired_delete_leases_locked(self) -> None:
+        if not self._delete_leases:
+            return
+        now_mono = time.monotonic()
+        expired = [
+            lid
+            for lid, lease in self._delete_leases.items()
+            if lease.state != "committing" and now_mono >= lease.expires_at
+        ]
+        journal_changed = False
+        for lid in expired:
+            lease = self._delete_leases.pop(lid)
+            self._dec_ref_locked(lease.asset_id)
+            entry = self._delete_journal.get(lid)
+            if entry is not None and entry.state == "prepared":
+                all_accessible = all(
+                    self._is_path_parent_accessible_locked(p) for p in entry.file_paths
+                )
+                all_exist = all_accessible and all(Path(p).is_file() for p in entry.file_paths)
+                if all_exist:
+                    self._delete_journal.pop(lid, None)
+                    journal_changed = True
+                else:
+                    entry.state = "needs_reconcile"
+                    entry.updated_at = time.time()
+                    journal_changed = True
+        if journal_changed:
+            try:
+                self._save_delete_journal_locked()
+            except OSError:
+                pass
+
+    def _purge_expired_delete_commits_locked(self) -> None:
+        if not self._completed_delete_commits:
+            return
+        now_mono = time.monotonic()
+        expired = [lid for lid, (_res, exp) in self._completed_delete_commits.items() if now_mono >= exp]
+        for lid in expired:
+            self._completed_delete_commits.pop(lid, None)
+        if len(self._completed_delete_commits) > 1000:
+            oldest = sorted(self._completed_delete_commits.items(), key=lambda kv: kv[1][1])[: len(self._completed_delete_commits) - 500]
+            for lid, _ in oldest:
+                self._completed_delete_commits.pop(lid, None)
+
+    def _is_busy_locked(self, asset_id: str, asset: MediaAsset | None = None) -> bool:
+        self._purge_expired_delete_leases_locked()
+        if self._ref_counts.get(asset_id, 0) > 0:
+            return True
+        target = asset if asset is not None else self._assets.get(asset_id)
+        return bool(target and target.status in {"writing", "processing"})
 
     @contextmanager
     def _hold_ref(self, asset_ids: str | list[str]) -> Iterator[None]:
         ids = sorted(set([asset_ids] if isinstance(asset_ids, str) else asset_ids))
         with self._lock:
+            self._purge_expired_delete_leases_locked()
             for asset_id in ids:
                 if asset_id not in self._assets:
                     raise AssetNotFoundError(f"找不到素材：{asset_id}")
@@ -426,18 +1311,11 @@ class AssetStore:
         finally:
             with self._lock:
                 for asset_id in ids:
-                    next_count = self._ref_counts.get(asset_id, 0) - 1
-                    if next_count <= 0:
-                        self._ref_counts.pop(asset_id, None)
-                    else:
-                        self._ref_counts[asset_id] = next_count
+                    self._dec_ref_locked(asset_id)
 
     def is_busy(self, asset_id: str) -> bool:
         with self._lock:
-            if self._ref_counts.get(asset_id, 0) > 0:
-                return True
-            asset = self._assets.get(asset_id)
-            return bool(asset and asset.status in {"writing", "processing"})
+            return self._is_busy_locked(asset_id)
 
     def active_processing_count(self) -> int:
         with self._lock:
@@ -505,92 +1383,830 @@ class AssetStore:
             return None
         self._thumbs_dir.mkdir(parents=True, exist_ok=True)
         target = self._thumbs_dir / f"{asset_id}.jpg"
-        part = self._thumbs_dir / f"{asset_id}.jpg.part"
+        part = self._thumbs_dir / f"{asset_id}.jpg{MANAGED_PART_SUFFIX}"
         ffmpeg = self._ffmpeg_finder()
         seek_candidates = (
             [f"{max(0.0, seek_sec):.3f}", "1", "0"]
             if seek_sec is not None
             else ["1", "0"]
         )
-        for seek_val in seek_candidates:
-            command = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                seek_val,
-                "-i",
-                str(file_path),
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=480:-2",
-                "-q:v",
-                "6",
-                "-f",
-                "image2",
-                str(part),
-            ]
-            try:
-                proc = subprocess.run(
-                    command,
-                    capture_output=True,
-                    timeout=12,
-                    **_hidden_subprocess_kwargs(),
-                )
-            except (OSError, subprocess.SubprocessError):
-                proc = None
-            if proc and proc.returncode == 0 and part.is_file() and part.stat().st_size > 0:
-                os.replace(part, target)
-                return target
-            part.unlink(missing_ok=True)
-        return None
+        self._register_temp_path(part, asset_id)
+        try:
+            for seek_val in seek_candidates:
+                command = [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    seek_val,
+                    "-i",
+                    str(file_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    "-q:v",
+                    "6",
+                    "-f",
+                    "image2",
+                    str(part),
+                ]
+                try:
+                    proc = subprocess.run(
+                        command,
+                        capture_output=True,
+                        timeout=12,
+                        **_hidden_subprocess_kwargs(),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    proc = None
+                if proc and proc.returncode == 0 and part.is_file() and part.stat().st_size > 0:
+                    os.replace(part, target)
+                    return target
+                part.unlink(missing_ok=True)
+            return None
+        finally:
+            self._unregister_temp_path(part)
 
     def purge_part_files(self, scan_dirs: list[Path] | None = None) -> int:
-        """Delete orphaned .part and .concat.txt temp files across known asset directories."""
+        """Delete orphaned temp files registered by this instance plus private thumb temps."""
         cleaned_parts = 0
-        dirs_to_scan: set[Path] = {self._thumbs_dir}
-        if scan_dirs:
-            dirs_to_scan.update(d for d in scan_dirs if d)
-        with self._lock:
-            for root_dir in self.all_directory_paths():
-                dirs_to_scan.add(root_dir)
-            for asset in self._assets.values():
-                for raw in (asset.file_path, asset.raw_path):
-                    if raw:
-                        dirs_to_scan.add(Path(raw).parent)
+        registry_changed = False
+        purge_started_at = time.time()
+        registered_temp_keys: set[str] = set()
 
-        for directory in dirs_to_scan:
-            if not directory.is_dir():
-                continue
-            for root_dir, _subdirs, files in os.walk(directory):
+        with self._lock:
+            active_session_dirs = {
+                _norm_key(Path(item.file_path).parent)
+                for item in self._assets.values()
+                if item.status == "writing" and item.file_path
+            } | {
+                _norm_key(plan.session_dir)
+                for plan in self._publish_journal.values()
+                if plan.session_dir
+            }
+            entries = list(self._managed_temps.items())
+            for key, entry in entries:
+                aid = str(entry.get("asset_id", "")).strip()
+                temp_path = Path(str(entry.get("path", "")))
+                if aid == "session" or temp_path.name.startswith(".oba_session_"):
+                    if key in active_session_dirs:
+                        registered_temp_keys.add(key)
+                        continue
+                    self.cleanup_capture_session_dir(temp_path)
+                    if temp_path.exists():
+                        registered_temp_keys.add(key)
+                    else:
+                        self._managed_temps.pop(key, None)
+                        registry_changed = True
+                    continue
+                if aid:
+                    asset = self._assets.get(aid)
+                    if self._ref_counts.get(aid, 0) > 0 or (
+                        asset is not None and asset.status in {"writing", "processing"}
+                    ):
+                        registered_temp_keys.add(key)
+                        continue
+                try:
+                    if temp_path.is_file():
+                        temp_path.unlink(missing_ok=True)
+                        cleaned_parts += 1
+                except OSError:
+                    pass
+                self._managed_temps.pop(key, None)
+                registry_changed = True
+            if registry_changed:
+                self._save_temp_registry_locked()
+
+        # Only sweep this instance's private thumbnails folder for unregistered orphan temps,
+        # never recursively deleting unregistered files from shared/external media directories.
+        if self._thumbs_dir.is_dir():
+            for root_dir, _subdirs, files in os.walk(self._thumbs_dir):
                 for filename in files:
-                    if filename.endswith(".part") or filename.endswith(".concat.txt"):
-                        try:
-                            Path(root_dir, filename).unlink(missing_ok=True)
-                            cleaned_parts += 1
-                        except OSError:
-                            pass
+                    if not (filename.endswith(MANAGED_PART_SUFFIX) or filename.endswith(MANAGED_CONCAT_SUFFIX)):
+                        continue
+                    candidate = Path(root_dir, filename)
+                    cand_key = _norm_key(candidate)
+                    with self._lock:
+                        if cand_key in self._managed_temps or cand_key in registered_temp_keys:
+                            continue
+                    try:
+                        if candidate.stat().st_mtime >= purge_started_at - 1.0:
+                            continue
+                        candidate.unlink(missing_ok=True)
+                        cleaned_parts += 1
+                    except OSError:
+                        pass
         return cleaned_parts
 
+    def cancel_active_post_processes(self) -> int:
+        """Terminate running post-process FFmpeg children cooperatively so raw files & pending_remux persist."""
+        with self._lock:
+            self._shutdown_requested = True
+            procs = list(self._active_post_procs.values())
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except OSError:
+                pass
+        return len(procs)
+
+    def pop_pending_remux_jobs(self) -> list[tuple[str, bool, bool]]:
+        with self._lock:
+            jobs = list(self._pending_remux_jobs)
+            self._pending_remux_jobs = []
+            return jobs
+
+    def get_asset_output_dir(self, asset_id: str) -> Path | None:
+        with self._lock:
+            asset = self._assets.get(asset_id)
+            if asset is None:
+                return None
+            raw_or_file = asset.raw_path or asset.file_path
+            return Path(raw_or_file).parent if raw_or_file else None
+
+    def collect_resumable_pending_remux_jobs(self) -> list[tuple[str, bool, bool]]:
+        with self._lock:
+            jobs: list[tuple[str, bool, bool]] = []
+            for asset_id, asset in self._assets.items():
+                if asset.status != "ready" or not asset.pending_remux or asset.container not in {"ts", "flv", "mkv"}:
+                    continue
+                if self._is_busy_locked(asset_id, asset):
+                    continue
+                if self._pick_intact_candidate(asset) is None:
+                    continue
+                jobs.append((
+                    asset_id,
+                    bool(asset.pending_remux.get("reencode_h264", False)),
+                    bool(asset.pending_remux.get("delete_raw", True)),
+                ))
+            return jobs
+
+    def _reconcile_publish_journal_locked(self) -> None:
+        if not self._publish_journal:
+            return
+        journal_changed = False
+        for plan_id, plan in list(self._publish_journal.items()):
+            if plan_id in self._active_publish_plans:
+                continue
+            publish_dir = Path(plan.publish_dir) if plan.publish_dir else None
+            if publish_dir is None or not publish_dir.is_dir():
+                continue
+
+            self._active_publish_plans.add(plan_id)
+            asset_rollback: dict[str, tuple[MediaAsset | None, bool]] = {}
+
+            def rollback_assets() -> None:
+                # Files may already have moved: keep their journal targets, but
+                # never treat an uncommitted in-memory index as proof on retry.
+                for aid, (previous, was_missing) in asset_rollback.items():
+                    if previous is None:
+                        self._assets.pop(aid, None)
+                    else:
+                        self._assets[aid] = previous
+                    if was_missing:
+                        self._missing_ids.add(aid)
+                    else:
+                        self._missing_ids.discard(aid)
+
+            try:
+                now_ts = time.time()
+                plan_assets_changed = False
+                all_items_resolved = True
+                pending_video_commits: list[tuple[_PublishPlanItem, MediaAsset, bool]] = []
+                pending_srt_commits: list[_PublishPlanItem] = []
+                def remember_asset(asset_id: str, asset: MediaAsset | None) -> None:
+                    if asset_id not in asset_rollback:
+                        asset_rollback[asset_id] = (
+                            replace(asset) if asset is not None else None,
+                            asset_id in self._missing_ids,
+                        )
+
+                for idx, item in enumerate(plan.items):
+                    staged_path = Path(item.staged_path) if item.staged_path else None
+                    target_path = Path(item.target_path) if item.target_path else None
+                    staged_still_present = bool(
+                        staged_path is not None and staged_path.is_file() and staged_path.stat().st_size > 0
+                    )
+                    existing_asset = self._assets.get(item.asset_id)
+                    if existing_asset is None and item.asset_id in self._deleted_asset_ids:
+                        if item.staged_srt:
+                            staged_srt_deleted = Path(item.staged_srt)
+                            if (
+                                plan.session_dir
+                                and _is_within_dir(staged_srt_deleted, Path(plan.session_dir))
+                                and staged_srt_deleted.is_file()
+                            ):
+                                try:
+                                    staged_srt_deleted.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                        continue
+                    video_committed = (not staged_still_present) and (
+                        item.saved or (existing_asset is not None and existing_asset.status != "writing")
+                    )
+
+                    if video_committed:
+                        if existing_asset is None:
+                            if item.staged_srt:
+                                staged_srt_orphan = Path(item.staged_srt)
+                                if (
+                                    plan.session_dir
+                                    and _is_within_dir(staged_srt_orphan, Path(plan.session_dir))
+                                    and staged_srt_orphan.is_file()
+                                ):
+                                    try:
+                                        staged_srt_orphan.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            continue
+
+                        needs_srt = bool(item.staged_srt) and not item.srt_saved
+                        if not needs_srt:
+                            continue
+
+                        if (
+                            existing_asset.has_subtitles
+                            and existing_asset.subtitle_path
+                            and _file_matches_fingerprint(
+                                Path(existing_asset.subtitle_path), item.srt_size, item.srt_fingerprint
+                            )
+                        ):
+                            item.srt_published = True
+                            item.srt_saved = True
+                            journal_changed = True
+                            continue
+
+                        anchor_file = Path(existing_asset.file_path) if existing_asset.file_path else target_path
+                        anchor_dir = anchor_file.parent if anchor_file is not None else publish_dir
+                        if anchor_file is None or not anchor_dir.is_dir():
+                            all_items_resolved = False
+                            continue
+
+                        base_target_for_journal = Path(item.target_path) if item.target_path else anchor_file
+                        record_srt_target = (
+                            lambda _cf, cs, it=item, base_t=base_target_for_journal: self._record_plan_item_target(
+                                it, base_t, cs
+                            )
+                        )
+                        staged_srt_path = Path(item.staged_srt)
+                        final_srt: Path | None = None
+                        if staged_srt_path.is_file() and staged_srt_path.stat().st_size > 0:
+                            try:
+                                final_srt = self._publish_companion_srt(
+                                    staged_srt_path,
+                                    anchor_file,
+                                    anchor_dir,
+                                    asset_id=item.asset_id,
+                                    on_target_reserved=record_srt_target,
+                                )
+                            except OSError:
+                                final_srt = None
+                        elif item.target_srt:
+                            cand_srt = Path(item.target_srt)
+                            if cand_srt.is_file() and cand_srt.stat().st_size > 0:
+                                has_srt_fp = item.srt_size > 0 and bool(item.srt_fingerprint)
+                                srt_verified = (
+                                    _file_matches_fingerprint(cand_srt, item.srt_size, item.srt_fingerprint)
+                                    if has_srt_fp
+                                    else item.srt_published
+                                )
+                                if srt_verified:
+                                    final_srt = cand_srt
+
+                        staged_srt_remains = bool(
+                            staged_srt_path.is_file() and staged_srt_path.stat().st_size > 0
+                        )
+                        if final_srt is None or staged_srt_remains:
+                            all_items_resolved = False
+                            continue
+
+                        remember_asset(item.asset_id, existing_asset)
+                        existing_asset.has_subtitles = True
+                        existing_asset.subtitle_path = str(final_srt)
+                        if existing_asset.post_error == PENDING_SRT_NOTICE:
+                            existing_asset.post_error = ""
+                        existing_asset.updated_at = time.time()
+                        existing_asset.version += 1
+                        item.target_srt = str(final_srt)
+                        item.srt_published = True
+                        pending_srt_commits.append(item)
+                        plan_assets_changed = True
+                        journal_changed = True
+                        continue
+
+                    final_file: Path | None = None
+                    final_srt = None
+                    record_target = lambda cf, cs, it=item: self._record_plan_item_target(it, cf, cs)
+
+                    # Always prefer the still-staged recording over adopting target_path so a
+                    # foreign file occupying a reserved target_path is never claimed or overwritten.
+                    if staged_still_present and staged_path is not None:
+                        try:
+                            final_file, final_srt = self._publish_staged_file(
+                                staged_path,
+                                publish_dir,
+                                asset_id=plan.primary_asset_id,
+                                on_target_reserved=record_target,
+                            )
+                        except OSError:
+                            all_items_resolved = False
+                            continue
+                    elif target_path is not None and target_path.is_file() and target_path.stat().st_size > 0:
+                        has_fp = item.source_size > 0 and bool(item.source_fingerprint)
+                        target_verified = (
+                            _file_matches_fingerprint(target_path, item.source_size, item.source_fingerprint)
+                            if has_fp
+                            else item.published
+                        )
+                        if target_verified:
+                            final_file = target_path
+                            if item.staged_srt:
+                                try:
+                                    final_srt = self._publish_companion_srt(
+                                        Path(item.staged_srt),
+                                        final_file,
+                                        publish_dir,
+                                        asset_id=plan.primary_asset_id,
+                                        on_target_reserved=record_target,
+                                    )
+                                except OSError:
+                                    final_srt = None
+                            if final_srt is None and item.target_srt:
+                                cand_srt = Path(item.target_srt)
+                                if cand_srt.is_file() and cand_srt.stat().st_size > 0:
+                                    has_srt_fp = item.srt_size > 0 and bool(item.srt_fingerprint)
+                                    srt_verified = (
+                                        _file_matches_fingerprint(cand_srt, item.srt_size, item.srt_fingerprint)
+                                        if has_srt_fp
+                                        else item.srt_published
+                                    )
+                                    if srt_verified:
+                                        final_srt = cand_srt
+
+                    if final_file is None or not final_file.is_file() or final_file.stat().st_size <= 0:
+                        all_items_resolved = False
+                        continue
+
+                    srt_still_pending = False
+                    if item.staged_srt:
+                        staged_srt_path = Path(item.staged_srt)
+                        if staged_srt_path.is_file() and staged_srt_path.stat().st_size > 0:
+                            srt_still_pending = True
+                            all_items_resolved = False
+
+                    item.target_path = str(final_file)
+                    item.target_srt = str(final_srt) if final_srt else ""
+                    item.published = True
+                    srt_done = (not bool(item.staged_srt)) or (final_srt is not None and not srt_still_pending)
+                    item.srt_published = srt_done
+                    container = final_file.suffix.lstrip(".").lower() or plan.container
+                    try:
+                        meta = self.probe_media(final_file)
+                        item_status = "ready"
+                    except Exception:
+                        meta = {
+                            "duration_sec": 0.0,
+                            "width": 0,
+                            "height": 0,
+                            "codec": "",
+                            "has_video": container not in {"mp3", "m4a"},
+                            "has_audio": True,
+                            "size_bytes": final_file.stat().st_size,
+                        }
+                        item_status = "corrupted"
+                    thumb = (
+                        self.extract_thumbnail(final_file, item.asset_id)
+                        if (item_status == "ready" and meta["has_video"])
+                        else None
+                    )
+                    remember_asset(item.asset_id, existing_asset)
+                    if existing_asset is None:
+                        existing_asset = MediaAsset(
+                            id=item.asset_id,
+                            room_id=plan.room_id,
+                            platform=plan.platform,
+                            anchor_name=plan.anchor_name,
+                            title=plan.title,
+                            file_path=str(final_file),
+                            raw_path=str(final_file),
+                            created_at=plan.created_at + idx * 0.01 if plan.created_at else now_ts + idx * 0.01,
+                            updated_at=now_ts,
+                        )
+                        self._assets[item.asset_id] = existing_asset
+                    else:
+                        if plan.room_id:
+                            existing_asset.room_id = plan.room_id
+                        if plan.platform:
+                            existing_asset.platform = plan.platform
+                        if plan.anchor_name:
+                            existing_asset.anchor_name = plan.anchor_name
+                        if plan.title:
+                            existing_asset.title = plan.title
+                    existing_asset.file_path = str(final_file)
+                    existing_asset.raw_path = str(final_file)
+                    existing_asset.container = container
+                    existing_asset.codec = meta["codec"] or existing_asset.codec
+                    existing_asset.width = meta["width"]
+                    existing_asset.height = meta["height"]
+                    existing_asset.duration_sec = meta["duration_sec"]
+                    existing_asset.size_bytes = meta["size_bytes"]
+                    try:
+                        existing_asset.file_mtime_ns = final_file.stat().st_mtime_ns
+                    except OSError:
+                        pass
+                    existing_asset.status = item_status
+                    existing_asset.has_subtitles = final_srt is not None
+                    existing_asset.subtitle_path = str(final_srt) if final_srt else ""
+                    existing_asset.has_thumb = thumb is not None
+                    existing_asset.thumb_path = str(thumb) if thumb else ""
+                    existing_asset.post_progress = 0
+                    if srt_still_pending and final_srt is None:
+                        existing_asset.post_error = PENDING_SRT_NOTICE
+                    elif existing_asset.post_error == PENDING_SRT_NOTICE:
+                        existing_asset.post_error = ""
+                    existing_asset.updated_at = time.time()
+                    existing_asset.version += 1
+                    self._missing_ids.discard(item.asset_id)
+                    pending_video_commits.append((item, existing_asset, srt_done))
+                    plan_assets_changed = True
+                    journal_changed = True
+
+                save_ok = True
+                if plan_assets_changed:
+                    try:
+                        self._save_locked()
+                    except OSError:
+                        rollback_assets()
+                        save_ok = False
+                    else:
+                        asset_rollback.clear()
+                if save_ok:
+                    for it, saved_asset, srt_done in pending_video_commits:
+                        it.saved = True
+                        it.committed_version = saved_asset.version
+                        it.srt_saved = srt_done
+                        journal_changed = True
+                    for it in pending_srt_commits:
+                        it.srt_saved = True
+                        journal_changed = True
+                if all_items_resolved and save_ok:
+                    self._publish_journal.pop(plan_id, None)
+                    journal_changed = True
+                    if plan.session_dir:
+                        self.cleanup_capture_session_dir(Path(plan.session_dir))
+            except OSError:
+                rollback_assets()
+                continue
+            except BaseException:
+                rollback_assets()
+                raise
+            finally:
+                self._active_publish_plans.discard(plan_id)
+
+        if journal_changed:
+            try:
+                self._save_publish_journal_locked()
+            except OSError:
+                pass
+
+    def _reconcile_delete_journal_locked(self) -> list[Path]:
+        if not self._delete_journal:
+            return []
+        now_ts = time.time()
+        assets_changed = False
+        journal_changed = self._prune_delete_journal_locked(now_ts)
+        thumbs_to_clean: list[Path] = []
+        pending_notice_prefix = "上次删除仅完成预检"
+        offline_trash_prefix = "上次删除期间存储目录离线"
+        trashing_reconcile_prefix = "上次删除未收到回收站结果"
+
+        for lid, entry in list(self._delete_journal.items()):
+            if entry.state not in {"prepared", "needs_reconcile", "trashing", "committing"}:
+                continue
+            asset = self._assets.get(entry.asset_id)
+            if asset is None:
+                if entry.state == "committing":
+                    entry.state = "committed"
+                    entry.updated_at = now_ts
+                    if entry.result is None:
+                        entry.result = {
+                            "ok": True,
+                            "id": entry.asset_id,
+                            "file_paths": list(entry.file_paths),
+                        }
+                    journal_changed = True
+                else:
+                    self._delete_journal.pop(lid, None)
+                    journal_changed = True
+                continue
+            cur_primary_key = _norm_key(asset.file_path) if asset.file_path else ""
+            entry_primary_key = _norm_key(entry.primary_path) if entry.primary_path else ""
+            if asset.version != entry.asset_version or cur_primary_key != entry_primary_key:
+                self._delete_journal.pop(lid, None)
+                journal_changed = True
+                continue
+
+            accessible_map = {
+                p: self._is_path_parent_accessible_locked(p) for p in entry.file_paths
+            }
+            all_accessible = all(accessible_map.values()) if entry.file_paths else False
+
+            if entry.state in {"prepared", "needs_reconcile"}:
+                all_intact = all_accessible and all(Path(p).is_file() for p in entry.file_paths)
+                if all_intact:
+                    if asset.post_error.startswith((pending_notice_prefix, offline_trash_prefix, trashing_reconcile_prefix)):
+                        asset.post_error = ""
+                        asset.updated_at = now_ts
+                        assets_changed = True
+                    self._missing_ids.discard(entry.asset_id)
+                    self._delete_journal.pop(lid, None)
+                    journal_changed = True
+                else:
+                    if entry.state != "needs_reconcile":
+                        entry.state = "needs_reconcile"
+                        entry.updated_at = now_ts
+                        journal_changed = True
+                    target_err = (
+                        asset.post_error
+                        if asset.post_error.startswith(trashing_reconcile_prefix)
+                        else "上次删除仅完成预检，存储目录离线或文件状态待核对，已保留原素材记录"
+                    )
+                    if asset.post_error != target_err:
+                        asset.post_error = target_err
+                        asset.updated_at = now_ts
+                        assets_changed = True
+                    primary_accessible = bool(entry.primary_path and accessible_map.get(entry.primary_path, False))
+                    if primary_accessible and not Path(entry.primary_path).is_file():
+                        self._missing_ids.add(entry.asset_id)
+                continue
+
+            if entry.state == "trashing":
+                if not all_accessible:
+                    target_err = "上次删除期间存储目录离线，连接目录后将自动核对"
+                    if asset.post_error != target_err:
+                        asset.post_error = target_err
+                        asset.updated_at = now_ts
+                        assets_changed = True
+                    continue
+                missing_paths = [p for p in entry.file_paths if not Path(p).is_file()]
+                if not missing_paths:
+                    if asset.post_error.startswith((offline_trash_prefix, pending_notice_prefix, trashing_reconcile_prefix)):
+                        asset.post_error = ""
+                        asset.updated_at = now_ts
+                        assets_changed = True
+                    self._missing_ids.discard(entry.asset_id)
+                    self._delete_journal.pop(lid, None)
+                    journal_changed = True
+                    continue
+                # Without an explicit commit result, never auto-delete the asset on restart;
+                # preserve the record under needs_reconcile so external moves are not mistaken for trash.
+                entry.state = "needs_reconcile"
+                entry.updated_at = now_ts
+                journal_changed = True
+                target_err = "上次删除未收到回收站结果，文件已不在原路径，已保留原素材记录待核对"
+                if asset.post_error != target_err:
+                    asset.post_error = target_err
+                    asset.updated_at = now_ts
+                    assets_changed = True
+                primary_accessible = bool(entry.primary_path and accessible_map.get(entry.primary_path, False))
+                if primary_accessible and not Path(entry.primary_path).is_file():
+                    self._missing_ids.add(entry.asset_id)
+                continue
+
+            # entry.state == "committing"
+            trashed_keys = {_norm_key(p) for p in entry.trashed_paths}
+            if not entry.failed_paths:
+                primary_explicitly_trashed = bool(
+                    entry.primary_path and _norm_key(entry.primary_path) in trashed_keys
+                )
+                all_gone_verified = all_accessible and all(
+                    not Path(p).is_file() for p in entry.file_paths
+                )
+                if primary_explicitly_trashed or all_gone_verified:
+                    thumb = Path(asset.thumb_path) if asset.thumb_path else self._thumbs_dir / f"{entry.asset_id}.jpg"
+                    thumbs_to_clean.append(thumb)
+                    self._assets.pop(entry.asset_id, None)
+                    self._missing_ids.discard(entry.asset_id)
+                    self._record_deleted_asset_id_locked(entry.asset_id)
+                    result = {
+                        "ok": True,
+                        "id": entry.asset_id,
+                        "file_paths": list(entry.file_paths),
+                    }
+                    entry.state = "committed"
+                    entry.updated_at = now_ts
+                    entry.result = result
+                    self._completed_delete_commits[lid] = (dict(result), time.monotonic() + 300.0)
+                    assets_changed = True
+                    journal_changed = True
+                else:
+                    target_err = "上次删除提交期间存储目录离线，连接目录后将自动核对"
+                    if asset.post_error != target_err:
+                        asset.post_error = target_err
+                        asset.updated_at = now_ts
+                        assets_changed = True
+                continue
+
+            confirmed_gone: list[str] = []
+            still_present: list[str] = []
+            for p in entry.file_paths:
+                pk = _norm_key(p)
+                if pk in trashed_keys or (accessible_map.get(p, False) and not Path(p).is_file()):
+                    confirmed_gone.append(p)
+                else:
+                    still_present.append(p)
+            gone_set = {_norm_key(p) for p in confirmed_gone}
+            if asset.subtitle_path and _norm_key(asset.subtitle_path) in gone_set:
+                asset.subtitle_path = ""
+                asset.has_subtitles = False
+            if asset.raw_path and _norm_key(asset.raw_path) in gone_set:
+                primary_survives = bool(
+                    asset.file_path and _norm_key(asset.file_path) not in gone_set
+                )
+                asset.raw_path = asset.file_path if primary_survives else ""
+            primary_gone = bool(asset.file_path and _norm_key(asset.file_path) in gone_set)
+            if primary_gone:
+                self._missing_ids.add(entry.asset_id)
+                asset.post_error = "部分删除：主文件已移至回收站，部分伴随文件因占用未移除，可从回收站还原或解除占用后重试"
+            else:
+                asset.post_error = "部分删除：部分伴随文件未能移至回收站"
+            asset.updated_at = now_ts
+            asset.version += 1
+            partial_result = {
+                "ok": False,
+                "partial": True,
+                "id": entry.asset_id,
+                "trashed_paths": confirmed_gone,
+                "failed_paths": still_present or list(entry.failed_paths),
+                "asset": self._serialize_asset_locked(asset),
+            }
+            entry.state = "committed"
+            entry.updated_at = now_ts
+            entry.result = partial_result
+            self._completed_delete_commits[lid] = (dict(partial_result), time.monotonic() + 300.0)
+            assets_changed = True
+            journal_changed = True
+
+        if len(self._recently_deleted_ids) > 2000:
+            self._recently_deleted_ids = set(list(self._recently_deleted_ids)[-500:])
+        if assets_changed:
+            self._save_locked()
+        if journal_changed:
+            try:
+                self._save_delete_journal_locked()
+            except OSError:
+                pass
+        return thumbs_to_clean
+
     def reconcile_on_startup(self, scan_dirs: list[Path] | None = None) -> int:
-        """Delete orphan .part files and recover interrupted writing/processing assets."""
-        cleaned_parts = self.purge_part_files(scan_dirs)
+        """Delete orphan OBA temp files, recover interrupted assets, and warm missing-file cache."""
+        journal_thumbs: list[Path] = []
+        with self._lock:
+            self._shutdown_requested = False
+            self._pending_remux_jobs = []
+            self._reconcile_publish_journal_locked()
+            journal_thumbs = self._reconcile_delete_journal_locked()
+        for thumb in journal_thumbs:
+            if thumb.is_file():
+                try:
+                    thumb.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         with self._lock:
             changed = False
             remove_ids: list[str] = []
-            for asset_id, asset in self._assets.items():
+            pending_jobs: list[tuple[str, bool, bool]] = []
+            active_publish_asset_ids = {
+                plan.primary_asset_id for plan in self._publish_journal.values()
+            } | {
+                item.asset_id
+                for plan in self._publish_journal.values()
+                for item in plan.items
+            }
+            for asset_id, asset in list(self._assets.items()):
                 if asset.status not in {"writing", "processing"}:
+                    if asset.status == "ready" and asset.pending_remux and asset.container in {"ts", "flv", "mkv"}:
+                        candidate = self._pick_intact_candidate(asset)
+                        if candidate is not None:
+                            self._missing_ids.discard(asset_id)
+                            pending_jobs.append((
+                                asset_id,
+                                bool(asset.pending_remux.get("reencode_h264", False)),
+                                bool(asset.pending_remux.get("delete_raw", True)),
+                            ))
+                        else:
+                            self._missing_ids.add(asset_id)
                     continue
+                if asset_id in active_publish_asset_ids:
+                    continue
+
+                session_dir = Path(asset.file_path).parent if asset.file_path else None
+                if (
+                    asset.status == "writing"
+                    and session_dir is not None
+                    and session_dir.name.startswith(".oba_session_")
+                ):
+                    publish_dir = session_dir.parent
+                    if not publish_dir.is_dir():
+                        self._missing_ids.add(asset_id)
+                        continue
+                    staged_media: list[Path] = []
+                    if session_dir.is_dir():
+                        try:
+                            staged_media = sorted(
+                                [
+                                    p
+                                    for p in session_dir.iterdir()
+                                    if p.is_file()
+                                    and p.suffix.lower() in SCAN_MEDIA_EXTENSIONS
+                                    and p.stat().st_size > 0
+                                ],
+                                key=lambda p: p.name,
+                            )
+                        except OSError:
+                            staged_media = []
+                    if staged_media:
+                        now_ts = time.time()
+                        for idx, staged in enumerate(staged_media):
+                            final_file, final_srt = self._publish_staged_file(
+                                staged, publish_dir, asset_id=asset_id
+                            )
+                            container = final_file.suffix.lstrip(".").lower() or asset.container
+                            try:
+                                meta = self.probe_media(final_file)
+                                item_status = "ready"
+                            except Exception:
+                                meta = {
+                                    "duration_sec": 0.0,
+                                    "width": 0,
+                                    "height": 0,
+                                    "codec": "",
+                                    "has_video": container not in {"mp3", "m4a"},
+                                    "has_audio": True,
+                                    "size_bytes": final_file.stat().st_size if final_file.is_file() else 0,
+                                }
+                                item_status = "corrupted"
+                            target_id = asset_id if idx == 0 else uuid.uuid4().hex[:12]
+                            thumb = (
+                                self.extract_thumbnail(final_file, target_id)
+                                if (item_status == "ready" and meta["has_video"])
+                                else None
+                            )
+                            if idx == 0:
+                                target_asset = asset
+                            else:
+                                target_asset = MediaAsset(
+                                    id=target_id,
+                                    room_id=asset.room_id,
+                                    platform=asset.platform,
+                                    anchor_name=asset.anchor_name,
+                                    title=asset.title,
+                                    file_path=str(final_file),
+                                    raw_path=str(final_file),
+                                    created_at=now_ts + idx * 0.01,
+                                    updated_at=now_ts,
+                                )
+                                self._assets[target_id] = target_asset
+                            target_asset.file_path = str(final_file)
+                            target_asset.raw_path = str(final_file)
+                            target_asset.container = container
+                            target_asset.codec = meta["codec"] or target_asset.codec
+                            target_asset.width = meta["width"]
+                            target_asset.height = meta["height"]
+                            target_asset.duration_sec = meta["duration_sec"]
+                            target_asset.size_bytes = meta["size_bytes"]
+                            try:
+                                target_asset.file_mtime_ns = final_file.stat().st_mtime_ns
+                            except OSError:
+                                pass
+                            target_asset.status = item_status
+                            target_asset.has_subtitles = final_srt is not None
+                            target_asset.subtitle_path = str(final_srt) if final_srt else ""
+                            target_asset.has_thumb = thumb is not None
+                            target_asset.thumb_path = str(thumb) if thumb else ""
+                            target_asset.post_progress = 0
+                            target_asset.updated_at = time.time()
+                            target_asset.version += 1
+                            self._missing_ids.discard(target_id)
+                        changed = True
+                    else:
+                        remove_ids.append(asset_id)
+                        changed = True
+                    self.cleanup_capture_session_dir(session_dir)
+                    continue
+
                 candidate = self._pick_intact_candidate(asset)
                 if candidate is not None:
                     asset.file_path = str(candidate)
                     asset.container = candidate.suffix.lstrip(".").lower() or asset.container
                     asset.post_progress = 0
                     asset.updated_at = time.time()
+                    asset.version += 1
                     try:
                         meta = self.probe_media(candidate)
                         asset.status = "ready"
@@ -608,8 +2224,16 @@ class AssetStore:
                             if thumb:
                                 asset.thumb_path = str(thumb)
                                 asset.has_thumb = True
+                        self._missing_ids.discard(asset_id)
+                        if asset.pending_remux and asset.container in {"ts", "flv", "mkv"}:
+                            pending_jobs.append((
+                                asset_id,
+                                bool(asset.pending_remux.get("reencode_h264", False)),
+                                bool(asset.pending_remux.get("delete_raw", True)),
+                            ))
                     except Exception:
                         asset.status = "corrupted"
+                        asset.pending_remux = None
                         asset.size_bytes = candidate.stat().st_size if candidate.exists() else 0
                     changed = True
                 else:
@@ -618,16 +2242,39 @@ class AssetStore:
                     )
                     if existing_zero:
                         asset.status = "corrupted"
+                        asset.pending_remux = None
                         asset.post_progress = 0
                         asset.updated_at = time.time()
+                        asset.version += 1
+                        changed = True
+                    elif asset.status == "processing" or asset.pending_remux is not None or asset.size_bytes > 0:
+                        asset.status = "ready"
+                        asset.post_progress = 0
+                        asset.post_error = "原片路径暂不可访问，请连接存储目录后重试转封装"
+                        asset.updated_at = time.time()
+                        asset.version += 1
+                        self._missing_ids.add(asset_id)
                         changed = True
                     else:
                         remove_ids.append(asset_id)
                         changed = True
             for asset_id in remove_ids:
                 self._assets.pop(asset_id, None)
+                self._missing_ids.discard(asset_id)
             if changed:
                 self._save_locked()
+            self._pending_remux_jobs = pending_jobs
+            total_assets = len(self._assets)
+        cleaned_parts = self.purge_part_files(scan_dirs)
+
+        if total_assets <= 200:
+            self.refresh_missing_cache()
+        else:
+            threading.Thread(
+                target=self.refresh_missing_cache,
+                daemon=True,
+                name="asset-missing-warmup",
+            ).start()
         return cleaned_parts
 
     @staticmethod
@@ -667,92 +2314,298 @@ class AssetStore:
             updated_at=now,
         )
         with self._lock:
+            target_key = _norm_key(file_path)
+            for existing in self._assets.values():
+                if (existing.file_path and _norm_key(existing.file_path) == target_key) or (
+                    existing.raw_path and _norm_key(existing.raw_path) == target_key
+                ):
+                    raise FileExistsError(f"目标输出路径已被现有素材占用：{file_path.name}")
             self._assets[asset.id] = asset
             self._ref_counts[asset.id] = self._ref_counts.get(asset.id, 0) + 1
-            self._save_locked()
+            try:
+                self._save_locked()
+            except Exception:
+                self._assets.pop(asset.id, None)
+                self._dec_ref_locked(asset.id)
+                raise
         return asset
 
     def finish_writing_asset(
         self,
         primary_asset_id: str,
         produced_files: list[Path],
+        *,
+        publish_dir: Path | None = None,
+        session_dir: Path | None = None,
     ) -> list[MediaAsset]:
-        valid_files = [path for path in produced_files if path.is_file() and path.stat().st_size > 0]
+        if session_dir is not None:
+            valid_staged = [
+                path
+                for path in produced_files
+                if _is_within_dir(path, session_dir) and path.is_file() and path.stat().st_size > 0
+            ]
+        else:
+            valid_staged = [path for path in produced_files if path.is_file() and path.stat().st_size > 0]
+
+        now = time.time()
+        plan: _PublishPlan | None = None
+        primary_snapshot: tuple[str, str, str, str, int, float, float, float, int, int, str, bool, str, bool, str, str, float, int] | None = None
         with self._lock:
             primary = self._assets.get(primary_asset_id)
-            next_ref = self._ref_counts.get(primary_asset_id, 0) - 1
-            if next_ref <= 0:
-                self._ref_counts.pop(primary_asset_id, None)
-            else:
-                self._ref_counts[primary_asset_id] = next_ref
             if primary is None:
+                self._dec_ref_locked(primary_asset_id)
+                if session_dir is not None:
+                    self.cleanup_capture_session_dir(session_dir)
                 return []
-            if not valid_files:
+            if not valid_staged:
+                self._dec_ref_locked(primary_asset_id)
                 self._assets.pop(primary_asset_id, None)
+                self._missing_ids.discard(primary_asset_id)
                 self._save_locked()
+                if session_dir is not None:
+                    self.cleanup_capture_session_dir(session_dir)
                 return []
+
+            primary_snapshot = (
+                primary.file_path,
+                primary.raw_path,
+                primary.container,
+                primary.codec,
+                primary.width,
+                primary.height,
+                primary.duration_sec,
+                primary.size_bytes,
+                primary.file_mtime_ns,
+                primary.version,
+                primary.status,
+                primary.has_subtitles,
+                primary.subtitle_path,
+                primary.has_thumb,
+                primary.thumb_path,
+                primary.post_error,
+                primary.updated_at,
+                0,
+            )
+
+            if publish_dir is not None:
+                plan_id = uuid.uuid4().hex[:12]
+                plan_items: list[_PublishPlanItem] = []
+                for idx, staged_path in enumerate(valid_staged):
+                    srt_cand = staged_path.with_suffix(".srt")
+                    has_srt_cand = srt_cand.is_file() and srt_cand.stat().st_size > 0
+                    src_size, src_fp = _compute_file_fingerprint(staged_path)
+                    srt_size, srt_fp = (
+                        _compute_file_fingerprint(srt_cand) if has_srt_cand else (0, "")
+                    )
+                    plan_items.append(
+                        _PublishPlanItem(
+                            asset_id=primary_asset_id if idx == 0 else uuid.uuid4().hex[:12],
+                            staged_path=str(staged_path),
+                            staged_srt=str(srt_cand) if has_srt_cand else "",
+                            source_size=src_size,
+                            source_fingerprint=src_fp,
+                            srt_size=srt_size,
+                            srt_fingerprint=srt_fp,
+                        )
+                    )
+                plan = _PublishPlan(
+                    plan_id=plan_id,
+                    primary_asset_id=primary_asset_id,
+                    room_id=primary.room_id,
+                    platform=primary.platform,
+                    anchor_name=primary.anchor_name,
+                    title=primary.title,
+                    container=primary.container,
+                    session_dir=str(session_dir) if session_dir is not None else "",
+                    publish_dir=str(publish_dir),
+                    created_at=now,
+                    items=plan_items,
+                )
+                self._publish_journal[plan_id] = plan
+                self._active_publish_plans.add(plan_id)
+                try:
+                    self._save_publish_journal_locked()
+                except Exception:
+                    self._active_publish_plans.discard(plan_id)
+                    self._publish_journal.pop(plan_id, None)
+                    self._dec_ref_locked(primary_asset_id)
+                    raise
 
         published: list[MediaAsset] = []
-        now = time.time()
-        for index, file_path in enumerate(valid_files):
-            container = file_path.suffix.lstrip(".").lower() or "ts"
-            srt_candidate = file_path.with_suffix(".srt")
-            has_srt = srt_candidate.is_file() and srt_candidate.stat().st_size > 0
-            try:
-                meta = self.probe_media(file_path)
-                status = "ready"
-            except Exception:
-                meta = {
-                    "duration_sec": 0.0,
-                    "width": 0,
-                    "height": 0,
-                    "codec": "",
-                    "has_video": container not in {"mp3", "m4a"},
-                    "has_audio": True,
-                    "size_bytes": file_path.stat().st_size,
-                }
-                status = "corrupted"
-
-            target_id = primary_asset_id if index == 0 else uuid.uuid4().hex[:12]
-            thumb_path = self.extract_thumbnail(file_path, target_id) if (status == "ready" and meta["has_video"]) else None
-
-            with self._lock:
-                if index == 0:
-                    asset = self._assets[primary_asset_id]
-                else:
-                    asset = MediaAsset(
-                        id=target_id,
-                        room_id=primary.room_id,
-                        platform=primary.platform,
-                        anchor_name=primary.anchor_name,
-                        title=primary.title,
-                        file_path=str(file_path),
-                        raw_path=str(file_path),
-                        created_at=now + index * 0.01,
-                        updated_at=now,
+        all_saved = False
+        try:
+            iter_entries = (
+                list(enumerate(zip(valid_staged, plan.items)))
+                if plan is not None
+                else [(idx, (sp, None)) for idx, sp in enumerate(valid_staged)]
+            )
+            for index, (staged_path, plan_item) in iter_entries:
+                if publish_dir is not None:
+                    file_path, srt_path_obj = self._publish_staged_file(
+                        staged_path,
+                        publish_dir,
+                        asset_id=primary_asset_id,
+                        on_target_reserved=(
+                            (lambda cf, cs, it=plan_item: self._record_plan_item_target(it, cf, cs))
+                            if plan_item is not None
+                            else None
+                        ),
                     )
-                    self._assets[target_id] = asset
-                asset.file_path = str(file_path)
-                asset.raw_path = str(file_path)
-                asset.container = container
-                asset.codec = meta["codec"]
-                asset.width = meta["width"]
-                asset.height = meta["height"]
-                asset.duration_sec = meta["duration_sec"]
-                asset.size_bytes = meta["size_bytes"]
+                    has_srt = srt_path_obj is not None
+                    srt_candidate = srt_path_obj
+                    srt_still_pending = False
+                    if plan_item is not None and plan_item.staged_srt:
+                        staged_srt_path = Path(plan_item.staged_srt)
+                        try:
+                            srt_still_pending = staged_srt_path.is_file() and staged_srt_path.stat().st_size > 0
+                        except OSError:
+                            srt_still_pending = False
+                    if plan_item is not None:
+                        with self._lock:
+                            plan_item.target_path = str(file_path)
+                            plan_item.target_srt = str(srt_path_obj) if srt_path_obj else ""
+                            plan_item.published = True
+                            plan_item.srt_published = (not bool(plan_item.staged_srt)) or (
+                                srt_path_obj is not None and not srt_still_pending
+                            )
+                            try:
+                                self._save_publish_journal_locked()
+                            except OSError:
+                                pass
+                else:
+                    file_path = staged_path
+                    srt_candidate = file_path.with_suffix(".srt")
+                    has_srt = srt_candidate.is_file() and srt_candidate.stat().st_size > 0
+                    srt_still_pending = False
+                container = file_path.suffix.lstrip(".").lower() or "ts"
                 try:
-                    asset.file_mtime_ns = file_path.stat().st_mtime_ns
-                except OSError:
-                    pass
-                asset.status = status
-                asset.has_subtitles = has_srt
-                asset.subtitle_path = str(srt_candidate) if has_srt else ""
-                asset.has_thumb = thumb_path is not None
-                asset.thumb_path = str(thumb_path) if thumb_path else ""
-                asset.updated_at = time.time()
-                published.append(asset)
+                    meta = self.probe_media(file_path)
+                    status = "ready"
+                except Exception:
+                    meta = {
+                        "duration_sec": 0.0,
+                        "width": 0,
+                        "height": 0,
+                        "codec": "",
+                        "has_video": container not in {"mp3", "m4a"},
+                        "has_audio": True,
+                        "size_bytes": file_path.stat().st_size,
+                    }
+                    status = "corrupted"
+
+                target_id = (
+                    plan_item.asset_id
+                    if plan_item is not None
+                    else (primary_asset_id if index == 0 else uuid.uuid4().hex[:12])
+                )
+                thumb_path = (
+                    self.extract_thumbnail(file_path, target_id)
+                    if (status == "ready" and meta["has_video"])
+                    else None
+                )
+
+                with self._lock:
+                    inserted_new = False
+                    if index == 0:
+                        asset = self._assets[primary_asset_id]
+                    else:
+                        asset = MediaAsset(
+                            id=target_id,
+                            room_id=primary.room_id,
+                            platform=primary.platform,
+                            anchor_name=primary.anchor_name,
+                            title=primary.title,
+                            file_path=str(file_path),
+                            raw_path=str(file_path),
+                            created_at=now + index * 0.01,
+                            updated_at=now,
+                        )
+                        self._assets[target_id] = asset
+                        inserted_new = True
+                    asset.file_path = str(file_path)
+                    asset.raw_path = str(file_path)
+                    asset.container = container
+                    asset.codec = meta["codec"]
+                    asset.width = meta["width"]
+                    asset.height = meta["height"]
+                    asset.duration_sec = meta["duration_sec"]
+                    asset.size_bytes = meta["size_bytes"]
+                    try:
+                        asset.file_mtime_ns = file_path.stat().st_mtime_ns
+                    except OSError:
+                        pass
+                    asset.status = status
+                    asset.has_subtitles = has_srt
+                    asset.subtitle_path = str(srt_candidate) if (has_srt and srt_candidate is not None) else ""
+                    asset.has_thumb = thumb_path is not None
+                    asset.thumb_path = str(thumb_path) if thumb_path else ""
+                    if srt_still_pending and not has_srt:
+                        asset.post_error = PENDING_SRT_NOTICE
+                    asset.updated_at = time.time()
+                    asset.version += 1
+                    was_missing = target_id in self._missing_ids
+                    self._missing_ids.discard(target_id)
+                    try:
+                        self._save_locked()
+                    except Exception:
+                        if inserted_new:
+                            self._assets.pop(target_id, None)
+                        elif index == 0 and primary_snapshot is not None:
+                            (
+                                asset.file_path,
+                                asset.raw_path,
+                                asset.container,
+                                asset.codec,
+                                asset.width,
+                                asset.height,
+                                asset.duration_sec,
+                                asset.size_bytes,
+                                asset.file_mtime_ns,
+                                asset.version,
+                                asset.status,
+                                asset.has_subtitles,
+                                asset.subtitle_path,
+                                asset.has_thumb,
+                                asset.thumb_path,
+                                asset.post_error,
+                                asset.updated_at,
+                                _,
+                            ) = primary_snapshot
+                        if was_missing:
+                            self._missing_ids.add(target_id)
+                        raise
+                    if plan_item is not None:
+                        with self._lock:
+                            plan_item.saved = True
+                            plan_item.committed_version = asset.version
+                            plan_item.srt_published = (not bool(plan_item.staged_srt)) or (
+                                has_srt and not srt_still_pending
+                            )
+                            plan_item.srt_saved = plan_item.srt_published
+                            try:
+                                self._save_publish_journal_locked()
+                            except OSError:
+                                pass
+                    published.append(asset)
+
+            all_items_complete = plan is None or all(
+                it.saved and ((not it.staged_srt) or it.srt_saved) for it in plan.items
+            )
+            all_saved = all_items_complete
+            if plan is not None and all_items_complete:
+                with self._lock:
+                    self._publish_journal.pop(plan.plan_id, None)
+                    try:
+                        self._save_publish_journal_locked()
+                    except OSError:
+                        self._publish_journal[plan.plan_id] = plan
+        finally:
             with self._lock:
-                self._save_locked()
+                if plan is not None:
+                    self._active_publish_plans.discard(plan.plan_id)
+                self._dec_ref_locked(primary_asset_id)
+            if session_dir is not None and all_saved:
+                self.cleanup_capture_session_dir(session_dir)
         return published
 
     def remux_asset_to_mp4(
@@ -766,148 +2619,194 @@ class AssetStore:
             asset = self._assets.get(asset_id)
             if asset is None:
                 raise AssetNotFoundError(f"找不到素材：{asset_id}")
-            if self._ref_counts.get(asset_id, 0) > 0 or asset.status in {"writing", "processing"}:
+            if self._is_busy_locked(asset_id, asset):
                 raise AssetBusyError("素材当前正在占用中，无法转封装。")
             src_path = Path(asset.raw_path or asset.file_path)
             if not src_path.is_file() or src_path.stat().st_size <= 0:
                 raise RuntimeError("原始录制文件不存在或为空。")
             if reencode_h264 and src_path.suffix.lower() == ".mp4":
-                target_path = src_path.with_name(f"{src_path.stem}_h264.mp4")
+                desired_name = f"{src_path.stem}_h264.mp4"
             elif src_path.suffix.lower() != ".mp4":
-                target_path = src_path.with_suffix(".mp4")
+                desired_name = f"{src_path.stem}.mp4"
             else:
-                target_path = src_path.with_name(f"{src_path.stem}_remux.mp4")
-            part_path = target_path.with_name(f"{target_path.name}.part")
+                desired_name = f"{src_path.stem}_remux.mp4"
+            target_path = self._reserve_unique_path_locked(src_path.parent, desired_name)
+            part_path = target_path.with_name(f"{target_path.name}.{asset_id[:6]}{MANAGED_PART_SUFFIX}")
             duration_hint = asset.duration_sec
 
-        with self._hold_ref(asset_id):
-            with self._lock:
-                current = self._assets[asset_id]
-                current.status = "processing"
-                current.post_progress = 0
-                current.post_error = ""
-                current.updated_at = time.time()
-                self._save_locked()
+        try:
+            with self._hold_ref(asset_id):
+                prev_status = "ready"
+                prev_pending: dict[str, Any] | None = None
+                remux_started = False
+                proc: subprocess.Popen[Any] | None = None
+                try:
+                    with self._lock:
+                        if self._shutdown_requested:
+                            raise RuntimeError("应用正在退出，已保留原始文件。")
+                        current = self._assets[asset_id]
+                        prev_status = current.status if current.status != "processing" else "ready"
+                        prev_pending = dict(current.pending_remux) if isinstance(current.pending_remux, dict) else None
+                        current.status = "processing"
+                        current.post_progress = 0
+                        current.post_error = ""
+                        current.pending_remux = {
+                            "reencode_h264": bool(reencode_h264),
+                            "delete_raw": bool(delete_raw),
+                        }
+                        current.updated_at = time.time()
+                        self._save_locked()
 
-            ffmpeg = self._ffmpeg_finder()
-            command = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-progress",
-                "pipe:1",
-                "-nostats",
-                "-i",
-                str(src_path),
-                "-map",
-                "0:v?",
-                "-map",
-                "0:a?",
-            ]
-            if reencode_h264:
-                command.extend([
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "23",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                ])
-            else:
-                command.extend(["-c", "copy"])
-            command.extend(["-movflags", "+faststart", "-f", "mp4", str(part_path)])
+                    self._register_temp_path(part_path, asset_id)
+                    ffmpeg = self._ffmpeg_finder()
+                    command = [
+                        ffmpeg,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-progress",
+                        "pipe:1",
+                        "-nostats",
+                        "-i",
+                        str(src_path),
+                        "-map",
+                        "0:v?",
+                        "-map",
+                        "0:a?",
+                    ]
+                    if reencode_h264:
+                        command.extend([
+                            "-c:v",
+                            "libx264",
+                            "-preset",
+                            "veryfast",
+                            "-crf",
+                            "23",
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            "192k",
+                        ])
+                    else:
+                        command.extend(["-c", "copy"])
+                    command.extend(["-movflags", "+faststart", "-f", "mp4", str(part_path)])
 
-            try:
-                proc = subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="ignore",
-                    **_hidden_subprocess_kwargs(),
-                )
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    if raw_line.startswith("out_time_us=") and duration_hint > 0:
+                    proc = subprocess.Popen(
+                        command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="ignore",
+                        **_hidden_subprocess_kwargs(),
+                    )
+                    remux_started = True
+                    with self._lock:
+                        self._active_post_procs[asset_id] = proc
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        if raw_line.startswith("out_time_us=") and duration_hint > 0:
+                            try:
+                                out_us = int(raw_line.split("=", 1)[1].strip())
+                                pct = min(99, max(1, int((out_us / 1_000_000.0) / duration_hint * 100)))
+                                with self._lock:
+                                    if asset_id in self._assets:
+                                        self._assets[asset_id].post_progress = pct
+                            except ValueError:
+                                pass
+                    stderr_text = proc.stderr.read() if proc.stderr else ""
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except (OSError, ValueError):
+                                pass
+                    returncode = proc.wait()
+                    with self._lock:
+                        self._active_post_procs.pop(asset_id, None)
+                    if self._shutdown_requested and returncode != 0:
+                        raise RuntimeError("应用正在退出，已保留原始文件。")
+                    if returncode != 0:
+                        raise RuntimeError(stderr_text.strip() or f"FFmpeg 转封装失败 (exit {returncode})")
+                    if not part_path.is_file() or part_path.stat().st_size <= 0:
+                        raise RuntimeError("生成的临时 MP4 文件为空。")
+
+                    meta = self.probe_media(part_path)
+                    target_path = self._publish_part_no_overwrite(
+                        part_path, src_path.parent, desired_name, target_path
+                    )
+                    thumb = self.extract_thumbnail(target_path, asset_id) if meta["has_video"] else None
+
+                    with self._lock:
+                        published = self._assets[asset_id]
+                        published.file_path = str(target_path)
+                        published.container = "mp4"
+                        published.codec = meta["codec"] or published.codec
+                        published.width = meta["width"]
+                        published.height = meta["height"]
+                        published.duration_sec = meta["duration_sec"]
+                        published.size_bytes = meta["size_bytes"]
                         try:
-                            out_us = int(raw_line.split("=", 1)[1].strip())
-                            pct = min(99, max(1, int((out_us / 1_000_000.0) / duration_hint * 100)))
+                            published.file_mtime_ns = target_path.stat().st_mtime_ns
+                        except OSError:
+                            pass
+                        published.status = "ready"
+                        published.post_progress = 100
+                        published.post_error = ""
+                        published.pending_remux = None
+                        if thumb:
+                            published.thumb_path = str(thumb)
+                            published.has_thumb = True
+                        published.updated_at = time.time()
+                        published.version += 1
+                        self._missing_ids.discard(asset_id)
+                        self._save_locked()
+
+                    if delete_raw and _norm_key(src_path) != _norm_key(target_path) and src_path.is_file():
+                        try:
+                            src_path.unlink()
                             with self._lock:
                                 if asset_id in self._assets:
-                                    self._assets[asset_id].post_progress = pct
-                        except ValueError:
+                                    self._assets[asset_id].raw_path = ""
+                                    self._assets[asset_id].version += 1
+                                    self._save_locked()
+                        except OSError:
                             pass
-                stderr_text = proc.stderr.read() if proc.stderr else ""
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        try:
-                            pipe.close()
-                        except (OSError, ValueError):
-                            pass
-                returncode = proc.wait()
-                if returncode != 0:
-                    raise RuntimeError(stderr_text.strip() or f"FFmpeg 转封装失败 (exit {returncode})")
-                if not part_path.is_file() or part_path.stat().st_size <= 0:
-                    raise RuntimeError("生成的临时 MP4 文件为空。")
 
-                meta = self.probe_media(part_path)
-                os.replace(part_path, target_path)
-                thumb = self.extract_thumbnail(target_path, asset_id) if meta["has_video"] else None
-
-                with self._lock:
-                    published = self._assets[asset_id]
-                    published.file_path = str(target_path)
-                    published.container = "mp4"
-                    published.codec = meta["codec"] or published.codec
-                    published.width = meta["width"]
-                    published.height = meta["height"]
-                    published.duration_sec = meta["duration_sec"]
-                    published.size_bytes = meta["size_bytes"]
-                    try:
-                        published.file_mtime_ns = target_path.stat().st_mtime_ns
-                    except OSError:
-                        pass
-                    published.status = "ready"
-                    published.post_progress = 100
-                    published.post_error = ""
-                    if thumb:
-                        published.thumb_path = str(thumb)
-                        published.has_thumb = True
-                    published.updated_at = time.time()
-                    self._save_locked()
-
-                if delete_raw and src_path != target_path and src_path.is_file():
-                    try:
-                        src_path.unlink()
-                        with self._lock:
-                            if asset_id in self._assets:
-                                self._assets[asset_id].raw_path = ""
+                    with self._lock:
+                        return self._serialize_asset_locked(self._assets[asset_id])
+                except Exception as exc:
+                    part_path.unlink(missing_ok=True)
+                    with self._lock:
+                        self._active_post_procs.pop(asset_id, None)
+                        if asset_id in self._assets:
+                            rollback = self._assets[asset_id]
+                            rollback.status = prev_status
+                            rollback.post_progress = 0
+                            rollback.post_error = str(exc)
+                            if not remux_started:
+                                rollback.pending_remux = prev_pending
+                            elif not self._shutdown_requested:
+                                rollback.pending_remux = None
+                            rollback.updated_at = time.time()
+                            rollback.version += 1
+                            try:
                                 self._save_locked()
+                            except OSError:
+                                pass
+                    raise
+                finally:
+                    with self._lock:
+                        self._active_post_procs.pop(asset_id, None)
+                    try:
+                        self._unregister_temp_path(part_path)
                     except OSError:
                         pass
-
-                with self._lock:
-                    return self._serialize_asset_locked(self._assets[asset_id])
-            except Exception as exc:
-                part_path.unlink(missing_ok=True)
-                with self._lock:
-                    if asset_id in self._assets:
-                        rollback = self._assets[asset_id]
-                        rollback.status = "ready"
-                        rollback.post_progress = 0
-                        rollback.post_error = str(exc)
-                        rollback.updated_at = time.time()
-                        self._save_locked()
-                raise
+        finally:
+            self._release_reserved_path(target_path)
 
     def trim_asset(
         self,
@@ -935,87 +2834,100 @@ class AssetStore:
                 raise RuntimeError(f"暂不支持对 {ext} 容器进行无损截取。")
             clip_id = uuid.uuid4().hex[:12]
             safe_stem = _sanitize_filename(title or f"{src_path.stem}_clip_{int(start_sec)}-{int(end_sec)}")
-            out_path = src_path.with_name(f"{safe_stem}_{clip_id[:6]}.{ext}")
-            part_path = out_path.with_name(f"{out_path.name}.part")
+            desired_name = f"{safe_stem}_{clip_id[:6]}.{ext}"
+            out_path = self._reserve_unique_path_locked(src_path.parent, desired_name)
+            part_path = out_path.with_name(f"{out_path.name}{MANAGED_PART_SUFFIX}")
 
-        with self._hold_ref(asset_id):
-            ffmpeg = self._ffmpeg_finder()
-            command = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{start_sec:.3f}",
-                "-to",
-                f"{end_sec:.3f}",
-                "-i",
-                str(src_path),
-                "-map",
-                "0:v?",
-                "-map",
-                "0:a?",
-                "-c",
-                "copy",
-                "-avoid_negative_ts",
-                "make_zero",
-            ]
-            if fmt == "mp4":
-                command.extend(["-movflags", "+faststart"])
-            command.extend(["-f", fmt, str(part_path)])
-
-            try:
-                proc = subprocess.run(
-                    command,
-                    capture_output=True,
-                    timeout=180,
-                    **_hidden_subprocess_kwargs(),
-                )
-                if proc.returncode != 0:
-                    stderr = proc.stderr.decode("utf-8", errors="ignore").strip()
-                    raise RuntimeError(stderr or f"FFmpeg 截取失败 (exit {proc.returncode})")
-                if not part_path.is_file() or part_path.stat().st_size <= 0:
-                    raise RuntimeError("截取产物为空，请扩大截取区间后重试。")
-                meta = self.probe_media(part_path)
-                os.replace(part_path, out_path)
-                thumb = self.extract_thumbnail(out_path, clip_id) if meta["has_video"] else None
-                now = time.time()
+        try:
+            with self._hold_ref(asset_id):
                 try:
-                    mtime_ns = out_path.stat().st_mtime_ns
-                except OSError:
-                    mtime_ns = 0
-                clip = MediaAsset(
-                    id=clip_id,
-                    room_id=source.room_id,
-                    platform=source.platform,
-                    anchor_name=source.anchor_name,
-                    title=title.strip() or f"{source.title or source.anchor_name} (片段)",
-                    file_path=str(out_path),
-                    thumb_path=str(thumb) if thumb else "",
-                    has_thumb=thumb is not None,
-                    container=ext,
-                    codec=meta["codec"] or source.codec,
-                    width=meta["width"],
-                    height=meta["height"],
-                    duration_sec=meta["duration_sec"],
-                    size_bytes=meta["size_bytes"],
-                    status="ready",
-                    tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
-                    parent_asset_id=source.id,
-                    clip_range=[round(start_sec, 2), round(end_sec, 2)],
-                    file_mtime_ns=mtime_ns,
-                    source="clip",
-                    created_at=now,
-                    updated_at=now,
-                )
-                with self._lock:
-                    self._assets[clip.id] = clip
-                    self._save_locked()
-                    return self._serialize_asset_locked(clip)
-            except Exception:
-                part_path.unlink(missing_ok=True)
-                raise
+                    self._register_temp_path(part_path, asset_id)
+                    ffmpeg = self._ffmpeg_finder()
+                    command = [
+                        ffmpeg,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{start_sec:.3f}",
+                        "-to",
+                        f"{end_sec:.3f}",
+                        "-i",
+                        str(src_path),
+                        "-map",
+                        "0:v?",
+                        "-map",
+                        "0:a?",
+                        "-c",
+                        "copy",
+                        "-avoid_negative_ts",
+                        "make_zero",
+                    ]
+                    if fmt == "mp4":
+                        command.extend(["-movflags", "+faststart"])
+                    command.extend(["-f", fmt, str(part_path)])
+
+                    proc = subprocess.run(
+                        command,
+                        capture_output=True,
+                        timeout=180,
+                        **_hidden_subprocess_kwargs(),
+                    )
+                    if proc.returncode != 0:
+                        stderr = proc.stderr.decode("utf-8", errors="ignore").strip()
+                        raise RuntimeError(stderr or f"FFmpeg 截取失败 (exit {proc.returncode})")
+                    if not part_path.is_file() or part_path.stat().st_size <= 0:
+                        raise RuntimeError("截取产物为空，请扩大截取区间后重试。")
+                    meta = self.probe_media(part_path)
+                    out_path = self._publish_part_no_overwrite(
+                        part_path, src_path.parent, desired_name, out_path
+                    )
+                    thumb = self.extract_thumbnail(out_path, clip_id) if meta["has_video"] else None
+                    now = time.time()
+                    try:
+                        mtime_ns = out_path.stat().st_mtime_ns
+                    except OSError:
+                        mtime_ns = 0
+                    clip = MediaAsset(
+                        id=clip_id,
+                        room_id=source.room_id,
+                        platform=source.platform,
+                        anchor_name=source.anchor_name,
+                        title=title.strip() or f"{source.title or source.anchor_name} (片段)",
+                        file_path=str(out_path),
+                        thumb_path=str(thumb) if thumb else "",
+                        has_thumb=thumb is not None,
+                        container=ext,
+                        codec=meta["codec"] or source.codec,
+                        width=meta["width"],
+                        height=meta["height"],
+                        duration_sec=meta["duration_sec"],
+                        size_bytes=meta["size_bytes"],
+                        status="ready",
+                        tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
+                        parent_asset_id=source.id,
+                        clip_range=[round(start_sec, 2), round(end_sec, 2)],
+                        file_mtime_ns=mtime_ns,
+                        source="clip",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    with self._lock:
+                        self._assets[clip.id] = clip
+                        self._missing_ids.discard(clip.id)
+                        self._save_locked()
+                        return self._serialize_asset_locked(clip)
+                except Exception:
+                    part_path.unlink(missing_ok=True)
+                    raise
+                finally:
+                    try:
+                        self._unregister_temp_path(part_path)
+                    except OSError:
+                        pass
+        finally:
+            self._release_reserved_path(out_path)
 
     def concat_assets(self, asset_ids: list[str], title: str = "") -> dict[str, Any]:
         ordered_ids: list[str] = []
@@ -1031,7 +2943,7 @@ class AssetStore:
                 item = self._assets.get(aid)
                 if item is None:
                     raise AssetNotFoundError(f"找不到素材：{aid}")
-                if item.status != "ready":
+                if self._is_busy_locked(aid, item) or item.status != "ready":
                     raise AssetBusyError("选中的素材正在处理中，暂无法合并。")
                 if not Path(item.file_path).is_file():
                     raise RuntimeError(f"素材文件不存在：{item.file_path}")
@@ -1047,92 +2959,109 @@ class AssetStore:
             first_path = Path(first.file_path)
             merged_id = uuid.uuid4().hex[:12]
             safe_stem = _sanitize_filename(title or f"{first.anchor_name}_merged")
-            out_path = first_path.with_name(f"{safe_stem}_{merged_id[:6]}.{ext}")
-            part_path = out_path.with_name(f"{out_path.name}.part")
-            list_path = out_path.with_name(f"{out_path.name}.concat.txt")
+            desired_name = f"{safe_stem}_{merged_id[:6]}.{ext}"
+            out_path = self._reserve_unique_path_locked(first_path.parent, desired_name)
+            part_path = out_path.with_name(f"{out_path.name}{MANAGED_PART_SUFFIX}")
+            list_path = out_path.with_name(f"{out_path.name}{MANAGED_CONCAT_SUFFIX}")
 
-        with self._hold_ref(ordered_ids):
-            try:
-                lines = []
-                for src in sources:
-                    resolved = str(Path(src.file_path).resolve()).replace("\\", "/").replace("'", "'\\''")
-                    lines.append(f"file '{resolved}'")
-                list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-                ffmpeg = self._ffmpeg_finder()
-                command = [
-                    ffmpeg,
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(list_path),
-                    "-map",
-                    "0:v?",
-                    "-map",
-                    "0:a?",
-                    "-c",
-                    "copy",
-                ]
-                if fmt == "mp4":
-                    command.extend(["-movflags", "+faststart"])
-                command.extend(["-f", fmt, str(part_path)])
-
-                proc = subprocess.run(
-                    command,
-                    capture_output=True,
-                    timeout=300,
-                    **_hidden_subprocess_kwargs(),
-                )
-                if proc.returncode != 0:
-                    stderr = proc.stderr.decode("utf-8", errors="ignore").strip()
-                    raise RuntimeError(stderr or f"FFmpeg 合并失败 (exit {proc.returncode})")
-                if not part_path.is_file() or part_path.stat().st_size <= 0:
-                    raise RuntimeError("合并产物为空。")
-
-                meta = self.probe_media(part_path)
-                os.replace(part_path, out_path)
-                thumb = self.extract_thumbnail(out_path, merged_id) if meta["has_video"] else None
-                now = time.time()
+        try:
+            with self._hold_ref(ordered_ids):
                 try:
-                    mtime_ns = out_path.stat().st_mtime_ns
-                except OSError:
-                    mtime_ns = 0
-                merged = MediaAsset(
-                    id=merged_id,
-                    room_id=first.room_id,
-                    platform=first.platform,
-                    anchor_name=first.anchor_name,
-                    title=title.strip() or f"{first.anchor_name} 合并 ({len(sources)} 段)",
-                    file_path=str(out_path),
-                    thumb_path=str(thumb) if thumb else "",
-                    has_thumb=thumb is not None,
-                    container=ext,
-                    codec=meta["codec"] or first.codec,
-                    width=meta["width"],
-                    height=meta["height"],
-                    duration_sec=meta["duration_sec"],
-                    size_bytes=meta["size_bytes"],
-                    status="ready",
-                    file_mtime_ns=mtime_ns,
-                    source="merged",
-                    created_at=now,
-                    updated_at=now,
-                )
-                with self._lock:
-                    self._assets[merged.id] = merged
-                    self._save_locked()
-                    return self._serialize_asset_locked(merged)
-            except Exception:
-                part_path.unlink(missing_ok=True)
-                raise
-            finally:
-                list_path.unlink(missing_ok=True)
+                    self._register_temp_path(part_path, ordered_ids[0])
+                    self._register_temp_path(list_path, ordered_ids[0])
+                    lines = []
+                    for src in sources:
+                        resolved = str(Path(src.file_path).resolve()).replace("\\", "/").replace("'", "'\\''")
+                        lines.append(f"file '{resolved}'")
+                    list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+                    ffmpeg = self._ffmpeg_finder()
+                    command = [
+                        ffmpeg,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(list_path),
+                        "-map",
+                        "0:v?",
+                        "-map",
+                        "0:a?",
+                        "-c",
+                        "copy",
+                    ]
+                    if fmt == "mp4":
+                        command.extend(["-movflags", "+faststart"])
+                    command.extend(["-f", fmt, str(part_path)])
+
+                    proc = subprocess.run(
+                        command,
+                        capture_output=True,
+                        timeout=300,
+                        **_hidden_subprocess_kwargs(),
+                    )
+                    if proc.returncode != 0:
+                        stderr = proc.stderr.decode("utf-8", errors="ignore").strip()
+                        raise RuntimeError(stderr or f"FFmpeg 合并失败 (exit {proc.returncode})")
+                    if not part_path.is_file() or part_path.stat().st_size <= 0:
+                        raise RuntimeError("合并产物为空。")
+
+                    meta = self.probe_media(part_path)
+                    out_path = self._publish_part_no_overwrite(
+                        part_path, first_path.parent, desired_name, out_path
+                    )
+                    thumb = self.extract_thumbnail(out_path, merged_id) if meta["has_video"] else None
+                    now = time.time()
+                    try:
+                        mtime_ns = out_path.stat().st_mtime_ns
+                    except OSError:
+                        mtime_ns = 0
+                    merged = MediaAsset(
+                        id=merged_id,
+                        room_id=first.room_id,
+                        platform=first.platform,
+                        anchor_name=first.anchor_name,
+                        title=title.strip() or f"{first.anchor_name} 合并 ({len(sources)} 段)",
+                        file_path=str(out_path),
+                        thumb_path=str(thumb) if thumb else "",
+                        has_thumb=thumb is not None,
+                        container=ext,
+                        codec=meta["codec"] or first.codec,
+                        width=meta["width"],
+                        height=meta["height"],
+                        duration_sec=meta["duration_sec"],
+                        size_bytes=meta["size_bytes"],
+                        status="ready",
+                        file_mtime_ns=mtime_ns,
+                        source="merged",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    with self._lock:
+                        self._assets[merged.id] = merged
+                        self._missing_ids.discard(merged.id)
+                        self._save_locked()
+                        return self._serialize_asset_locked(merged)
+                except Exception:
+                    part_path.unlink(missing_ok=True)
+                    raise
+                finally:
+                    list_path.unlink(missing_ok=True)
+                    try:
+                        self._unregister_temp_path(part_path)
+                    except OSError:
+                        pass
+                    try:
+                        self._unregister_temp_path(list_path)
+                    except OSError:
+                        pass
+        finally:
+            self._release_reserved_path(out_path)
 
     def update_asset(
         self,
@@ -1161,6 +3090,7 @@ class AssetStore:
             if note is not None:
                 asset.note = str(note)
             asset.updated_at = time.time()
+            asset.version += 1
             self._save_locked()
             return self._serialize_asset_locked(asset)
 
@@ -1189,28 +3119,386 @@ class AssetStore:
                         if tag and tag not in asset.tags:
                             asset.tags.append(tag)
                 asset.updated_at = time.time()
+                asset.version += 1
                 updated.append(self._serialize_asset_locked(asset))
             if updated:
                 self._save_locked()
         return updated
 
-    def delete_asset(self, asset_id: str, permanent: bool = False) -> dict[str, Any]:
+    def _collect_asset_files_locked(self, asset: MediaAsset, *, companions_first: bool = True) -> list[str]:
+        candidates = (
+            (asset.subtitle_path, asset.raw_path, asset.file_path)
+            if companions_first
+            else (asset.file_path, asset.raw_path, asset.subtitle_path)
+        )
+        file_paths: list[str] = []
+        seen_keys: set[str] = set()
+        for candidate in candidates:
+            if not candidate:
+                continue
+            key = _norm_key(candidate)
+            if key in seen_keys:
+                continue
+            if Path(candidate).is_file():
+                seen_keys.add(key)
+                file_paths.append(candidate)
+        return file_paths
+
+    def prepare_delete_asset(self, asset_id: str) -> dict[str, Any]:
+        """Acquire a 120s versioned delete lease and persist a durable delete journal entry."""
         with self._lock:
+            self._purge_expired_delete_leases_locked()
+            self._purge_expired_delete_commits_locked()
             asset = self._assets.get(asset_id)
             if asset is None:
                 raise AssetNotFoundError(f"找不到素材：{asset_id}")
-            if self._ref_counts.get(asset_id, 0) > 0 or asset.status in {"writing", "processing"}:
+            if self._is_busy_locked(asset_id, asset):
+                raise AssetBusyError("该素材正在录制或后处理中，暂时无法删除。")
+            file_paths = self._collect_asset_files_locked(asset, companions_first=True)
+            lease_id = uuid.uuid4().hex[:12]
+            now_ts = time.time()
+            self._ref_counts[asset_id] = self._ref_counts.get(asset_id, 0) + 1
+            self._delete_leases[lease_id] = _DeleteLease(
+                lease_id=lease_id,
+                asset_id=asset_id,
+                asset_version=asset.version,
+                primary_path_key=_norm_key(asset.file_path) if asset.file_path else "",
+                file_paths=list(file_paths),
+                expires_at=time.monotonic() + 120.0,
+                state="prepared",
+            )
+            self._delete_journal[lease_id] = _DeleteJournalEntry(
+                lease_id=lease_id,
+                asset_id=asset_id,
+                asset_version=asset.version,
+                primary_path=asset.file_path,
+                file_paths=list(file_paths),
+                state="prepared",
+                created_at=now_ts,
+                updated_at=now_ts,
+            )
+            try:
+                self._save_delete_journal_locked()
+            except Exception:
+                self._delete_leases.pop(lease_id, None)
+                self._delete_journal.pop(lease_id, None)
+                self._dec_ref_locked(asset_id)
+                raise
+            return {
+                "ok": True,
+                "id": asset_id,
+                "lease_id": lease_id,
+                "asset_version": asset.version,
+                "dry_run": True,
+                "file_paths": file_paths,
+                "primary_path": asset.file_path,
+            }
+
+    def mark_delete_trashing(self, asset_id: str, lease_id: str) -> dict[str, Any]:
+        """Mark an active delete lease as actively performing OS trash operations."""
+        clean_lease_id = (lease_id or "").strip()
+        if not clean_lease_id:
+            raise AssetLeaseError("标记删除状态缺少有效的删除租约 ID。")
+        with self._lock:
+            self._purge_expired_delete_leases_locked()
+            lease = self._delete_leases.get(clean_lease_id)
+            if lease is None or lease.asset_id != asset_id:
+                raise AssetLeaseError("删除租约已过期或无效，已中止移至回收站。")
+            asset = self._assets.get(asset_id)
+            if asset is None:
+                raise AssetLeaseError("目标素材记录已不存在或索引已变更，请刷新后重试。")
+            cur_primary_key = _norm_key(asset.file_path) if asset.file_path else ""
+            if asset.version != lease.asset_version or cur_primary_key != lease.primary_path_key:
+                raise AssetLeaseError("素材在删除期间已发生变更，已中止移至回收站。")
+            prev_lease_state = lease.state
+            lease.state = "trashing"
+            lease.expires_at = time.monotonic() + 120.0
+            now_ts = time.time()
+            entry = self._delete_journal.get(clean_lease_id)
+            prev_entry_state = entry.state if entry is not None else None
+            if entry is None:
+                entry = _DeleteJournalEntry(
+                    lease_id=clean_lease_id,
+                    asset_id=asset_id,
+                    asset_version=lease.asset_version,
+                    primary_path=asset.file_path,
+                    file_paths=list(lease.file_paths),
+                    state="trashing",
+                    created_at=now_ts,
+                    updated_at=now_ts,
+                )
+                self._delete_journal[clean_lease_id] = entry
+            else:
+                entry.state = "trashing"
+                entry.updated_at = now_ts
+            try:
+                self._save_delete_journal_locked()
+            except Exception:
+                lease.state = prev_lease_state
+                if prev_entry_state is None:
+                    self._delete_journal.pop(clean_lease_id, None)
+                else:
+                    entry.state = prev_entry_state
+                raise
+            return {"ok": True, "id": asset_id, "lease_id": clean_lease_id, "state": "trashing"}
+
+    def renew_delete_lease(self, asset_id: str, lease_id: str) -> dict[str, Any]:
+        """Extend an active delete lease while OS trash operations are still running."""
+        clean_lease_id = (lease_id or "").strip()
+        if not clean_lease_id:
+            raise AssetLeaseError("续约缺少有效的删除租约 ID。")
+        with self._lock:
+            self._purge_expired_delete_leases_locked()
+            lease = self._delete_leases.get(clean_lease_id)
+            if lease is None or lease.asset_id != asset_id:
+                raise AssetLeaseError("删除租约已过期或无效，无法继续续约。")
+            lease.expires_at = time.monotonic() + 120.0
+            entry = self._delete_journal.get(clean_lease_id)
+            if entry is not None:
+                entry.updated_at = time.time()
+            return {"ok": True, "id": asset_id, "lease_id": clean_lease_id}
+
+    def abort_delete_asset(self, asset_id: str, lease_id: str = "") -> dict[str, Any]:
+        with self._lock:
+            self._purge_expired_delete_leases_locked()
+            if lease_id and lease_id in self._delete_leases:
+                lease = self._delete_leases.get(lease_id)
+                if (
+                    lease is not None
+                    and lease.asset_id == asset_id
+                    and lease.state in {"prepared", "trashing"}
+                ):
+                    self._delete_leases.pop(lease_id, None)
+                    self._dec_ref_locked(asset_id)
+                    self._delete_journal.pop(lease_id, None)
+                    try:
+                        self._save_delete_journal_locked()
+                    except OSError:
+                        pass
+        return {"ok": True, "id": asset_id, "aborted": True}
+
+    def _remove_asset_record_locked(self, asset_id: str, asset: MediaAsset) -> tuple[Path, list[str]]:
+        file_paths = self._collect_asset_files_locked(asset, companions_first=False)
+        thumb = Path(asset.thumb_path) if asset.thumb_path else self._thumbs_dir / f"{asset_id}.jpg"
+        was_missing = asset_id in self._missing_ids
+        prev_deleted = list(self._deleted_asset_ids)
+        prev_recent = set(self._recently_deleted_ids)
+        self._assets.pop(asset_id, None)
+        self._missing_ids.discard(asset_id)
+        self._record_deleted_asset_id_locked(asset_id)
+        try:
+            self._save_locked()
+        except Exception:
+            self._assets[asset_id] = asset
+            if was_missing:
+                self._missing_ids.add(asset_id)
+            self._deleted_asset_ids = prev_deleted
+            self._recently_deleted_ids = prev_recent
+            raise
+        return thumb, file_paths
+
+    def commit_delete_asset(
+        self,
+        asset_id: str,
+        *,
+        lease_id: str = "",
+        permanent: bool = False,
+        trashed_paths: list[str] | None = None,
+        failed_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_lease_id = (lease_id or "").strip()
+        thumb: Path | None = None
+        file_paths: list[str] = []
+        with self._lock:
+            self._purge_expired_delete_commits_locked()
+            self._purge_expired_delete_leases_locked()
+            if not clean_lease_id:
+                raise AssetLeaseError("删除提交缺少有效的预检租约，请重新发起删除。")
+            cached = self._completed_delete_commits.get(clean_lease_id)
+            if cached is not None:
+                return dict(cached[0])
+            journal_entry = self._delete_journal.get(clean_lease_id)
+            if (
+                journal_entry is not None
+                and journal_entry.state == "committed"
+                and journal_entry.asset_id == asset_id
+                and journal_entry.result is not None
+            ):
+                return dict(journal_entry.result)
+
+            lease = self._delete_leases.get(clean_lease_id)
+            if lease is None or lease.asset_id != asset_id:
+                raise AssetLeaseError("删除预检租约已过期或无效，素材可能已发生变更，请重新发起删除。")
+
+            asset = self._assets.get(asset_id)
+            if asset is None:
+                self._delete_leases.pop(clean_lease_id, None)
+                self._dec_ref_locked(asset_id)
+                self._delete_journal.pop(clean_lease_id, None)
+                raise AssetLeaseError("目标素材记录已不存在或索引已变更，请刷新后重试。")
+            cur_primary_key = _norm_key(asset.file_path) if asset.file_path else ""
+            if asset.version != lease.asset_version or cur_primary_key != lease.primary_path_key:
+                self._delete_leases.pop(clean_lease_id, None)
+                self._dec_ref_locked(asset_id)
+                self._delete_journal.pop(clean_lease_id, None)
+                raise AssetLeaseError("素材在删除期间已发生变更，已中止提交以保护新索引，请刷新后重试。")
+
+            lease.state = "committing"
+            lease.expires_at = time.monotonic() + 300.0
+            now_ts = time.time()
+            if journal_entry is None:
+                journal_entry = _DeleteJournalEntry(
+                    lease_id=clean_lease_id,
+                    asset_id=asset_id,
+                    asset_version=lease.asset_version,
+                    primary_path=asset.file_path,
+                    file_paths=list(lease.file_paths),
+                    created_at=now_ts,
+                )
+                self._delete_journal[clean_lease_id] = journal_entry
+            journal_entry.state = "committing"
+            journal_entry.permanent = bool(permanent)
+            journal_entry.trashed_paths = list(trashed_paths or [])
+            journal_entry.failed_paths = list(failed_paths or [])
+            journal_entry.updated_at = now_ts
+            try:
+                self._save_delete_journal_locked()
+            except OSError:
+                pass
+
+            if failed_paths:
+                prev_sub = asset.subtitle_path
+                prev_has_sub = asset.has_subtitles
+                prev_raw = asset.raw_path
+                prev_post_error = asset.post_error
+                prev_updated_at = asset.updated_at
+                prev_version = asset.version
+                was_missing = asset_id in self._missing_ids
+
+                trashed_set = {_norm_key(p) for p in (trashed_paths or []) if p}
+                if asset.subtitle_path and (
+                    _norm_key(asset.subtitle_path) in trashed_set
+                    or not Path(asset.subtitle_path).is_file()
+                ):
+                    asset.subtitle_path = ""
+                    asset.has_subtitles = False
+                if asset.raw_path and (
+                    _norm_key(asset.raw_path) in trashed_set
+                    or not Path(asset.raw_path).is_file()
+                ):
+                    primary_survives = bool(
+                        asset.file_path
+                        and _norm_key(asset.file_path) not in trashed_set
+                        and Path(asset.file_path).is_file()
+                    )
+                    asset.raw_path = asset.file_path if primary_survives else ""
+                primary_gone = bool(
+                    asset.file_path
+                    and (
+                        _norm_key(asset.file_path) in trashed_set
+                        or not Path(asset.file_path).is_file()
+                    )
+                )
+                if primary_gone:
+                    self._missing_ids.add(asset_id)
+                    asset.post_error = "部分删除：主文件已移至回收站，部分伴随文件因占用未移除，可从回收站还原或解除占用后重试"
+                else:
+                    asset.post_error = "部分删除：部分伴随文件未能移至回收站"
+                asset.updated_at = now_ts
+                asset.version += 1
+                try:
+                    self._save_locked()
+                except Exception:
+                    asset.subtitle_path = prev_sub
+                    asset.has_subtitles = prev_has_sub
+                    asset.raw_path = prev_raw
+                    asset.post_error = prev_post_error
+                    asset.updated_at = prev_updated_at
+                    asset.version = prev_version
+                    if not was_missing:
+                        self._missing_ids.discard(asset_id)
+                    raise
+                result = {
+                    "ok": False,
+                    "partial": True,
+                    "id": asset_id,
+                    "trashed_paths": list(trashed_paths or []),
+                    "failed_paths": list(failed_paths),
+                    "asset": self._serialize_asset_locked(asset),
+                }
+                self._delete_leases.pop(clean_lease_id, None)
+                self._dec_ref_locked(asset_id)
+                self._completed_delete_commits[clean_lease_id] = (dict(result), time.monotonic() + 300.0)
+                journal_entry.state = "committed"
+                journal_entry.updated_at = time.time()
+                journal_entry.result = dict(result)
+                self._prune_delete_journal_locked(journal_entry.updated_at)
+                try:
+                    self._save_delete_journal_locked()
+                except OSError:
+                    pass
+                return result
+
+            if self._ref_counts.get(asset_id, 0) > 1 or asset.status in {"writing", "processing"}:
                 raise AssetBusyError("该素材正在录制或后处理中，暂时无法删除。")
 
-            file_paths: list[str] = []
-            for candidate in (asset.file_path, asset.raw_path, asset.subtitle_path):
-                if candidate and candidate not in file_paths and Path(candidate).is_file():
-                    file_paths.append(candidate)
+            was_missing = asset_id in self._missing_ids
+            was_recent = asset_id in self._recently_deleted_ids
+            prev_recent = set(self._recently_deleted_ids)
+            try:
+                thumb, file_paths = self._remove_asset_record_locked(asset_id, asset)
+            except Exception:
+                self._assets[asset_id] = asset
+                if was_missing:
+                    self._missing_ids.add(asset_id)
+                if not was_recent:
+                    self._recently_deleted_ids = prev_recent
+                raise
+            result = {"ok": True, "id": asset_id, "file_paths": file_paths}
+            self._delete_leases.pop(clean_lease_id, None)
+            self._dec_ref_locked(asset_id)
+            self._completed_delete_commits[clean_lease_id] = (dict(result), time.monotonic() + 300.0)
+            journal_entry.state = "committed"
+            journal_entry.updated_at = time.time()
+            journal_entry.result = dict(result)
+            self._prune_delete_journal_locked(journal_entry.updated_at)
+            try:
+                self._save_delete_journal_locked()
+            except OSError:
+                pass
 
-            thumb = Path(asset.thumb_path) if asset.thumb_path else self._thumbs_dir / f"{asset_id}.jpg"
-            self._assets.pop(asset_id, None)
-            self._save_locked()
+        if thumb is not None and thumb.is_file():
+            thumb.unlink(missing_ok=True)
+        if permanent:
+            for file_path in file_paths:
+                try:
+                    Path(file_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return result
 
+    def delete_asset(
+        self,
+        asset_id: str,
+        permanent: bool = False,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._purge_expired_delete_leases_locked()
+            asset = self._assets.get(asset_id)
+            if asset is None:
+                raise AssetNotFoundError(f"找不到素材：{asset_id}")
+            if self._is_busy_locked(asset_id, asset):
+                raise AssetBusyError("该素材正在录制或后处理中，暂时无法删除。")
+            if dry_run:
+                return {
+                    "ok": True,
+                    "id": asset_id,
+                    "dry_run": True,
+                    "file_paths": self._collect_asset_files_locked(asset, companions_first=False),
+                }
+            thumb, file_paths = self._remove_asset_record_locked(asset_id, asset)
         if thumb.is_file():
             thumb.unlink(missing_ok=True)
         if permanent:
@@ -1263,6 +3551,8 @@ class AssetStore:
                 assets_by_root[best_root.id].append((asset, parent, rel_str))
 
         results: list[dict[str, Any]] = []
+        observed_present: set[str] = set()
+        observed_missing: set[str] = set()
         for root in roots:
             root_path = Path(root.path)
             accessible = root_path.is_dir()
@@ -1291,9 +3581,17 @@ class AssetStore:
                         disk_dirs.append((sub_rel, str(sub_path), depth + 1))
 
             root_items = assets_by_root[root.id]
-            missing_count = sum(
-                1 for item, _p, _r in root_items if not item.file_path or not Path(item.file_path).is_file()
-            )
+            missing_count = 0
+            for item, _p, _r in root_items:
+                if item.status in {"writing", "processing"}:
+                    observed_present.add(item.id)
+                    continue
+                if not item.file_path or not Path(item.file_path).is_file():
+                    missing_count += 1
+                    if accessible:
+                        observed_missing.add(item.id)
+                else:
+                    observed_present.add(item.id)
             direct_root_count = sum(1 for _item, _p, rel in root_items if rel == "")
             total_bytes = sum(item.size_bytes for item, _p, _r in root_items)
 
@@ -1303,6 +3601,7 @@ class AssetStore:
                 sub_direct = 0
                 sub_total = 0
                 sub_bytes = 0
+                sub_path_obj = Path(sub_full)
                 for item, _p, item_rel in root_items:
                     if item_rel == sub_rel:
                         sub_direct += 1
@@ -1311,13 +3610,20 @@ class AssetStore:
                     elif item_rel.startswith(prefix):
                         sub_total += 1
                         sub_bytes += item.size_bytes
+                companion_count = sum(
+                    1
+                    for item in assets_snapshot
+                    for file_in, raw_in, srt_in in (_asset_paths_in_folder(item, sub_path_obj),)
+                    if not file_in and (raw_in or srt_in)
+                )
                 subfolder_nodes.append({
-                    "name": Path(sub_full).name,
+                    "name": sub_path_obj.name,
                     "path": sub_full,
                     "relative_path": sub_rel,
                     "depth": depth,
                     "asset_count": sub_total,
                     "direct_count": sub_direct,
+                    "companion_count": companion_count,
                     "total_bytes": sub_bytes,
                 })
 
@@ -1335,6 +3641,12 @@ class AssetStore:
                 "last_scanned_at": root.last_scanned_at,
                 "subfolders": subfolder_nodes,
             })
+
+        with self._lock:
+            active_ids = set(self._assets.keys())
+            self._missing_ids &= active_ids
+            self._missing_ids -= observed_present
+            self._missing_ids |= (observed_missing & active_ids)
         return results
 
     def add_directory(
@@ -1412,13 +3724,15 @@ class AssetStore:
                     continue
                 owner, _ = self._resolve_owner_directory_locked(parent)
                 if owner and owner.id == dir_id:
-                    if self._ref_counts.get(aid, 0) > 0 or asset.status in {"writing", "processing"}:
+                    if self._is_busy_locked(aid, asset):
                         raise AssetBusyError("该目录中有正在录制或后处理的素材，暂无法移出。")
                     owned_ids.append(aid)
 
             thumbs_to_clean: list[Path] = []
             for aid in owned_ids:
                 removed = self._assets.pop(aid, None)
+                self._missing_ids.discard(aid)
+                self._record_deleted_asset_id_locked(aid)
                 if removed:
                     thumb = Path(removed.thumb_path) if removed.thumb_path else self._thumbs_dir / f"{aid}.jpg"
                     thumbs_to_clean.append(thumb)
@@ -1459,6 +3773,16 @@ class AssetStore:
         prune_missing: bool = True,
     ) -> dict[str, Any]:
         with self._scan_lock:
+            journal_thumbs: list[Path] = []
+            with self._lock:
+                self._reconcile_publish_journal_locked()
+                journal_thumbs = self._reconcile_delete_journal_locked()
+            for thumb in journal_thumbs:
+                if thumb.is_file():
+                    try:
+                        thumb.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             scope_root: AssetDirectory | None = None
             scope_folder: Path | None = None
             with self._lock:
@@ -1493,11 +3817,16 @@ class AssetStore:
                     for r in roots
                 ]
                 by_path: dict[str, MediaAsset] = {}
+                raw_owned_paths: set[str] = set()
                 for asset in self._assets.values():
-                    if asset.file_path:
-                        by_path[_norm_key(asset.file_path)] = asset
+                    file_key = _norm_key(asset.file_path) if asset.file_path else ""
+                    if file_key:
+                        by_path[file_key] = asset
                     if asset.raw_path:
-                        by_path.setdefault(_norm_key(asset.raw_path), asset)
+                        raw_key = _norm_key(asset.raw_path)
+                        if raw_key and raw_key != file_key:
+                            raw_owned_paths.add(raw_key)
+                inflight_publish_keys = self._publish_journal_target_keys_locked() | set(self._reserved_paths)
 
             summary = {
                 "added": 0,
@@ -1514,6 +3843,7 @@ class AssetStore:
 
             to_probe_new: list[tuple[Path, AssetDirectory, int, int]] = []
             to_probe_update: list[tuple[str, Path, int, int]] = []
+            unchanged_present_ids: list[str] = []
 
             for root in roots_copy:
                 scan_base = scope_folder if scope_folder is not None else Path(root.path)
@@ -1555,6 +3885,15 @@ class AssetStore:
                         norm = _norm_key(file_path)
                         seen_keys.add(norm)
                         existing = by_path.get(norm)
+                        if existing is None and norm in inflight_publish_keys:
+                            summary["unchanged"] += 1
+                            continue
+                        if existing is None and norm in raw_owned_paths:
+                            for asset in self._assets.values():
+                                if asset.raw_path and _norm_key(asset.raw_path) == norm:
+                                    unchanged_present_ids.append(asset.id)
+                            summary["unchanged"] += 1
+                            continue
                         if existing is not None:
                             if existing.status in {"writing", "processing"}:
                                 summary["unchanged"] += 1
@@ -1566,6 +3905,7 @@ class AssetStore:
                                 and existing.file_mtime_ns == st.st_mtime_ns
                                 and (existing.has_thumb or is_audio)
                             ):
+                                unchanged_present_ids.append(existing.id)
                                 summary["unchanged"] += 1
                                 continue
                             to_probe_update.append((existing.id, file_path, st.st_size, st.st_mtime_ns))
@@ -1607,20 +3947,55 @@ class AssetStore:
                 for a in self._assets.values():
                     if a.raw_path:
                         current_keys.setdefault(_norm_key(a.raw_path), a.id)
+                owned_srt_by_key = {
+                    _norm_key(a.subtitle_path): a.id
+                    for a in self._assets.values()
+                    if a.subtitle_path
+                }
 
+                pending_srt_asset_ids = {
+                    item.asset_id
+                    for plan in self._publish_journal.values()
+                    for item in plan.items
+                    if item.staged_srt and not item.srt_saved
+                }
                 for asset_id, file_path, size_bytes, mtime_ns, meta, thumb, ok in probed_updates:
                     asset = self._assets.get(asset_id)
                     if asset is None or self._ref_counts.get(asset_id, 0) > 0 or asset.status in {"writing", "processing"}:
                         if thumb and thumb.is_file():
                             thumb.unlink(missing_ok=True)
                         continue
-                    srt_candidate = file_path.with_suffix(".srt")
-                    has_srt = srt_candidate.is_file() and srt_candidate.stat().st_size > 0
+                    existing_srt = Path(asset.subtitle_path) if asset.subtitle_path else None
+                    has_existing_srt = False
+                    if existing_srt is not None:
+                        try:
+                            has_existing_srt = existing_srt.is_file() and existing_srt.stat().st_size > 0
+                        except OSError:
+                            has_existing_srt = False
+                    if has_existing_srt and existing_srt is not None:
+                        resolved_srt: Path | None = existing_srt
+                    elif asset_id in pending_srt_asset_ids:
+                        resolved_srt = None
+                    else:
+                        cand_srt = file_path.with_suffix(".srt")
+                        try:
+                            cand_valid = cand_srt.is_file() and cand_srt.stat().st_size > 0
+                        except OSError:
+                            cand_valid = False
+                        owner_of_cand = owned_srt_by_key.get(_norm_key(cand_srt)) if cand_valid else None
+                        resolved_srt = cand_srt if (cand_valid and owner_of_cand in (None, asset_id)) else None
+                    has_srt = resolved_srt is not None
+                    if asset.subtitle_path:
+                        old_srt_key = _norm_key(asset.subtitle_path)
+                        if owned_srt_by_key.get(old_srt_key) == asset_id:
+                            owned_srt_by_key.pop(old_srt_key, None)
+                    if resolved_srt is not None:
+                        owned_srt_by_key[_norm_key(resolved_srt)] = asset_id
                     asset.file_path = str(file_path)
                     asset.container = file_path.suffix.lstrip(".").lower() or asset.container
                     asset.file_mtime_ns = mtime_ns
                     asset.has_subtitles = has_srt
-                    asset.subtitle_path = str(srt_candidate) if has_srt else ""
+                    asset.subtitle_path = str(resolved_srt) if resolved_srt is not None else ""
                     if ok and meta is not None:
                         asset.status = "ready"
                         asset.duration_sec = meta["duration_sec"]
@@ -1637,18 +4012,26 @@ class AssetStore:
                         asset.size_bytes = size_bytes
                         summary["corrupted"] += 1
                     asset.updated_at = now
+                    asset.version += 1
                     assets_changed = True
 
+                inflight_commit_keys = self._publish_journal_target_keys_locked() | set(self._reserved_paths)
                 for new_id, file_path, root, size_bytes, mtime_ns, meta, thumb, ok in probed_new:
                     norm = _norm_key(file_path)
-                    if norm in current_keys:
+                    if norm in current_keys or norm in inflight_commit_keys:
                         if thumb and thumb.is_file():
                             thumb.unlink(missing_ok=True)
                         continue
                     platform, anchor, title = self._infer_asset_metadata(file_path, root)
                     ext = file_path.suffix.lstrip(".").lower() or "mp4"
                     srt_candidate = file_path.with_suffix(".srt")
-                    has_srt = srt_candidate.is_file() and srt_candidate.stat().st_size > 0
+                    try:
+                        cand_ok = srt_candidate.is_file() and srt_candidate.stat().st_size > 0
+                    except OSError:
+                        cand_ok = False
+                    has_srt = bool(cand_ok and _norm_key(srt_candidate) not in owned_srt_by_key)
+                    if has_srt:
+                        owned_srt_by_key[_norm_key(srt_candidate)] = new_id
                     created_ts = (mtime_ns / 1_000_000_000.0) if mtime_ns > 0 else now
                     asset = MediaAsset(
                         id=new_id,
@@ -1682,9 +4065,19 @@ class AssetStore:
                         summary["corrupted"] += 1
 
                 if prune_missing and accessible_scopes:
+                    pending_journal_ids = {
+                        entry.asset_id
+                        for entry in self._delete_journal.values()
+                        if entry.state in {"prepared", "needs_reconcile", "trashing", "committing"}
+                    }
                     remove_ids: list[str] = []
                     for aid, asset in self._assets.items():
-                        if self._ref_counts.get(aid, 0) > 0 or asset.status in {"writing", "processing"}:
+                        if (
+                            self._ref_counts.get(aid, 0) > 0
+                            or asset.status in {"writing", "processing"}
+                            or aid in pending_journal_ids
+                            or asset.post_error.startswith("部分删除")
+                        ):
                             continue
                         if not asset.file_path:
                             continue
@@ -1696,12 +4089,23 @@ class AssetStore:
                             remove_ids.append(aid)
                     for aid in remove_ids:
                         removed = self._assets.pop(aid, None)
+                        self._missing_ids.discard(aid)
+                        self._record_deleted_asset_id_locked(aid)
                         if removed:
                             thumbs_to_clean.append(
                                 Path(removed.thumb_path) if removed.thumb_path else self._thumbs_dir / f"{aid}.jpg"
                             )
                             summary["removed"] += 1
                             assets_changed = True
+
+                for aid in unchanged_present_ids:
+                    self._missing_ids.discard(aid)
+                    existing_asset = self._assets.get(aid)
+                    if existing_asset is not None and existing_asset.pending_remux and existing_asset.post_error:
+                        existing_asset.post_error = ""
+                        existing_asset.updated_at = now
+                        existing_asset.version += 1
+                        assets_changed = True
 
                 for rid in scanned_root_ids:
                     if rid == "default":
@@ -1757,8 +4161,8 @@ class AssetStore:
                 raise ValueError(f"目标名称「{cleaned}」已存在。")
             affected_ids: list[str] = []
             for aid, asset in self._assets.items():
-                if asset.file_path and _is_within_dir(Path(asset.file_path).parent, old_dir):
-                    if self._ref_counts.get(aid, 0) > 0 or asset.status in {"writing", "processing"}:
+                if any(_asset_paths_in_folder(asset, old_dir)):
+                    if self._is_busy_locked(aid, asset):
                         raise AssetBusyError("文件夹内有正在录制或处理的素材，暂无法重命名。")
                     affected_ids.append(aid)
 
@@ -1783,6 +4187,7 @@ class AssetStore:
                     asset.raw_path = rewrite_prefix(asset.raw_path)
                     asset.subtitle_path = rewrite_prefix(asset.subtitle_path)
                     asset.updated_at = now
+                    asset.version += 1
                 if affected_ids:
                     self._save_locked()
         return {
@@ -1804,27 +4209,49 @@ class AssetStore:
             _owner, target = self._resolve_registered_subfolder_locked(folder_path, allow_root=False)
             if dry_run and not target.is_dir():
                 raise ValueError("要删除的文件夹不存在。")
-            affected_ids: list[str] = []
+            primary_affected_ids: list[str] = []
+            companion_affected: list[tuple[str, bool, bool]] = []
             for aid, asset in self._assets.items():
-                if asset.file_path and _is_within_dir(Path(asset.file_path).parent, target):
-                    if self._ref_counts.get(aid, 0) > 0 or asset.status in {"writing", "processing"}:
-                        raise AssetBusyError("文件夹内有正在录制或后处理的素材，暂无法删除。")
-                    affected_ids.append(aid)
+                file_in, raw_in, srt_in = _asset_paths_in_folder(asset, target)
+                if not (file_in or raw_in or srt_in):
+                    continue
+                if self._is_busy_locked(aid, asset):
+                    raise AssetBusyError("文件夹内有正在录制或后处理的素材，暂无法删除。")
+                if file_in:
+                    primary_affected_ids.append(aid)
+                else:
+                    companion_affected.append((aid, raw_in, srt_in))
             if dry_run:
                 return {
                     "ok": True,
                     "folder_path": str(target),
-                    "affected_count": len(affected_ids),
+                    "affected_count": len(primary_affected_ids) + len(companion_affected),
+                    "primary_affected_count": len(primary_affected_ids),
+                    "companion_affected_count": len(companion_affected),
                 }
 
             thumbs_to_clean: list[Path] = []
-            for aid in affected_ids:
+            for aid in primary_affected_ids:
                 removed = self._assets.pop(aid, None)
+                self._missing_ids.discard(aid)
+                self._record_deleted_asset_id_locked(aid)
                 if removed:
                     thumbs_to_clean.append(
                         Path(removed.thumb_path) if removed.thumb_path else self._thumbs_dir / f"{aid}.jpg"
                     )
-            if affected_ids:
+            now = time.time()
+            for aid, raw_in, srt_in in companion_affected:
+                comp_asset = self._assets.get(aid)
+                if comp_asset is None:
+                    continue
+                if raw_in:
+                    comp_asset.raw_path = ""
+                if srt_in:
+                    comp_asset.subtitle_path = ""
+                    comp_asset.has_subtitles = False
+                comp_asset.updated_at = now
+                comp_asset.version += 1
+            if primary_affected_ids or companion_affected:
                 self._save_locked()
 
         for thumb in thumbs_to_clean:
@@ -1835,7 +4262,8 @@ class AssetStore:
         return {
             "ok": True,
             "folder_path": str(target),
-            "removed_assets": len(affected_ids),
+            "removed_assets": len(primary_affected_ids),
+            "cleared_companions": len(companion_affected),
             "directories": self.list_directories(),
         }
 
@@ -1849,11 +4277,12 @@ class AssetStore:
         cleaned_input = (new_name or "").strip()
         if not cleaned_input:
             raise ValueError("文件名不能为空。")
+        reserved_group: list[Path] = []
         with self._lock:
             asset = self._assets.get(asset_id)
             if asset is None:
                 raise AssetNotFoundError(f"找不到素材：{asset_id}")
-            if self._ref_counts.get(asset_id, 0) > 0 or asset.status in {"writing", "processing"}:
+            if self._is_busy_locked(asset_id, asset):
                 raise AssetBusyError("素材正在录制或处理中，暂无法重命名。")
             src_path = Path(asset.file_path)
             if not src_path.is_file():
@@ -1866,37 +4295,69 @@ class AssetStore:
             if not safe_stem:
                 raise ValueError("请输入有效的文件名称。")
             dst_path = src_path.with_name(f"{safe_stem}{ext}")
-            if _norm_key(dst_path) != _norm_key(src_path) and dst_path.exists():
+            same_file = _norm_key(dst_path) == _norm_key(src_path)
+            if not same_file and (dst_path.exists() or _norm_key(dst_path) in self._reserved_paths):
                 raise ValueError(f"同名文件「{dst_path.name}」已存在。")
-
-        with self._hold_ref(asset_id):
-            old_srt = src_path.with_suffix(".srt")
-            os.rename(src_path, dst_path)
+            old_srt = Path(asset.subtitle_path) if asset.subtitle_path else src_path.with_suffix(".srt")
+            has_srt = old_srt.is_file()
             new_srt = dst_path.with_suffix(".srt")
-            renamed_srt = False
-            if old_srt.is_file() and (
-                not new_srt.exists() or _norm_key(old_srt) == _norm_key(new_srt)
+            if has_srt and _norm_key(new_srt) != _norm_key(old_srt) and (
+                new_srt.exists() or _norm_key(new_srt) in self._reserved_paths
             ):
-                os.rename(old_srt, new_srt)
-                renamed_srt = True
-            try:
-                mtime_ns = dst_path.stat().st_mtime_ns
-            except OSError:
-                mtime_ns = 0
-            with self._lock:
-                cur = self._assets[asset_id]
-                old_file_str = cur.file_path
-                cur.file_path = str(dst_path)
-                if cur.raw_path and _norm_key(cur.raw_path) == _norm_key(old_file_str):
-                    cur.raw_path = str(dst_path)
-                if renamed_srt and cur.subtitle_path:
-                    cur.subtitle_path = str(new_srt)
-                if sync_title:
-                    cur.title = safe_stem
-                cur.file_mtime_ns = mtime_ns
-                cur.updated_at = time.time()
-                self._save_locked()
-                return self._serialize_asset_locked(cur)
+                raise ValueError(f"目标同名伴随字幕「{new_srt.name}」已存在，请更换文件名。")
+            if not same_file:
+                self._reserved_paths.add(_norm_key(dst_path))
+                reserved_group.append(dst_path)
+                if has_srt and _norm_key(new_srt) != _norm_key(old_srt):
+                    self._reserved_paths.add(_norm_key(new_srt))
+                    reserved_group.append(new_srt)
+
+        try:
+            with self._hold_ref(asset_id):
+                if same_file:
+                    os.rename(src_path, dst_path)
+                else:
+                    _move_no_overwrite(
+                        src_path,
+                        dst_path,
+                        on_register=lambda p, aid=asset_id: self._register_temp_path(p, aid),
+                        on_unregister=self._unregister_temp_path,
+                    )
+                renamed_srt = False
+                if has_srt:
+                    if _norm_key(old_srt) == _norm_key(new_srt):
+                        if old_srt.name != new_srt.name:
+                            os.rename(old_srt, new_srt)
+                        renamed_srt = True
+                    else:
+                        _move_no_overwrite(
+                            old_srt,
+                            new_srt,
+                            on_register=lambda p, aid=asset_id: self._register_temp_path(p, aid),
+                            on_unregister=self._unregister_temp_path,
+                        )
+                        renamed_srt = True
+                try:
+                    mtime_ns = dst_path.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = 0
+                with self._lock:
+                    cur = self._assets[asset_id]
+                    old_file_str = cur.file_path
+                    cur.file_path = str(dst_path)
+                    if cur.raw_path and _norm_key(cur.raw_path) == _norm_key(old_file_str):
+                        cur.raw_path = str(dst_path)
+                    if renamed_srt:
+                        cur.subtitle_path = str(new_srt)
+                    if sync_title:
+                        cur.title = safe_stem
+                    cur.file_mtime_ns = mtime_ns
+                    cur.updated_at = time.time()
+                    cur.version += 1
+                    self._save_locked()
+                    return self._serialize_asset_locked(cur)
+        finally:
+            self._release_reserved_paths(reserved_group)
 
     def move_assets(self, asset_ids: list[str], target_dir: str) -> dict[str, Any]:
         ordered_ids: list[str] = []
@@ -1923,7 +4384,7 @@ class AssetStore:
                         raise AssetNotFoundError(f"找不到素材：{aid}")
                     skipped.append({"id": aid, "reason": "找不到素材"})
                     continue
-                if self._ref_counts.get(aid, 0) > 0 or asset.status in {"writing", "processing"}:
+                if self._is_busy_locked(aid, asset):
                     if len(ordered_ids) == 1:
                         raise AssetBusyError("该素材正在录制或后处理中，暂无法移动。")
                     skipped.append({"id": aid, "reason": "素材正在占用中"})
@@ -1939,17 +4400,91 @@ class AssetStore:
                     continue
 
             with self._hold_ref(aid):
-                dst_file = _unique_target_path(dst_dir, src_path.name)
                 old_srt = Path(asset.subtitle_path) if asset.subtitle_path else src_path.with_suffix(".srt")
-                _atomic_move_file(src_path, dst_file)
-                moved_srt_path = ""
-                if old_srt.is_file():
-                    dst_srt = dst_file.with_suffix(".srt")
-                    try:
-                        _atomic_move_file(old_srt, dst_srt)
-                        moved_srt_path = str(dst_srt)
-                    except OSError:
-                        moved_srt_path = str(old_srt)
+                has_srt = old_srt.is_file()
+                old_raw = Path(asset.raw_path) if asset.raw_path else None
+                has_distinct_raw = bool(
+                    old_raw is not None
+                    and _norm_key(old_raw) != _norm_key(src_path)
+                    and old_raw.is_file()
+                )
+                raw_same_suffix = bool(
+                    has_distinct_raw
+                    and old_raw is not None
+                    and old_raw.suffix.lower() == src_path.suffix.lower()
+                )
+                suffixes_list: list[str] = []
+                if has_srt:
+                    suffixes_list.append(".srt")
+                if has_distinct_raw and old_raw is not None and not raw_same_suffix and old_raw.suffix:
+                    suffixes_list.append(old_raw.suffix)
+                companion_suffixes = tuple(suffixes_list)
+                reserved_paths: list[Path] = []
+                dst_file: Path | None = None
+                dst_srt: Path | None = None
+                dst_raw: Path | None = None
+                try:
+                    for _attempt in range(32):
+                        with self._lock:
+                            if reserved_paths:
+                                for p in reserved_paths:
+                                    self._reserved_paths.discard(_norm_key(p))
+                                reserved_paths.clear()
+                            dst_file, companions = self._reserve_unique_group_locked(
+                                dst_dir,
+                                src_path.name,
+                                companion_suffixes,
+                            )
+                            reserved_paths = [dst_file, *companions]
+                            if raw_same_suffix and old_raw is not None:
+                                extra_raw = self._reserve_unique_path_locked(dst_dir, old_raw.name)
+                                reserved_paths.append(extra_raw)
+                            else:
+                                extra_raw = None
+                        try:
+                            _move_no_overwrite(
+                                src_path,
+                                dst_file,
+                                on_register=lambda p, asset_id=aid: self._register_temp_path(p, asset_id),
+                                on_unregister=self._unregister_temp_path,
+                            )
+                            dst_srt = dst_file.with_suffix(".srt") if has_srt else None
+                            if has_distinct_raw and old_raw is not None:
+                                dst_raw = extra_raw if raw_same_suffix else dst_file.with_suffix(old_raw.suffix)
+                            break
+                        except FileExistsError:
+                            dst_file = None
+                            continue
+                    if dst_file is None:
+                        raise FileExistsError(f"无法为「{src_path.name}」分配不冲突的目标文件名。")
+
+                    moved_srt_path = ""
+                    if has_srt and dst_srt is not None:
+                        try:
+                            _move_no_overwrite(
+                                old_srt,
+                                dst_srt,
+                                on_register=lambda p, asset_id=aid: self._register_temp_path(p, asset_id),
+                                on_unregister=self._unregister_temp_path,
+                            )
+                            moved_srt_path = str(dst_srt)
+                        except OSError:
+                            moved_srt_path = str(old_srt)
+
+                    moved_raw_path = ""
+                    if has_distinct_raw and old_raw is not None and dst_raw is not None:
+                        try:
+                            _move_no_overwrite(
+                                old_raw,
+                                dst_raw,
+                                on_register=lambda p, asset_id=aid: self._register_temp_path(p, asset_id),
+                                on_unregister=self._unregister_temp_path,
+                            )
+                            moved_raw_path = str(dst_raw)
+                        except OSError:
+                            moved_raw_path = str(old_raw)
+                finally:
+                    self._release_reserved_paths(reserved_paths)
                 try:
                     mtime_ns = dst_file.stat().st_mtime_ns
                 except OSError:
@@ -1958,12 +4493,15 @@ class AssetStore:
                     cur = self._assets[aid]
                     old_file_str = cur.file_path
                     cur.file_path = str(dst_file)
-                    if cur.raw_path and _norm_key(cur.raw_path) == _norm_key(old_file_str):
+                    if moved_raw_path:
+                        cur.raw_path = moved_raw_path
+                    elif cur.raw_path and _norm_key(cur.raw_path) == _norm_key(old_file_str):
                         cur.raw_path = str(dst_file)
                     if moved_srt_path:
                         cur.subtitle_path = moved_srt_path
                     cur.file_mtime_ns = mtime_ns
                     cur.updated_at = time.time()
+                    cur.version += 1
                     self._save_locked()
                     moved.append(self._serialize_asset_locked(cur))
 
@@ -2016,9 +4554,31 @@ class AssetStore:
                 dest_path = src_path
                 file_owner = already_inside_root
             else:
-                dest_path = _unique_target_path(dst_dir, src_path.name)
-                if _norm_key(src_path) != _norm_key(dest_path):
-                    _atomic_copy_file(src_path, dest_path)
+                reserved_import: Path | None = None
+                dest_path = None
+                try:
+                    for _attempt in range(32):
+                        with self._lock:
+                            if reserved_import is not None:
+                                self._reserved_paths.discard(_norm_key(reserved_import))
+                            reserved_import = self._reserve_unique_path_locked(dst_dir, src_path.name)
+                        try:
+                            if _norm_key(src_path) != _norm_key(reserved_import):
+                                _copy_no_overwrite(
+                                    src_path,
+                                    reserved_import,
+                                    on_register=lambda p: self._register_temp_path(p, ""),
+                                    on_unregister=self._unregister_temp_path,
+                                )
+                            dest_path = reserved_import
+                            break
+                        except FileExistsError:
+                            continue
+                    if dest_path is None:
+                        raise FileExistsError(f"无法为「{src_path.name}」分配不冲突的导入目标文件名。")
+                finally:
+                    if reserved_import is not None:
+                        self._release_reserved_path(reserved_import)
                 file_owner = owner
 
             asset_id = uuid.uuid4().hex[:12]
@@ -2067,6 +4627,7 @@ class AssetStore:
             )
             with self._lock:
                 self._assets[asset.id] = asset
+                self._missing_ids.discard(asset.id)
                 self._save_locked()
                 imported.append(self._serialize_asset_locked(asset))
 
@@ -2087,7 +4648,7 @@ class AssetStore:
             asset = self._assets.get(asset_id)
             if asset is None:
                 raise AssetNotFoundError(f"找不到素材：{asset_id}")
-            if self._ref_counts.get(asset_id, 0) > 0 or asset.status in {"writing", "processing"}:
+            if self._is_busy_locked(asset_id, asset):
                 raise AssetBusyError("素材正在录制或处理中，暂无法更新封面。")
             src_path = Path(asset.file_path)
             if not src_path.is_file():
@@ -2104,6 +4665,7 @@ class AssetStore:
                 cur.thumb_path = str(thumb)
                 cur.has_thumb = True
                 cur.updated_at = time.time()
+                cur.version += 1
                 self._save_locked()
                 return self._serialize_asset_locked(cur)
 
@@ -2112,7 +4674,7 @@ class AssetStore:
             asset = self._assets.get(asset_id)
             if asset is None:
                 raise AssetNotFoundError(f"找不到素材：{asset_id}")
-            if self._ref_counts.get(asset_id, 0) > 0 or asset.status in {"writing", "processing"}:
+            if self._is_busy_locked(asset_id, asset):
                 raise AssetBusyError("素材正在录制或处理中。")
             src_path = Path(asset.file_path)
             if not src_path.is_file():
@@ -2149,6 +4711,7 @@ class AssetStore:
                     cur.thumb_path = str(thumb)
                     cur.has_thumb = True
                 cur.updated_at = time.time()
+                cur.version += 1
                 self._save_locked()
                 return self._serialize_asset_locked(cur)
 
@@ -2169,6 +4732,8 @@ class AssetStore:
             thumbs_to_clean: list[Path] = []
             for aid in remove_ids:
                 removed = self._assets.pop(aid, None)
+                self._missing_ids.discard(aid)
+                self._record_deleted_asset_id_locked(aid)
                 if removed:
                     thumbs_to_clean.append(
                         Path(removed.thumb_path) if removed.thumb_path else self._thumbs_dir / f"{aid}.jpg"
@@ -2181,29 +4746,12 @@ class AssetStore:
         return {"ok": True, "removed": len(remove_ids), "directories": self.list_directories()}
 
     def summary_counts(self) -> dict[str, int]:
+        """Return repository counts in O(1) memory without synchronous disk stat calls."""
         with self._lock:
-            roots = self._all_roots_locked()
-            assets = list(self._assets.values())
-        accessible_roots = {_norm_key(r.path): Path(r.path).is_dir() for r in roots}
-        missing = 0
-        for item in assets:
-            if item.status in {"writing", "processing"}:
-                continue
-            parent = Path(item.file_path).parent if item.file_path else None
-            if not item.file_path:
-                missing += 1
-                continue
-            owner_accessible = True
-            for root in roots:
-                if parent and _is_within_dir(parent, Path(root.path)):
-                    owner_accessible = accessible_roots[_norm_key(root.path)]
-                    break
-            if owner_accessible and not Path(item.file_path).is_file():
-                missing += 1
-        return {
-            "directory_count": len(roots),
-            "missing_asset_count": missing,
-        }
+            return {
+                "directory_count": 1 + len(self._directories),
+                "missing_asset_count": len(self._missing_ids),
+            }
 
     def list_assets_with_facets(
         self,
@@ -2223,7 +4771,9 @@ class AssetStore:
     ) -> dict[str, Any]:
         room_filter = room_id.strip()
         dir_filter = directory_id.strip()
-        folder_filter = _canonical_path(folder_path) if folder_path.strip() else None
+        folder_filter = os.path.normpath(os.path.abspath(os.path.expanduser(folder_path.strip()))) if folder_path.strip() else ""
+        folder_filter_key = os.path.normcase(folder_filter) if folder_filter else ""
+        folder_filter_sep = (folder_filter_key.rstrip("\\/") + os.sep) if folder_filter_key else ""
         platform_filter = platform.strip()
         container_filter = container.strip().lower()
         tag_filter = tag.strip().lower()
@@ -2232,34 +4782,68 @@ class AssetStore:
         query = q.strip().lower()
 
         with self._lock:
-            all_items = list(self._assets.values())
-            all_tags: set[str] = set()
-            all_platforms: set[str] = set()
-            serialized_pairs: list[tuple[MediaAsset, dict[str, Any]]] = []
-            for item in all_items:
-                for t in item.tags:
-                    if t:
-                        all_tags.add(t)
-                if item.platform:
-                    all_platforms.add(item.platform)
-                serialized_pairs.append((item, self._serialize_asset_locked(item)))
+            items_snapshot = list(self._assets.values())
+            roots_snapshot = [
+                (
+                    entry.id,
+                    os.path.normpath(entry.path),
+                    _norm_key(entry.path),
+                    _norm_key(entry.path).rstrip("\\/") + os.sep,
+                )
+                for entry in self._all_roots_locked()
+            ]
+            missing_snapshot = set(self._missing_ids)
 
-        filtered: list[tuple[MediaAsset, dict[str, Any]]] = []
+        roots_sorted = sorted(roots_snapshot, key=lambda r: len(r[2]), reverse=True)
+        owner_cache: dict[str, tuple[str, str]] = {}
+        small_lib = len(items_snapshot) <= 200
+
+        def owner_for_folder(folder_str: str) -> tuple[str, str]:
+            if not folder_str:
+                return "external", ""
+            cached = owner_cache.get(folder_str)
+            if cached is not None:
+                return cached
+            folder_norm = os.path.normpath(os.path.abspath(folder_str))
+            folder_key = os.path.normcase(folder_norm)
+            for rid, rpath, rkey, rsep in roots_sorted:
+                if folder_key == rkey or folder_key.startswith(rsep):
+                    rel = "" if folder_key == rkey else os.path.relpath(folder_norm, rpath).replace("\\", "/")
+                    res = (rid, "" if rel == "." else rel)
+                    owner_cache[folder_str] = res
+                    return res
+            res = ("external", "")
+            owner_cache[folder_str] = res
+            return res
+
+        all_tags: set[str] = set()
+        all_platforms: set[str] = set()
+        matched: list[tuple[MediaAsset, str, str, bool, str]] = []
         total_bytes = 0
         total_duration_sec = 0.0
-        for item, pub in serialized_pairs:
+
+        for item in items_snapshot:
+            for t in item.tags:
+                if t:
+                    all_tags.add(t)
+            if item.platform:
+                all_platforms.add(item.platform)
+
             if room_filter and item.room_id != room_filter:
                 continue
-            if dir_filter and pub["directory_id"] != dir_filter:
+            file_path = item.file_path
+            folder_str = os.path.dirname(file_path) if file_path else ""
+            owner_id, rel_dir = owner_for_folder(folder_str)
+            if dir_filter and owner_id != dir_filter:
                 continue
-            if folder_filter is not None:
-                if not item.file_path:
+            if folder_filter_key:
+                if not folder_str:
                     continue
-                parent = Path(item.file_path).parent
+                parent_key = os.path.normcase(os.path.normpath(os.path.abspath(folder_str)))
                 if recursive:
-                    if not _is_within_dir(parent, folder_filter):
+                    if parent_key != folder_filter_key and not parent_key.startswith(folder_filter_sep):
                         continue
-                elif _norm_key(parent) != _norm_key(folder_filter):
+                elif parent_key != folder_filter_key:
                     continue
             if platform_filter and item.platform != platform_filter:
                 continue
@@ -2275,38 +4859,52 @@ class AssetStore:
                         continue
                 elif item.source.lower() != source_filter:
                     continue
-            if missing is not None and (not pub["file_exists"]) is not missing:
+            if small_lib:
+                file_exists = bool(file_path) and os.path.isfile(file_path)
+            else:
+                file_exists = bool(file_path) and (item.id not in missing_snapshot)
+            if missing is not None and (not file_exists) is not missing:
                 continue
+
+            file_name = os.path.basename(file_path) if file_path else ""
             if query:
                 haystack = " ".join([
                     item.anchor_name,
                     item.title,
                     item.platform,
                     item.note,
-                    pub["file_name"],
+                    file_name,
                     *item.tags,
                 ]).lower()
                 if query not in haystack:
                     continue
-            filtered.append((item, pub))
+
+            matched.append((item, owner_id, rel_dir, file_exists, file_name))
             total_bytes += item.size_bytes
             total_duration_sec += item.duration_sec
 
         if sort_key == "created_asc":
-            filtered.sort(key=lambda pair: pair[0].created_at)
+            matched.sort(key=lambda row: row[0].created_at)
         elif sort_key == "size_desc":
-            filtered.sort(key=lambda pair: (pair[0].size_bytes, pair[0].created_at), reverse=True)
+            matched.sort(key=lambda row: (row[0].size_bytes, row[0].created_at), reverse=True)
         elif sort_key == "size_asc":
-            filtered.sort(key=lambda pair: (pair[0].size_bytes, pair[0].created_at))
+            matched.sort(key=lambda row: (row[0].size_bytes, row[0].created_at))
         elif sort_key == "duration_desc":
-            filtered.sort(key=lambda pair: (pair[0].duration_sec, pair[0].created_at), reverse=True)
+            matched.sort(key=lambda row: (row[0].duration_sec, row[0].created_at), reverse=True)
         elif sort_key == "title_asc":
-            filtered.sort(key=lambda pair: (pair[0].title or pair[0].anchor_name or pair[1]["file_name"]).lower())
+            matched.sort(key=lambda row: (row[0].title or row[0].anchor_name or row[4]).lower())
         else:
-            filtered.sort(key=lambda pair: pair[0].created_at, reverse=True)
+            matched.sort(key=lambda row: row[0].created_at, reverse=True)
 
         return {
-            "assets": [pub for _item, pub in filtered],
+            "assets": [
+                item.to_public_dict(
+                    directory_id=owner_id,
+                    relative_dir=rel_dir,
+                    file_exists_override=file_exists,
+                )
+                for item, owner_id, rel_dir, file_exists, _fname in matched
+            ],
             "all_tags": sorted(all_tags),
             "all_platforms": sorted(all_platforms),
             "total_bytes": total_bytes,

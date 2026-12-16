@@ -8,14 +8,18 @@ export const state = v => {
     v.roomState === 'recording'
       ? 'Recording'
       : v.roomState === 'stopping'
-        ? 'Stopping Capture'
+        ? v.cancelRequested
+          ? 'Cancelling Start'
+          : 'Stopping Capture'
         : v.roomState === 'starting'
           ? 'Resolving Stream'
           : v.roomState === 'monitoring'
             ? 'Monitoring'
-            : v.roomState === 'deleted'
-              ? 'Room Deleted'
-              : 'Idle'
+            : v.roomState === 'error'
+              ? 'Save Error'
+              : v.roomState === 'deleted'
+                ? 'Room Deleted'
+                : 'Idle'
   const asset =
     v.assetStatus === 'none'
       ? 'NoAsset'
@@ -57,10 +61,13 @@ export const colors = {
 export const step = (action, from, to) => {
   const labels = {
     StartMonitoring: 'enable monitor',
-    BeginResolveForCapture: 'detect live / resolve',
+    BeginProbe: 'probe stream (no write slot)',
+    FinishProbeOffline: 'probe offline',
+    BeginResolveForCapture: 'admit live capture slot',
     SpawnWriter: 'start ffmpeg writer',
     AbortStartingBeforeSpawn: 'offline / abort resolve',
     FinishCapture: 'ffmpeg closes raw TS',
+    FinishCaptureIndexSaveFail: 'index save failed (slot freed)',
     RequestGracefulStop: 'stop capture',
     BeginRemux: 'start TS -> MP4 remux',
     VerifyPart: 'ffprobe verifies .part',

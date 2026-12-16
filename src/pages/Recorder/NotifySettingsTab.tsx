@@ -1,6 +1,9 @@
 import {
+  AlertTriangle,
   BellRing,
+  Check,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   Eye,
   EyeOff,
@@ -25,6 +28,7 @@ import type {
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -44,14 +48,29 @@ interface NotifySettingsTabProps {
   onSaved: () => Promise<void>
 }
 
-const CHANNEL_OPTIONS: Array<{ value: PushPlusChannel; label: string }> = [
-  { value: 'wechat', label: '微信公众号（默认）' },
-  { value: 'cp', label: '企业微信' },
-  { value: 'webhook', label: 'Webhook 回调' },
-  { value: 'mail', label: '电子邮箱' },
-  { value: 'sms', label: '短信' },
-  { value: 'app', label: 'PushPlus App' },
+const DEFAULT_TITLE_TEMPLATE = '【开播通知】{anchor} 开播了'
+const DEFAULT_CONTENT_TEMPLATE =
+  '<p><strong>主播：</strong>{anchor}</p><p><strong>平台：</strong>{platform}</p><p><strong>标题：</strong>{title}</p><p><strong>时间：</strong>{time}</p><p><strong>链接：</strong><a href="{url}">{url}</a></p>'
+
+const CHANNEL_OPTIONS: Array<{ value: PushPlusChannel; label: string; shortLabel: string }> = [
+  { value: 'wechat', label: '微信公众号', shortLabel: '微信' },
+  { value: 'cp', label: '企业微信', shortLabel: '企业微信' },
+  { value: 'webhook', label: 'Webhook', shortLabel: 'Webhook' },
+  { value: 'sms', label: '短信', shortLabel: '短信' },
+  { value: 'app', label: 'PushPlus App', shortLabel: 'App' },
 ]
+
+function normalizeChannels(cfg: PushPlusConfig): PushPlusChannel[] {
+  if (Array.isArray(cfg.channels) && cfg.channels.length > 0) {
+    return cfg.channels
+  }
+  return ['wechat']
+}
+
+function summarizeChannels(channels: PushPlusChannel[]): string {
+  const labels = channels.map(ch => CHANNEL_OPTIONS.find(opt => opt.value === ch)?.shortLabel ?? ch)
+  return labels.join(' + ')
+}
 
 const TEMPLATE_OPTIONS: Array<{ value: PushPlusTemplate; label: string }> = [
   { value: 'html', label: 'HTML 卡片' },
@@ -69,11 +88,16 @@ function formatTimestamp(ts: number): string {
 export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
   const { toast } = useToast()
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [showToken, setShowToken] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [tokenInput, setTokenInput] = useState('')
+  const [channelOptionInputs, setChannelOptionInputs] = useState<
+    Partial<Record<PushPlusChannel, string>>
+  >({})
   const [config, setConfig] = useState<PushPlusConfig | null>(null)
   const [summary, setSummary] = useState<PushPlusSummary | null>(null)
   const [history, setHistory] = useState<PushHistoryEntry[]>([])
@@ -81,13 +105,17 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
 
   const loadAll = useCallback(async () => {
     setLoading(true)
+    setLoadError(null)
     try {
       const [cfgRes, histRes] = await Promise.all([
         window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.getNotifyConfig),
         window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.getNotifyHistory),
       ])
-      if (cfgRes.ok && cfgRes.config) {
+      if (!cfgRes.ok || !cfgRes.config) {
+        setLoadError(cfgRes.error || '读取 PushPlus 推送配置失败，请重试')
+      } else {
         setConfig(cfgRes.config)
+        setChannelOptionInputs({})
       }
       if (cfgRes.summary) {
         setSummary(cfgRes.summary)
@@ -97,6 +125,8 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
       if (histRes.ok) {
         setHistory(histRes.history)
       }
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : '读取 PushPlus 推送配置失败')
     } finally {
       setLoading(false)
     }
@@ -109,24 +139,64 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
     void loadAll()
   }, [active, loadAll])
 
+  const selectedChannels = config ? normalizeChannels(config) : (['wechat'] as PushPlusChannel[])
+
+  const toggleChannel = (channel: PushPlusChannel) => {
+    if (!config) return
+    const exists = selectedChannels.includes(channel)
+    if (exists && selectedChannels.length === 1) {
+      toast.error('至少需保留一个推送渠道')
+      return
+    }
+    const next = exists
+      ? selectedChannels.filter(item => item !== channel)
+      : [...selectedChannels, channel]
+    setConfig({
+      ...config,
+      channels: next,
+      channel: next.join(','),
+    })
+  }
+
+  const updateChannelOption = (channel: PushPlusChannel, value: string) => {
+    const clean = value.replaceAll(',', '')
+    setChannelOptionInputs(prev => ({ ...prev, [channel]: clean }))
+  }
+
+  const collectDraftChannelOptions = (): Partial<Record<PushPlusChannel, string>> => {
+    const opts: Partial<Record<PushPlusChannel, string>> = {}
+    for (const ch of ['webhook', 'cp'] as const) {
+      const val = (channelOptionInputs[ch] ?? '').replaceAll(',', '').trim()
+      if (val) {
+        opts[ch] = val
+      }
+    }
+    return opts
+  }
+
   const buildPatch = (): PushPlusUpdateConfigInput => {
     if (!config) return {}
+    const channels = normalizeChannels(config)
+    const draftOpts = collectDraftChannelOptions()
     const patch: PushPlusUpdateConfigInput = {
       enabled: config.enabled,
-      channel: config.channel,
+      channels,
+      channel: channels.join(','),
       template: config.template,
       topic: config.topic.trim(),
-      webhook: config.webhook.trim(),
       cooldown_sec: config.cooldown_sec,
       quiet_hours_enabled: config.quiet_hours_enabled,
       quiet_start: config.quiet_start,
       quiet_end: config.quiet_end,
-      notify_on_live_start: config.notify_on_live_start,
+      notify_on_live_start: true,
       notify_on_live_end: config.notify_on_live_end,
       notify_on_disk_low: config.notify_on_disk_low,
       notify_on_recording_error: config.notify_on_recording_error,
       title_template: config.title_template,
       content_template: config.content_template,
+    }
+    if (Object.keys(draftOpts).length > 0) {
+      patch.channel_options = draftOpts
     }
     if (tokenInput.trim()) {
       patch.token = tokenInput.trim()
@@ -149,7 +219,32 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
       if (res.config) setConfig(res.config)
       if (res.summary) setSummary(res.summary)
       setTokenInput('')
+      setChannelOptionInputs({})
       toast.success('PushPlus 开播推送配置已保存')
+      await onSaved()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleClearChannelOption = async (channel: PushPlusChannel) => {
+    setSaving(true)
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateNotifyConfig, {
+        clear_channel_options: [channel],
+      })
+      if (!res.ok) {
+        toast.error(res.error || '清除渠道凭据失败')
+        return
+      }
+      if (res.config) setConfig(res.config)
+      if (res.summary) setSummary(res.summary)
+      setChannelOptionInputs(prev => {
+        const next = { ...prev }
+        delete next[channel]
+        return next
+      })
+      toast.success(channel === 'webhook' ? '已清除保存的 Webhook 编码' : '已清除企业微信应用编码')
       await onSaved()
     } finally {
       setSaving(false)
@@ -180,12 +275,15 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
     if (!config) return
     setTesting(true)
     try {
+      const channels = normalizeChannels(config)
+      const draftOpts = collectDraftChannelOptions()
       const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.testNotify, {
         ...(tokenInput.trim() ? { token: tokenInput.trim() } : {}),
-        channel: config.channel,
+        channels,
+        channel: channels.join(','),
+        ...(Object.keys(draftOpts).length > 0 ? { channel_options: draftOpts } : {}),
         template: config.template,
         topic: config.topic.trim(),
-        webhook: config.webhook.trim(),
         title_template: config.title_template,
         content_template: config.content_template,
       })
@@ -227,6 +325,8 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
       if (res.summary) setSummary(res.summary)
       toast.success('推送记录已清空')
       await onSaved()
+    } else {
+      toast.error(res.error || '清空推送记录失败')
     }
   }
 
@@ -236,14 +336,36 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
       if (res.summary) setSummary(res.summary)
       toast.success('已解除自动推送熔断限制')
       await onSaved()
+    } else {
+      toast.error(res.error || '解除熔断失败')
     }
   }
 
-  if (loading || !config) {
+  if (loading) {
     return (
       <div className="flex flex-col items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin" />
         <span>正在读取 PushPlus 推送配置...</span>
+      </div>
+    )
+  }
+
+  if (!config || loadError) {
+    return (
+      <div
+        className="flex flex-col items-center justify-center gap-3 py-12 text-xs text-muted-foreground"
+        data-testid="notify-config-error"
+      >
+        <AlertTriangle className="h-5 w-5 text-amber-500" />
+        <span>{loadError || '无法读取 PushPlus 推送配置'}</span>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void loadAll()}
+          data-testid="notify-config-retry-btn"
+        >
+          重试加载
+        </Button>
       </div>
     )
   }
@@ -272,7 +394,7 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
                   variant="outline"
                   className="border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px]"
                 >
-                  已就绪 · {config.channel}
+                  已就绪 · {summarizeChannels(selectedChannels)}
                 </Badge>
               ) : (
                 <Badge variant="outline" className="text-[11px]">
@@ -372,94 +494,122 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
           </Button>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label className="text-xs">推送通道（Channel）</Label>
-            <Select
-              value={config.channel}
-              onValueChange={val => setConfig({ ...config, channel: val as PushPlusChannel })}
-            >
-              <SelectTrigger className="w-full">
-                <SelectValue>
-                  {CHANNEL_OPTIONS.find(opt => opt.value === config.channel)?.label}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {CHANNEL_OPTIONS.map(opt => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+        <div className="space-y-2 pt-0.5">
+          <div className="flex items-center justify-between gap-2">
+            <Label className="text-xs">推送渠道（可多选，仅需勾选接收端）</Label>
+            <span className="text-[11px] text-muted-foreground">
+              {selectedChannels.length > 1
+                ? `已选 ${selectedChannels.length} 个渠道，同步群发并按渠道数计次`
+                : '默认单选微信公众号免额外配置'}
+            </span>
           </div>
 
-          <div className="space-y-1.5">
-            <Label className="text-xs">消息模板格式</Label>
-            <Select
-              value={config.template}
-              onValueChange={val => setConfig({ ...config, template: val as PushPlusTemplate })}
-            >
-              <SelectTrigger className="w-full">
-                <SelectValue>
-                  {TEMPLATE_OPTIONS.find(opt => opt.value === config.template)?.label}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {TEMPLATE_OPTIONS.map(opt => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+          <div className="flex flex-wrap gap-2">
+            {CHANNEL_OPTIONS.map(opt => {
+              const selected = selectedChannels.includes(opt.value)
+              return (
+                <Button
+                  key={opt.value}
+                  type="button"
+                  size="sm"
+                  variant={selected ? 'secondary' : 'outline'}
+                  aria-pressed={selected}
+                  data-testid={`pushplus-channel-${opt.value}`}
+                  className={cn(
+                    'h-8 px-3 text-xs font-normal transition-colors',
+                    selected &&
+                      'border-primary/40 bg-primary/10 font-medium text-primary hover:bg-primary/15',
+                  )}
+                  onClick={() => toggleChannel(opt.value)}
+                >
+                  {selected && <Check className="mr-1.5 h-3.5 w-3.5" />}
+                  {opt.label}
+                </Button>
+              )
+            })}
           </div>
-        </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label htmlFor="pushplus-topic" className="text-xs">
-              群组编码 Topic（一对多群推可选）
-            </Label>
-            <Input
-              id="pushplus-topic"
-              value={config.topic}
-              onChange={e => setConfig({ ...config, topic: e.target.value })}
-              placeholder="个人推送留空即可"
-              className="font-mono text-xs"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="pushplus-webhook" className="text-xs">
-              Webhook / 通道编码（可选）
-            </Label>
-            <Input
-              id="pushplus-webhook"
-              value={config.webhook}
-              onChange={e => setConfig({ ...config, webhook: e.target.value })}
-              placeholder="使用自定义 Webhook 时填写"
-              className="font-mono text-xs"
-            />
-          </div>
+          {(selectedChannels.includes('webhook') || selectedChannels.includes('cp')) && (
+            <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+              {selectedChannels.includes('webhook') && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="pushplus-option-webhook" className="text-xs">
+                      Webhook 编码
+                    </Label>
+                    {config.channel_options_configured?.webhook && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-5 px-1.5 text-[11px] text-destructive"
+                        disabled={saving}
+                        onClick={() => void handleClearChannelOption('webhook')}
+                        data-testid="pushplus-clear-webhook-btn"
+                      >
+                        清除
+                      </Button>
+                    )}
+                  </div>
+                  <Input
+                    id="pushplus-option-webhook"
+                    data-testid="pushplus-option-webhook"
+                    value={channelOptionInputs.webhook ?? ''}
+                    onChange={e => updateChannelOption('webhook', e.target.value)}
+                    placeholder={
+                      config.channel_options_configured?.webhook
+                        ? `已配置 (${config.channel_options_preview?.webhook || '已隐藏'})，留空保存不会覆盖`
+                        : '填写 PushPlus 后台 Webhook 编码'
+                    }
+                    className="font-mono text-xs"
+                  />
+                </div>
+              )}
+              {selectedChannels.includes('cp') && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="pushplus-option-cp" className="text-xs">
+                      企业微信应用编码（可选）
+                    </Label>
+                    {config.channel_options_configured?.cp && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-5 px-1.5 text-[11px] text-destructive"
+                        disabled={saving}
+                        onClick={() => void handleClearChannelOption('cp')}
+                        data-testid="pushplus-clear-cp-btn"
+                      >
+                        清除
+                      </Button>
+                    )}
+                  </div>
+                  <Input
+                    id="pushplus-option-cp"
+                    data-testid="pushplus-option-cp"
+                    value={channelOptionInputs.cp ?? ''}
+                    onChange={e => updateChannelOption('cp', e.target.value)}
+                    placeholder={
+                      config.channel_options_configured?.cp
+                        ? `已配置 (${config.channel_options_preview?.cp || '已隐藏'})，留空保存不会覆盖`
+                        : '默认企业微信可留空'
+                    }
+                    className="font-mono text-xs"
+                  />
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       <div className="rounded-lg border p-3.5 space-y-3">
-        <div className="text-xs font-medium">触发事件与防打扰策略</div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div className="flex items-center justify-between rounded-md border px-3 py-2 text-xs">
-            <Label htmlFor="pushplus-evt-live-start" className="text-xs font-normal cursor-pointer">
-              直播间开播通知
-            </Label>
-            <Switch
-              id="pushplus-evt-live-start"
-              checked={config.notify_on_live_start}
-              onCheckedChange={checked => setConfig({ ...config, notify_on_live_start: checked })}
-            />
-          </div>
+        <div className="text-xs font-medium">附加告警与防打扰规则</div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <div className="flex items-center justify-between rounded-md border px-3 py-2 text-xs">
             <Label htmlFor="pushplus-evt-live-end" className="text-xs font-normal cursor-pointer">
-              直播间下播通知
+              下播通知
             </Label>
             <Switch
               id="pushplus-evt-live-end"
@@ -469,7 +619,7 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
           </div>
           <div className="flex items-center justify-between rounded-md border px-3 py-2 text-xs">
             <Label htmlFor="pushplus-evt-disk-low" className="text-xs font-normal cursor-pointer">
-              磁盘空间不足告警
+              磁盘不足告警
             </Label>
             <Switch
               id="pushplus-evt-disk-low"
@@ -479,7 +629,7 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
           </div>
           <div className="flex items-center justify-between rounded-md border px-3 py-2 text-xs">
             <Label htmlFor="pushplus-evt-rec-error" className="text-xs font-normal cursor-pointer">
-              录制异常失败告警
+              录制异常告警
             </Label>
             <Switch
               id="pushplus-evt-rec-error"
@@ -541,28 +691,105 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
         </div>
       </div>
 
-      <div className="rounded-lg border p-3.5 space-y-2.5">
-        <div className="flex items-center justify-between">
-          <Label htmlFor="pushplus-title-tpl" className="text-xs font-medium">
-            推送文案模板
-          </Label>
-          <span className="text-[11px] font-mono text-muted-foreground">
-            可用变量：{'{anchor} {platform} {title} {url} {time}'}
-          </span>
-        </div>
-        <Input
-          id="pushplus-title-tpl"
-          value={config.title_template}
-          onChange={e => setConfig({ ...config, title_template: e.target.value })}
-          className="text-xs"
-        />
-        <Textarea
-          rows={3}
-          value={config.content_template}
-          onChange={e => setConfig({ ...config, content_template: e.target.value })}
-          className="font-mono text-xs"
-        />
-      </div>
+      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen} className="rounded-lg border">
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium hover:bg-muted/40 transition-colors"
+            data-testid="pushplus-advanced-toggle"
+          >
+            <span>高级设置（可选 · 模板格式 / 群组 / 自定义文案）</span>
+            <div className="flex items-center gap-2 text-[11px] font-normal text-muted-foreground">
+              <span>
+                {TEMPLATE_OPTIONS.find(opt => opt.value === config.template)?.label}
+                {config.topic.trim() ? ` · 群组 ${config.topic.trim()}` : ''}
+              </span>
+              <ChevronDown
+                className={cn(
+                  'h-4 w-4 transition-transform duration-150',
+                  advancedOpen && 'rotate-180',
+                )}
+              />
+            </div>
+          </button>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="border-t px-3.5 py-3 space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label className="text-xs">消息模板格式</Label>
+              <Select
+                value={config.template}
+                onValueChange={val => setConfig({ ...config, template: val as PushPlusTemplate })}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue>
+                    {TEMPLATE_OPTIONS.find(opt => opt.value === config.template)?.label}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {TEMPLATE_OPTIONS.map(opt => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="pushplus-topic" className="text-xs">
+                群组编码 Topic（一对多群推可选）
+              </Label>
+              <Input
+                id="pushplus-topic"
+                value={config.topic}
+                onChange={e => setConfig({ ...config, topic: e.target.value })}
+                placeholder="个人推送留空即可"
+                className="font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="pushplus-title-tpl" className="text-xs font-medium">
+                推送文案模板
+              </Label>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono text-muted-foreground">
+                  可用变量：{'{anchor} {platform} {title} {url} {time}'}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-[11px] text-muted-foreground"
+                  onClick={() =>
+                    setConfig({
+                      ...config,
+                      title_template: DEFAULT_TITLE_TEMPLATE,
+                      content_template: DEFAULT_CONTENT_TEMPLATE,
+                    })
+                  }
+                >
+                  恢复默认
+                </Button>
+              </div>
+            </div>
+            <Input
+              id="pushplus-title-tpl"
+              value={config.title_template}
+              onChange={e => setConfig({ ...config, title_template: e.target.value })}
+              className="text-xs"
+            />
+            <Textarea
+              rows={3}
+              value={config.content_template}
+              onChange={e => setConfig({ ...config, content_template: e.target.value })}
+              className="font-mono text-xs"
+            />
+          </div>
+        </CollapsibleContent>
+      </Collapsible>
 
       {lastTestEntry && (
         <div
@@ -679,6 +906,13 @@ export function NotifySettingsTab({ active, onSaved }: NotifySettingsTabProps) {
                     <span className="font-mono text-[11px] text-muted-foreground">
                       {formatTimestamp(entry.created_at)}
                     </span>
+                    {(entry.endpoint || (entry.latency_ms ?? 0) > 0) && (
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        {[entry.endpoint, entry.latency_ms ? `${entry.latency_ms}ms` : '']
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                    )}
                   </div>
                   {entry.diagnosis && (
                     <p className="text-[11px] text-muted-foreground">{entry.diagnosis}</p>

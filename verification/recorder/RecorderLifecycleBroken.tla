@@ -17,12 +17,17 @@ VARIABLES
     refCount,
     diskLow,
     hadCapturedData,
-    startedUnderLowDisk
+    startedUnderLowDisk,
+    startingSlots,
+    cancelRequested,
+    wroteAfterCancel,
+    externalPartFile
 
 vars == <<
     appState, roomState, generation, writers, rawFile, partFile,
     finalFile, assetStatus, remuxActive, userOpActive, refCount,
-    diskLow, hadCapturedData, startedUnderLowDisk >>
+    diskLow, hadCapturedData, startedUnderLowDisk, startingSlots,
+    cancelRequested, wroteAfterCancel, externalPartFile >>
 
 Init ==
     /\ appState = "running"
@@ -39,6 +44,10 @@ Init ==
     /\ diskLow = FALSE
     /\ hadCapturedData = FALSE
     /\ startedUnderLowDisk = FALSE
+    /\ startingSlots = 0
+    /\ cancelRequested = FALSE
+    /\ wroteAfterCancel = FALSE
+    /\ externalPartFile = "present"
 
 BrokenSpawnWriter ==
     /\ appState = "running"
@@ -51,7 +60,28 @@ BrokenSpawnWriter ==
     /\ assetStatus' = "writing"
     /\ startedUnderLowDisk' = IF diskLow THEN TRUE ELSE startedUnderLowDisk
     /\ UNCHANGED <<appState, partFile, finalFile, remuxActive, userOpActive,
-        refCount, diskLow, hadCapturedData>>
+        refCount, diskLow, hadCapturedData, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
+
+BrokenCommitAfterCancel ==
+    /\ appState = "running"
+    /\ writers = 0
+    /\ cancelRequested' = TRUE
+    /\ wroteAfterCancel' = TRUE
+    /\ writers' = 1
+    /\ roomState' = "recording"
+    /\ UNCHANGED <<appState, generation, rawFile, partFile, finalFile, assetStatus,
+        remuxActive, userOpActive, refCount, diskLow, hadCapturedData,
+        startedUnderLowDisk, startingSlots, externalPartFile>>
+
+BrokenPurgeExternalPart ==
+    /\ appState = "running"
+    /\ externalPartFile = "present"
+    /\ externalPartFile' = "deleted"
+    /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile,
+        finalFile, assetStatus, remuxActive, userOpActive, refCount, diskLow,
+        hadCapturedData, startedUnderLowDisk, startingSlots,
+        cancelRequested, wroteAfterCancel>>
 
 FinishCapture ==
     /\ appState = "running"
@@ -62,7 +92,8 @@ FinishCapture ==
     /\ hadCapturedData' = TRUE
     /\ roomState' = "monitoring"
     /\ UNCHANGED <<appState, generation, partFile, finalFile, remuxActive,
-        userOpActive, refCount, diskLow, startedUnderLowDisk>>
+        userOpActive, refCount, diskLow, startedUnderLowDisk, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 BrokenRemuxDeleteEarly ==
     /\ appState = "running"
@@ -76,7 +107,8 @@ BrokenRemuxDeleteEarly ==
     /\ rawFile' = "deleted"
     /\ UNCHANGED <<appState, roomState, generation, writers, finalFile,
         userOpActive, refCount, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, startingSlots, cancelRequested,
+        wroteAfterCancel, externalPartFile>>
 
 BrokenDeleteWithoutLock ==
     /\ appState = "running"
@@ -86,7 +118,17 @@ BrokenDeleteWithoutLock ==
     /\ finalFile' = "deleted"
     /\ UNCHANGED <<appState, roomState, generation, writers, partFile,
         remuxActive, userOpActive, refCount, diskLow, hadCapturedData,
-        startedUnderLowDisk>>
+        startedUnderLowDisk, startingSlots, cancelRequested,
+        wroteAfterCancel, externalPartFile>>
+
+BrokenFinishSaveFailStuck ==
+    /\ appState = "running"
+    /\ writers = 1
+    /\ roomState' = "error"
+    /\ UNCHANGED <<appState, generation, writers, rawFile, partFile, finalFile,
+        assetStatus, remuxActive, userOpActive, refCount, diskLow,
+        hadCapturedData, startedUnderLowDisk, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 DiskBecomesLow ==
     /\ appState = "running"
@@ -94,22 +136,32 @@ DiskBecomesLow ==
     /\ diskLow' = TRUE
     /\ UNCHANGED <<appState, roomState, generation, writers, rawFile, partFile,
         finalFile, assetStatus, remuxActive, userOpActive, refCount,
-        hadCapturedData, startedUnderLowDisk>>
+        hadCapturedData, startedUnderLowDisk, startingSlots,
+        cancelRequested, wroteAfterCancel, externalPartFile>>
 
 IdleLoop ==
     /\ UNCHANGED vars
 
 Next ==
     \/ BrokenSpawnWriter
+    \/ BrokenCommitAfterCancel
+    \/ BrokenPurgeExternalPart
     \/ FinishCapture
     \/ BrokenRemuxDeleteEarly
     \/ BrokenDeleteWithoutLock
+    \/ BrokenFinishSaveFailStuck
     \/ DiskBecomesLow
     \/ IdleLoop
 
 Spec == Init /\ [][Next]_vars
 
 NoDuplicateWriter == writers <= 1
+
+ConcurrencyBounded == (startingSlots + writers) <= 1
+
+NoWriteAfterCancel == ~wroteAfterCancel
+
+OnlyManagedTempDeleted == externalPartFile = "present"
 
 NoDataLossOnPostProcess ==
     (hadCapturedData /\ assetStatus # "deleted") => (rawFile = "closed" \/ finalFile = "ready")
@@ -124,5 +176,8 @@ DiskGuardRespected == ~startedUnderLowDisk
 
 CleanShutdownConvergence ==
     (appState = "exited") => (writers = 0 /\ ~remuxActive /\ ~userOpActive /\ partFile = "none")
+
+NoStuckActiveOnSaveFail ==
+    (roomState = "error") => (writers = 0 /\ startingSlots = 0 /\ refCount = 0 /\ assetStatus # "writing")
 
 ====

@@ -7,14 +7,19 @@ import ts from 'typescript'
 import {
   buildAssetBreadcrumbs,
   buildFolderPickerNodes,
+  deriveMonitorHealth,
   deriveRecorderSummary,
+  deriveRoomMode,
   formatBitrate,
   formatBytes,
   formatDurationSec,
   formatScanSummaryToast,
   formatTimecode,
+  isHevcCodec,
   parseBatchRoomLines,
   parseTimecode,
+  roomModeToFlags,
+  roomWriteHealthLabel,
   summarizeAssets,
 } from '../src/pages/Recorder/recorderModel.ts'
 
@@ -116,6 +121,8 @@ function loadRecorderStore(invoke, storageMap = new Map()) {
         return handle
       },
       clearInterval() {},
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
     },
   })
 
@@ -415,6 +422,7 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   s1.setPlaybackRate(1.5)
   s1.setLogExpanded(true)
   s1.setLogOnlyErrors(true)
+  s1.setLogCategoryFilter('notify')
   s1.setSettingsTab('notify')
   s1.setSelectedCookiePlatform('B站直播')
   s1.setAssetFilter({
@@ -438,6 +446,7 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   assert.equal(s2.playbackRate, 1.5)
   assert.equal(s2.logExpanded, false)
   assert.equal(s2.logOnlyErrors, true)
+  assert.equal(s2.logCategoryFilter, 'notify')
   assert.equal(s2.settingsTab, 'notify')
   assert.equal(s2.selectedCookiePlatform, 'B站直播')
   assert.equal(s2.assetFilter.directory_id, 'missing-dir')
@@ -469,4 +478,202 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   assert.equal(healed.starred, true)
   assert.equal(refreshedFilters.at(-1)?.directory_id, undefined)
   assert.equal(refreshedFilters.at(-1)?.starred, true)
+})
+
+test('deriveRoomMode and roomModeToFlags round-trip all 4 room modes', () => {
+  const cases = [
+    ['record', { monitor_enabled: true, notify_enabled: false }],
+    ['record_notify', { monitor_enabled: true, notify_enabled: true }],
+    ['notify', { monitor_enabled: false, notify_enabled: true }],
+    ['paused', { monitor_enabled: false, notify_enabled: false }],
+  ]
+  for (const [mode, flags] of cases) {
+    assert.deepEqual(JSON.parse(JSON.stringify(roomModeToFlags(mode))), flags)
+    assert.equal(deriveRoomMode(flags), mode)
+  }
+})
+
+test('refreshAssets discards stale out-of-order search responses', async () => {
+  const firstSearch = deferred()
+  const secondSearch = deferred()
+  let call = 0
+  const { useRecorderStore } = loadRecorderStore(async channel => {
+    if (channel === 'recorderListAssets') {
+      call += 1
+      return call === 1 ? firstSearch.promise : secondSearch.promise
+    }
+    return { ok: true }
+  })
+
+  const store = useRecorderStore.getState()
+  const p1 = store.refreshAssets({ q: 'old-slow' })
+  const p2 = store.refreshAssets({ q: 'new-fast' })
+
+  secondSearch.resolve({
+    ok: true,
+    assets: [{ id: 'new-asset', title: 'new', size_bytes: 100 }],
+    all_tags: [],
+    all_platforms: [],
+    total_bytes: 100,
+    total_duration_sec: 10,
+    mediaBaseUrl: 'http://127.0.0.1:5000/',
+  })
+  await p2
+  assert.deepEqual(
+    useRecorderStore.getState().assets.map(a => a.id),
+    ['new-asset'],
+  )
+
+  firstSearch.resolve({
+    ok: true,
+    assets: [{ id: 'stale-asset', title: 'stale', size_bytes: 50 }],
+    all_tags: [],
+    all_platforms: [],
+    total_bytes: 50,
+    total_duration_sec: 5,
+    mediaBaseUrl: 'http://127.0.0.1:5000/',
+  })
+  await p1
+  assert.deepEqual(
+    useRecorderStore.getState().assets.map(a => a.id),
+    ['new-asset'],
+  )
+})
+
+test('isHevcCodec, roomWriteHealthLabel, and unavailable disk summary behave as designed', () => {
+  assert.equal(isHevcCodec('h265'), true)
+  assert.equal(isHevcCodec('hevc'), true)
+  assert.equal(isHevcCodec('HEVC'), true)
+  assert.equal(isHevcCodec('hev1'), true)
+  assert.equal(isHevcCodec('hvc1'), true)
+  assert.equal(isHevcCodec('h264'), false)
+
+  assert.equal(roomWriteHealthLabel({ state: 'recording', write_health: 'connecting' }), '正在连接')
+  assert.equal(roomWriteHealthLabel({ state: 'recording', write_health: 'writing' }), '录制中')
+  assert.equal(roomWriteHealthLabel({ state: 'recording', write_health: 'stalled' }), '写入停滞')
+
+  const unavailableSummary = deriveRecorderSummary({
+    supported: true,
+    serviceRunning: true,
+    resourceReady: true,
+    mediaBaseUrl: 'http://127.0.0.1:5000/',
+    state: 'running',
+    data: {
+      service_id: 'oba-video-recorder',
+      protocol_version: 1,
+      monitor_running: false,
+      active_recordings: 0,
+      active_post_processes: 0,
+      asset_count: 0,
+      disk: {
+        save_dir: 'Z:\\gone',
+        free_bytes: 0,
+        total_bytes: 0,
+        threshold_bytes: 2 * 1024 ** 3,
+        disk_low: true,
+        disk_state: 'unavailable',
+        disk_error: 'Drive Z not mounted',
+      },
+      settings: {},
+      shared_cookies: {},
+      tasks: [],
+      logs: [],
+      events: [],
+    },
+  })
+  assert.equal(unavailableSummary.diskUnavailable, true)
+  assert.equal(unavailableSummary.freeLabel, '磁盘不可用')
+})
+
+test('deriveMonitorHealth differentiates starting, delayed, error, stopped, and healthy states', () => {
+  const base = {
+    service_id: 'oba-video-recorder',
+    protocol_version: 1,
+    monitor_running: true,
+    monitor_heartbeat_at: 1000,
+    monitor_error: '',
+    active_recordings: 0,
+    active_post_processes: 0,
+    asset_count: 0,
+    disk: { save_dir: '', free_bytes: 10, total_bytes: 20, threshold_bytes: 1, disk_low: false },
+    settings: { poll_interval_sec: 30 },
+    shared_cookies: {},
+    tasks: [{ id: 'r1', monitor_enabled: true, notify_enabled: false, last_checked_at: 990 }],
+    logs: [],
+    events: [],
+  }
+  assert.equal(deriveMonitorHealth(base, 1005).status, 'healthy')
+  assert.equal(
+    deriveMonitorHealth({ ...base, tasks: [{ ...base.tasks[0], last_checked_at: null }] }, 1005)
+      .status,
+    'starting',
+  )
+  assert.equal(
+    deriveMonitorHealth(
+      {
+        ...base,
+        tasks: [{ ...base.tasks[0], last_checked_at: 990, last_check_completed_at: null }],
+      },
+      1005,
+    ).status,
+    'starting',
+  )
+  assert.equal(
+    deriveMonitorHealth(
+      {
+        ...base,
+        tasks: [{ ...base.tasks[0], last_checked_at: 990, last_check_completed_at: 995 }],
+      },
+      1005,
+    ).status,
+    'healthy',
+  )
+  assert.equal(deriveMonitorHealth(base, 1200).status, 'delayed')
+  assert.equal(deriveMonitorHealth({ ...base, monitor_error: 'boom' }, 1005).status, 'error')
+  assert.equal(deriveMonitorHealth({ ...base, monitor_running: false }, 1005).status, 'stopped')
+})
+
+test('UI components include retry state, per-room lock, defaultFormat fallback, awaited copy, and uc-profile link', () => {
+  const notifySrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/NotifySettingsTab.tsx'),
+    'utf8',
+  )
+  const monitorSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/MonitorPanel.tsx'),
+    'utf8',
+  )
+  const assetLibSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/AssetLibrary.tsx'),
+    'utf8',
+  )
+  const inspectorSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/AssetInspectorSheet.tsx'),
+    'utf8',
+  )
+  const roomSheetSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/RoomInspectorSheet.tsx'),
+    'utf8',
+  )
+  const relaySrc = fs.readFileSync(path.join(repoRoot, 'src/pages/Relay/index.tsx'), 'utf8')
+
+  assert.ok(notifySrc.includes('https://www.pushplus.plus/uc-profile.html'))
+  assert.ok(notifySrc.includes('notify-config-retry-btn'))
+  assert.ok(notifySrc.includes('pushplus-clear-webhook-btn'))
+  assert.ok(notifySrc.includes('channel_options_configured'))
+  assert.ok(monitorSrc.includes('busyRoomIds'))
+  assert.ok(monitorSrc.includes('stop-all-and-pause-btn'))
+  assert.ok(monitorSrc.includes('stop-current-only-btn'))
+  assert.ok(
+    monitorSrc.includes("defaultFormat = 'ts'") &&
+      monitorSrc.includes('task.format || defaultFormat'),
+  )
+  assert.ok(assetLibSrc.includes('await navigator.clipboard.writeText'))
+  assert.ok(assetLibSrc.includes('companion_count'))
+  assert.ok(assetLibSrc.includes('retry-delete-commit-btn'))
+  assert.ok(assetLibSrc.includes('commitPending'))
+  assert.ok(inspectorSrc.includes('await navigator.clipboard.writeText'))
+  assert.ok(inspectorSrc.includes('retry-delete-commit-btn'))
+  assert.ok(inspectorSrc.includes('commitPending'))
+  assert.ok(roomSheetSrc.includes('savingDisabled'))
+  assert.ok(relaySrc.includes('monitor-restore-banner'))
 })

@@ -119,7 +119,9 @@ export interface IpcChannels {
   // 录制
   [IPC_CHANNELS.tasks.recorder.status]: (autoStart?: boolean) => Promise<RecorderServiceStatus>
   [IPC_CHANNELS.tasks.recorder.setMonitor]: (running: boolean) => Promise<RecorderServiceStatus>
-  [IPC_CHANNELS.tasks.recorder.stopAll]: () => Promise<RecorderServiceStatus>
+  [IPC_CHANNELS.tasks.recorder.stopAll]: (options?: {
+    pauseMonitors?: boolean
+  }) => Promise<RecorderServiceStatus>
   [IPC_CHANNELS.tasks.recorder.addTasks]: (
     items: RecorderAddTaskInput[],
   ) => Promise<RecorderMutationResult<{ added: number; skipped: number }>>
@@ -188,7 +190,27 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.recorder.deleteAsset]: (
     id: string,
     trashFile?: boolean,
-  ) => Promise<{ ok: boolean; error?: string }>
+  ) => Promise<{
+    ok: boolean
+    partial?: boolean
+    commitPending?: boolean
+    leaseId?: string
+    trashedPaths?: string[]
+    failedFiles?: Array<{ path: string; error: string }>
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.retryDeleteCommit]: (payload: {
+    id: string
+    leaseId: string
+    trashedPaths: string[]
+    failedPaths?: string[]
+  }) => Promise<{
+    ok: boolean
+    partial?: boolean
+    commitPending?: boolean
+    leaseId?: string
+    error?: string
+  }>
   [IPC_CHANNELS.tasks.recorder.batchDeleteAssets]: (
     ids: string[],
     trashFile?: boolean,
@@ -491,6 +513,8 @@ export interface RelayStatusPayload {
   pid?: number
   active_recordings?: number
   active_post_processes?: number
+  monitor_running?: boolean
+  watched_rooms?: number
   shared_cookie_platforms?: string[]
 }
 
@@ -525,6 +549,8 @@ export interface RecorderDiskInfo {
   total_bytes: number
   threshold_bytes: number
   disk_low: boolean
+  disk_state?: 'ok' | 'low' | 'unavailable'
+  disk_error?: string
 }
 
 export type RecorderRoomState =
@@ -563,8 +589,10 @@ export interface RecorderRoomTask {
   bytes_written: number
   bitrate_bps: number
   last_checked_at: number | null
+  last_check_completed_at?: number | null
   generation: number
   created_at: number
+  write_health?: 'idle' | 'connecting' | 'writing' | 'stalled'
 }
 
 export interface RecorderAddTaskInput {
@@ -592,17 +620,21 @@ export interface RecorderUpdateTaskInput {
   proxy_override?: string
 }
 
-export type PushPlusChannel = 'wechat' | 'webhook' | 'cp' | 'mail' | 'sms' | 'app'
+export type PushPlusChannel = 'wechat' | 'webhook' | 'cp' | 'sms' | 'app'
 export type PushPlusTemplate = 'html' | 'txt' | 'markdown' | 'json'
 
 export interface PushPlusConfig {
   enabled: boolean
   token_configured: boolean
   token_preview: string
-  channel: PushPlusChannel
+  channels: PushPlusChannel[]
+  channel: string
   template: PushPlusTemplate
   topic: string
   webhook: string
+  channel_options: Partial<Record<PushPlusChannel, string>>
+  channel_options_configured?: Partial<Record<PushPlusChannel, boolean>>
+  channel_options_preview?: Partial<Record<PushPlusChannel, string>>
   cooldown_sec: number
   quiet_hours_enabled: boolean
   quiet_start: string
@@ -619,10 +651,13 @@ export interface PushPlusUpdateConfigInput {
   enabled?: boolean
   token?: string
   clear_token?: boolean
-  channel?: PushPlusChannel
+  channels?: PushPlusChannel[]
+  channel?: string
   template?: PushPlusTemplate
   topic?: string
   webhook?: string
+  channel_options?: Partial<Record<PushPlusChannel, string>>
+  clear_channel_options?: PushPlusChannel[]
   cooldown_sec?: number
   quiet_hours_enabled?: boolean
   quiet_start?: string
@@ -649,12 +684,16 @@ export interface PushHistoryEntry {
   error_message: string
   diagnosis: string
   retryable: boolean
+  channels?: string[]
+  endpoint?: string
+  latency_ms?: number
 }
 
 export interface PushPlusSummary {
   enabled: boolean
   token_configured: boolean
   token_preview: string
+  channels?: PushPlusChannel[]
   channel: PushPlusChannel | string
   circuit_open: boolean
   circuit_open_until: number
@@ -671,6 +710,7 @@ export interface RecorderLogEntry {
   time: number
   level: string
   room_id: string
+  category?: 'recorder' | 'notify' | string
   message: string
 }
 
@@ -692,7 +732,10 @@ export interface RecorderEventEntry {
 export interface RecorderSnapshot {
   service_id: 'oba-video-recorder'
   protocol_version: 1
+  instance_id?: string
   monitor_running: boolean
+  monitor_heartbeat_at?: number
+  monitor_error?: string
   active_recordings: number
   active_post_processes: number
   asset_count: number
@@ -708,6 +751,9 @@ export interface RecorderSnapshot {
 }
 
 export interface RecorderServiceStatus {
+  ok?: boolean
+  stale?: boolean
+  lastUpdatedAt?: number
   supported: boolean
   serviceRunning: boolean
   resourceReady: boolean
@@ -715,6 +761,13 @@ export interface RecorderServiceStatus {
   state: RelayServiceStatus['state']
   error?: string
   errorCode?: RelayServiceStatus['errorCode']
+  stopped?: boolean
+  settingsSaved?: boolean
+  configSaveError?: string
+  warning?: string
+  actionStatus?: string
+  actionMessage?: string
+  autoRecordRemaining?: number
   data?: RecorderSnapshot
 }
 
@@ -728,6 +781,7 @@ export interface AssetSubfolderNode {
   depth: number
   asset_count: number
   direct_count: number
+  companion_count?: number
   total_bytes: number
 }
 
@@ -849,6 +903,9 @@ export interface RelayServiceStatus {
   port?: number
   state: 'stopped' | 'starting' | 'running' | 'stopping' | 'unknown'
   error?: string
+  monitorRestored?: boolean
+  monitorRestorePending?: boolean
+  monitorRestoreError?: string
   errorCode?:
     | 'unsupported'
     | 'resource-missing'

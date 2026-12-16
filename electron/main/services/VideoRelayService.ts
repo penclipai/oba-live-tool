@@ -60,8 +60,25 @@ export class VideoRelayService {
     return `${this.panelUrl}api/preview`
   }
 
-  private getDataDir() {
+  getDataDir() {
     return path.join(app.getPath('userData'), 'video-relay')
+  }
+
+  hasConfiguredRecorderWatchers(): boolean {
+    const tasksPath = path.join(this.getDataDir(), 'recorder', 'tasks.json')
+    if (!fs.existsSync(tasksPath)) return false
+    try {
+      const raw = JSON.parse(fs.readFileSync(tasksPath, 'utf8'))
+      if (!Array.isArray(raw)) return false
+      return raw.some(
+        item =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          (Boolean(item.monitor_enabled) || Boolean(item.notify_enabled)),
+      )
+    } catch {
+      return false
+    }
   }
 
   private getConfigFilePath() {
@@ -251,13 +268,118 @@ export class VideoRelayService {
     if (this.startPromise) await this.startPromise
     if (this.stopPromise) await this.stopPromise
     if (nextPort === this.getPort()) return this.status()
+    const current = await this.status(false, 1500)
+    const ownedAlive = Boolean(this.child && !this.hasExited(this.child))
+    if (
+      current.state === 'unknown' ||
+      current.errorCode === 'timeout' ||
+      current.errorCode === 'invalid-service' ||
+      (ownedAlive && current.state !== 'running' && current.state !== 'stopped')
+    ) {
+      return {
+        ...current,
+        errorCode: current.errorCode ?? 'operation',
+        error: '无法确认后台服务当前状态，为避免中断正在进行的录制或转码，已暂停切换端口。',
+      }
+    }
+    if (
+      current.serviceRunning &&
+      current.data &&
+      ((current.data.active_recordings ?? 0) > 0 || (current.data.active_post_processes ?? 0) > 0)
+    ) {
+      return {
+        ...current,
+        errorCode: 'operation',
+        error: '当前有录制或转码任务正在进行，请先停止录制并等待后处理完成后再修改端口。',
+      }
+    }
+    const shouldRestoreMonitor = Boolean(
+      current.serviceRunning &&
+        (current.data?.monitor_running ||
+          (current.data?.watched_rooms ?? 0) > 0 ||
+          this.hasConfiguredRecorderWatchers()),
+    )
     if (this.child) {
-      await this.stopOwnedChild(this.child)
+      if (current.state === 'running' && ownedAlive) {
+        if (current.data?.pid && this.child.pid && current.data.pid !== this.child.pid) {
+          return {
+            ...current,
+            errorCode: 'operation',
+            error: '当前端口上的后台服务不属于本应用实例，请先手动停止后再修改端口。',
+          }
+        }
+        try {
+          await this.requestJson<{ ok: boolean; error?: string }>(this.shutdownUrl, {
+            method: 'POST',
+            body: JSON.stringify({ require_idle: true }),
+            timeoutMs: SHUTDOWN_TIMEOUT_MS,
+          })
+        } catch (error) {
+          return {
+            ...current,
+            errorCode: this.errorCode(error) ?? 'operation',
+            error: error instanceof Error ? error.message : '后台忙碌或关闭超时，已取消切换端口。',
+          }
+        }
+        if (!(await this.waitForExit(this.child, SHUTDOWN_TIMEOUT_MS))) {
+          return {
+            ...current,
+            errorCode: 'operation',
+            error: '后台服务未能在预期时间内退出，已取消切换端口。',
+          }
+        }
+        this.clearChild(this.child, true)
+      } else {
+        await this.stopOwnedChild(this.child)
+      }
     }
     this.persistPort(nextPort)
     this.port = nextPort
     this.lastGood = null
-    return this.status()
+    if (!shouldRestoreMonitor) {
+      return this.status()
+    }
+    const started = await this.start()
+    if (!started.serviceRunning || started.state !== 'running') {
+      const restoreErr = started.error ?? '新端口启动失败，后台自动巡检尚未恢复。'
+      return {
+        ...started,
+        port: nextPort,
+        monitorRestored: false,
+        monitorRestorePending: true,
+        monitorRestoreError: restoreErr,
+        errorCode: started.errorCode ?? 'startup',
+        error: restoreErr,
+      }
+    }
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      try {
+        const recSnap = await this.requestSidecarJson<{
+          monitor_running?: boolean
+          monitor_heartbeat_at?: number
+        }>('api/recorder/status', { timeoutMs: 1200 })
+        if (recSnap.monitor_running && (recSnap.monitor_heartbeat_at ?? 0) > 0) {
+          return {
+            ...started,
+            port: nextPort,
+            monitorRestored: true,
+            monitorRestorePending: false,
+          }
+        }
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 150))
+    }
+    const hbErr = '端口已切换，但后台自动巡检心跳尚未就绪，请点击恢复自动巡检。'
+    return {
+      ...started,
+      port: nextPort,
+      monitorRestored: false,
+      monitorRestorePending: true,
+      monitorRestoreError: hbErr,
+      errorCode: 'operation',
+      error: hbErr,
+    }
   }
 
   async preview(): Promise<RelayPreviewResult> {
@@ -413,12 +535,12 @@ export class VideoRelayService {
         if (
           probe?.service_id === 'oba-video-relay' &&
           probe.pid === child.pid &&
-          (probe.active_recordings ?? 0) > 0
+          ((probe.active_recordings ?? 0) > 0 || (probe.active_post_processes ?? 0) > 0)
         ) {
           await this.requestJson(`${this.panelUrl}api/recorder/stop-all`, {
             method: 'POST',
-            body: JSON.stringify({ shutdown: true }),
-            timeoutMs: 4500,
+            body: JSON.stringify({ shutdown: true, timeout: 5.5 }),
+            timeoutMs: 7000,
           }).catch(() => {})
         }
       } catch {}

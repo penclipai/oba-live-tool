@@ -29,6 +29,9 @@ package-lock.json
 pnpm-lock.yaml
 yarn.lock
 /test-results/
+/vendor/video-box/test-results/
+/verification/**/out/
+/verification/**/states/
 /playwright-report/
 /playwright/.cache/
 

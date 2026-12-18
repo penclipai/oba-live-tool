@@ -1173,3 +1173,23 @@ test('deleteAsset retries commit on index_save_failed and exposes commitPending 
     failed_paths: [],
   })
 })
+
+test('listAssets translates date_range into created_after query parameter', async () => {
+  const urls = []
+  const h = loadServices({
+    fetchImpl: async url => {
+      urls.push(url)
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      return jsonResponse({ ok: true, assets: [], all_tags: [], all_platforms: [] })
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  await recorder.listAssets({ date_range: '7d', sort: 'container_asc' })
+  const assetUrl = urls.find(u => u.includes('/api/recorder/assets?'))
+  assert.ok(assetUrl)
+  const parsed = new URL(assetUrl)
+  const createdAfter = Number(parsed.searchParams.get('created_after'))
+  assert.equal(Number.isFinite(createdAfter) && createdAfter > 0, true)
+  assert.equal(parsed.searchParams.get('sort'), 'container_asc')
+})

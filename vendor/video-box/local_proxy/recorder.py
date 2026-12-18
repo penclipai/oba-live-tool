@@ -987,7 +987,10 @@ class RecorderManager:
                 if current is None or self._shutting_down:
                     return
                 platform = getattr(resolve_result, "platform", "") or current.platform or "自定义直播源"
-                anchor = getattr(resolve_result, "anchor_name", "") or current.anchor_name or platform
+                raw_anchor = str(getattr(resolve_result, "anchor_name", "") or "").strip()
+                if raw_anchor in {platform, current.room_url}:
+                    raw_anchor = ""
+                anchor = raw_anchor or current.anchor_name or platform
                 title = getattr(resolve_result, "title", "") or current.title or ""
                 current.platform = platform
                 current.anchor_name = anchor
@@ -1194,7 +1197,10 @@ class RecorderManager:
                     return False, True, "failed", "任务正在停止。"
 
                 platform = getattr(resolve_result, "platform", "") or current.platform or "自定义直播源"
-                anchor = getattr(resolve_result, "anchor_name", "") or current.anchor_name or platform
+                raw_anchor = str(getattr(resolve_result, "anchor_name", "") or "").strip()
+                if raw_anchor in {platform, current.room_url}:
+                    raw_anchor = ""
+                anchor = raw_anchor or current.anchor_name or platform
                 title = getattr(resolve_result, "title", "") or current.title or ""
                 current.platform = platform
                 current.anchor_name = anchor

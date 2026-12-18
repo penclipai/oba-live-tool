@@ -7,7 +7,7 @@ export type RelayIndicatorState = 'idle' | 'listening' | 'active'
 function resolveRelayIndicatorState(status: RelayServiceStatus | null): RelayIndicatorState {
   if (!status || status.state === 'unknown') return 'idle'
   const result = status.data?.result
-  const hasRoomInfo = Boolean(result && (result.anchor_name || result.title))
+  const hasRoomInfo = Boolean(result && (result.anchor_name || result.title || result.platform))
   const isActive = Boolean(
     status.serviceRunning &&
       status.data?.stream_enabled &&

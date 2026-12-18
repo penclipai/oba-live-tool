@@ -32,6 +32,7 @@ from local_proxy.server import (
     find_ffmpeg,
     get_ffmpeg_command,
     get_platform_resolver,
+    normalize_platform_stream_info,
     resolve_platform_stream_async,
     rewrite_hls_playlist,
     save_settings,
@@ -1145,6 +1146,33 @@ class RemoteControlSurfaceTests(unittest.TestCase):
     def test_index_html_keeps_bd_quality_and_guards_empty_cookie(self) -> None:
         self.assertIn('<option value="BD">蓝光</option>', server_module.INDEX_HTML)
         self.assertIn("if (cookieTouched)", server_module.INDEX_HTML)
+
+    def test_offline_or_empty_stream_info_never_synthesizes_platform_as_anchor_name(self) -> None:
+        offline = normalize_platform_stream_info(
+            {"is_live": False, "anchor_name": ""},
+            "抖音直播",
+            "https://live.douyin.com/123456",
+        )
+        self.assertEqual("", offline["anchor_name"])
+        self.assertFalse(offline["is_live"])
+
+        platform_echo = normalize_platform_stream_info(
+            {"is_live": False, "anchor_name": "抖音直播"},
+            "抖音直播",
+            "https://live.douyin.com/123456",
+        )
+        self.assertEqual("", platform_echo["anchor_name"])
+
+        missing = normalize_platform_stream_info(None, "抖音直播", "https://live.douyin.com/123456")
+        self.assertEqual("", missing["anchor_name"])
+        self.assertTrue(missing.get("_status_unknown"))
+
+        enriched = enrich_douyin_stream_info(
+            {"is_live": False, "anchor_name": ""},
+            {"owner": {"nickname": "  测试抖音主播  "}},
+            "OD",
+        )
+        self.assertEqual("测试抖音主播", enriched["anchor_name"])
 
 
 def post_json(url: str, payload: dict[str, object]) -> dict[str, object]:

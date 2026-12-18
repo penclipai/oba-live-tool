@@ -112,7 +112,7 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
             {latest ? (
               <>
                 {latest.category === 'notify' && (
-                  <span className="mr-1.5 rounded bg-sky-500/15 px-1 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                  <span className="mr-1.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300">
                     推送
                   </span>
                 )}
@@ -133,7 +133,7 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
                     key={btn.key}
                     variant={categoryFilter === btn.key ? 'secondary' : 'ghost'}
                     size="sm"
-                    className="h-6 px-2 text-[11px]"
+                    className="h-7 px-2 text-xs"
                     aria-pressed={categoryFilter === btn.key}
                     data-testid={`recorder-log-filter-${btn.key}`}
                     onClick={() => setCategoryFilter(btn.key)}
@@ -176,7 +176,7 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
                   >
                     [{new Date(entry.time * 1000).toLocaleTimeString()}]{' '}
                     {entry.category === 'notify' && (
-                      <span className="mr-1 rounded bg-sky-500/15 px-1 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                      <span className="mr-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300">
                         [推送]
                       </span>
                     )}
@@ -231,6 +231,13 @@ export default function Recorder() {
   const data = status?.data ?? null
   const isUnsupported = status?.supported === false
   const summary = useMemo(() => deriveRecorderSummary(status), [status])
+  // The index also contains recordings outside the current directory roots.
+  const totalAssetCount =
+    data?.asset_count ??
+    Math.max(
+      assets.length,
+      directories.reduce((sum, dir) => sum + dir.asset_count, 0),
+    )
   const activeWatchCount = useMemo(
     () => (data?.tasks ?? []).filter(t => t.monitor_enabled || t.notify_enabled).length,
     [data?.tasks],
@@ -410,10 +417,10 @@ export default function Recorder() {
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-3">
+    <div className="flex min-w-0 w-full flex-col gap-3" data-testid="recorder-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-2xl font-bold tracking-tight">直播录制</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">直播录制</h1>
           <Tabs value={activeTab} onValueChange={val => setActiveTab(val as RecorderMainTab)}>
             <TabsList>
               <TabsTrigger value="monitor" data-testid="recorder-tab-monitor">
@@ -425,7 +432,7 @@ export default function Recorder() {
               <TabsTrigger value="assets" data-testid="recorder-tab-assets">
                 素材库
                 <span className="ml-1.5 font-mono text-xs text-muted-foreground">
-                  {data?.asset_count ?? assets.length}
+                  {totalAssetCount}
                 </span>
               </TabsTrigger>
             </TabsList>
@@ -527,6 +534,7 @@ export default function Recorder() {
               disabled={isUnsupported}
               busyRoomIds={busyRoomIds}
               notifySummary={data?.notify ?? null}
+              assetCount={totalAssetCount}
               onAddTasks={handleAddTasks}
               onChangeRoomMode={handleChangeRoomMode}
               onControlTask={handleControlTask}
@@ -534,17 +542,22 @@ export default function Recorder() {
               onInspectTask={task => setInspectedRoomId(task.id)}
               onStopAll={handleStopAll}
               onOpenNotifySettings={handleOpenNotifySettings}
+              onOpenAssets={() => setActiveTab('assets')}
             />
+            <RecorderLogPanel logs={data?.logs ?? []} />
           </TabsContent>
 
           <TabsContent value="assets" className="mt-0 space-y-3">
             <AssetLibrary
               assets={assets}
+              totalAssetCount={totalAssetCount}
               directories={directories}
               facets={assetFacets}
               mediaBaseUrl={mediaBaseUrl}
               filter={assetFilter}
               scanning={scanning}
+              inspectedAssetId={inspectedAssetId}
+              settingsOpen={settingsOpen}
               onFilterChange={setAssetFilter}
               onSelectAsset={asset => setInspectedAssetId(asset.id)}
               onRefresh={async () => {
@@ -555,8 +568,6 @@ export default function Recorder() {
           </TabsContent>
         </Tabs>
       )}
-
-      <RecorderLogPanel logs={data?.logs ?? []} />
 
       <RoomInspectorSheet
         task={inspectedRoom}

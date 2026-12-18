@@ -3,6 +3,7 @@ import {
   ArrowRightLeft,
   BellRing,
   ClipboardPaste,
+  Film,
   ListPlus,
   Loader2,
   Play,
@@ -11,8 +12,9 @@ import {
   Square,
   Trash2,
   Video,
+  X,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import type { PushPlusSummary, RecorderAddTaskInput, RecorderRoomTask } from 'shared/electron-api'
 import {
@@ -38,6 +40,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { type MonitorFilterTab, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useRelayStore } from '@/hooks/useRelayStore'
 import { cn } from '@/lib/utils'
@@ -62,6 +65,7 @@ interface MonitorPanelProps {
   disabled: boolean
   busyRoomIds?: Record<string, boolean>
   notifySummary?: PushPlusSummary | null
+  assetCount?: number
   onAddTasks: (
     items: RecorderAddTaskInput[],
   ) => Promise<{ ok: boolean; added: number; skipped: number; error?: string }>
@@ -71,6 +75,7 @@ interface MonitorPanelProps {
   onInspectTask: (task: RecorderRoomTask) => void
   onStopAll: (pauseMonitors: boolean) => Promise<void>
   onOpenNotifySettings: () => void
+  onOpenAssets?: () => void
 }
 
 const qualityOptions = [
@@ -90,6 +95,7 @@ export function MonitorPanel({
   disabled,
   busyRoomIds = {},
   notifySummary,
+  assetCount = 0,
   onAddTasks,
   onChangeRoomMode,
   onControlTask,
@@ -97,6 +103,7 @@ export function MonitorPanel({
   onInspectTask,
   onStopAll,
   onOpenNotifySettings,
+  onOpenAssets,
 }: MonitorPanelProps) {
   const navigate = useNavigate()
   const relayRoomUrl = useRelayStore(state => state.status?.data?.settings.room_url ?? '')
@@ -114,7 +121,18 @@ export function MonitorPanel({
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchText, setBatchText] = useState('')
   const [stopAllMenuOpen, setStopAllMenuOpen] = useState(false)
-  const [pendingDelete, setPendingDelete] = useState<RecorderRoomTask | null>(null)
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
+  const pendingDelete = useMemo(
+    () => (pendingDeleteId ? (tasks.find(task => task.id === pendingDeleteId) ?? null) : null),
+    [pendingDeleteId, tasks],
+  )
+  const stopsRecording =
+    pendingDelete && ['recording', 'starting', 'stopping'].includes(pendingDelete.state)
+
+  useEffect(() => {
+    if (pendingDeleteId && !pendingDelete) setPendingDeleteId(null)
+  }, [pendingDelete, pendingDeleteId])
+
   const otherAutoRecordCount = useMemo(
     () =>
       tasks.filter(
@@ -229,11 +247,7 @@ export function MonitorPanel({
 
   const confirmDelete = (task: RecorderRoomTask) => {
     if (busyRoomIds[task.id]) return
-    if (['recording', 'starting', 'stopping'].includes(task.state)) {
-      setPendingDelete(task)
-      return
-    }
-    void handleDelete(task)
+    setPendingDeleteId(task.id)
   }
 
   const filterButtons: Array<{ key: MonitorFilterTab; label: string; count: number }> = [
@@ -361,99 +375,113 @@ export function MonitorPanel({
         </div>
       </Card>
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {filterButtons.map(btn => (
-            <Button
-              key={btn.key}
-              variant={filterTab === btn.key ? 'secondary' : 'ghost'}
-              size="sm"
-              className="h-8 px-2.5 text-xs"
-              aria-pressed={filterTab === btn.key}
-              data-testid={`monitor-filter-${btn.key}`}
-              onClick={() => setFilterTab(btn.key)}
-            >
-              {btn.label}
-              <span className="ml-1.5 font-mono text-muted-foreground">{btn.count}</span>
-            </Button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {notifySummary && notifySummary.pending_count > 0 && (
-            <Badge
-              variant="outline"
-              className="h-7 gap-1 border-sky-500/40 bg-sky-500/10 px-2 text-[11px] font-normal text-sky-700 dark:text-sky-300"
-              data-testid="notify-pending-badge"
-            >
-              <Loader2 className="h-3 w-3 animate-spin" />
-              推送排队 · {notifySummary.pending_count}
-            </Badge>
-          )}
-          <Input
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            placeholder="筛选主播或标题..."
-            className="h-8 w-44 text-xs"
-          />
-          {counts.recording > 0 &&
-            (otherAutoRecordCount > 0 ? (
-              <Popover open={stopAllMenuOpen} onOpenChange={setStopAllMenuOpen}>
-                <PopoverTrigger asChild>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-8 text-xs text-destructive"
-                    data-testid="stop-all-btn"
-                  >
-                    <Square className="mr-1.5 h-3 w-3" />
-                    停止全部录制
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="w-64 p-2 space-y-1.5">
-                  <div className="px-1.5 py-1 text-[11px] text-muted-foreground">
-                    另有 {otherAutoRecordCount} 个待机房间开启了自动录制
-                  </div>
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    className="h-8 w-full justify-start text-xs"
-                    data-testid="stop-all-and-pause-btn"
-                    onClick={() => {
-                      setStopAllMenuOpen(false)
-                      void onStopAll(true)
-                    }}
-                  >
-                    停止并暂停全部自动录制
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-8 w-full justify-start text-xs"
-                    data-testid="stop-current-only-btn"
-                    onClick={() => {
-                      setStopAllMenuOpen(false)
-                      void onStopAll(false)
-                    }}
-                  >
-                    仅停止当前录制（保留待机巡检）
-                  </Button>
-                </PopoverContent>
-              </Popover>
-            ) : (
+      {tasks.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {filterButtons.map(btn => (
               <Button
-                variant="outline"
+                key={btn.key}
+                variant={filterTab === btn.key ? 'secondary' : 'ghost'}
                 size="sm"
-                className="h-8 text-xs text-destructive"
-                data-testid="stop-all-btn"
-                onClick={() => void onStopAll(true)}
+                className="h-8 px-2.5 text-xs"
+                aria-pressed={filterTab === btn.key}
+                data-testid={`monitor-filter-${btn.key}`}
+                onClick={() => setFilterTab(btn.key)}
               >
-                <Square className="mr-1.5 h-3 w-3" />
-                停止全部录制
+                {btn.label}
+                <span className="ml-1.5 font-mono text-muted-foreground">{btn.count}</span>
               </Button>
             ))}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {notifySummary && notifySummary.pending_count > 0 && (
+              <Badge
+                variant="outline"
+                className="h-7 gap-1 border-sky-500/40 bg-sky-500/10 px-2 text-xs font-normal text-sky-700 dark:text-sky-300"
+                data-testid="notify-pending-badge"
+              >
+                <Loader2 className="h-3 w-3 animate-spin" />
+                推送排队 · {notifySummary.pending_count}
+              </Badge>
+            )}
+            <div className="relative">
+              <Input
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                placeholder="筛选主播或标题..."
+                className={cn('h-8 w-44 text-xs', searchQuery && 'pr-7')}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm text-muted-foreground hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {counts.recording > 0 &&
+              (otherAutoRecordCount > 0 ? (
+                <Popover open={stopAllMenuOpen} onOpenChange={setStopAllMenuOpen}>
+                  <PopoverTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 text-xs text-destructive"
+                      data-testid="stop-all-btn"
+                    >
+                      <Square className="mr-1.5 h-3 w-3" />
+                      停止全部录制
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="w-64 p-2 space-y-1.5">
+                    <div className="px-1.5 py-1 text-xs text-muted-foreground">
+                      另有 {otherAutoRecordCount} 个待机房间开启了自动录制
+                    </div>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      className="h-8 w-full justify-start text-xs"
+                      data-testid="stop-all-and-pause-btn"
+                      onClick={() => {
+                        setStopAllMenuOpen(false)
+                        void onStopAll(true)
+                      }}
+                    >
+                      停止并暂停全部自动录制
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 w-full justify-start text-xs"
+                      data-testid="stop-current-only-btn"
+                      onClick={() => {
+                        setStopAllMenuOpen(false)
+                        void onStopAll(false)
+                      }}
+                    >
+                      仅停止当前录制（保留待机巡检）
+                    </Button>
+                  </PopoverContent>
+                </Popover>
+              ) : (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs text-destructive"
+                  data-testid="stop-all-btn"
+                  onClick={() => void onStopAll(true)}
+                >
+                  <Square className="mr-1.5 h-3 w-3" />
+                  停止全部录制
+                </Button>
+              ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {notifySummary?.circuit_open && (
         <div
@@ -531,247 +559,300 @@ export function MonitorPanel({
 
       <Card className="overflow-hidden">
         {filteredTasks.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center">
+          <div className="flex flex-col items-center justify-center gap-3 px-6 py-12 text-center">
             <Video className="h-8 w-8 text-muted-foreground/50" />
-            <div className="text-sm font-medium">
-              {tasks.length === 0 ? '尚未添加录制房间' : '当前筛选条件下没有匹配房间'}
+            <div className="space-y-1">
+              <div className="text-sm font-medium">
+                {tasks.length === 0 ? '尚未添加录制房间' : '当前筛选条件下没有匹配房间'}
+              </div>
+              <div className="max-w-md text-xs text-muted-foreground">
+                {tasks.length === 0
+                  ? '在上方粘贴抖音、快手、B站、虎牙、斗鱼等 50+ 平台直播间链接，添加后自动巡检开播，可按房间切换自动录制或 PushPlus 通知模式。'
+                  : '可以切换上方状态标签或清空关键词。'}
+              </div>
             </div>
-            <div className="max-w-md text-xs text-muted-foreground">
-              {tasks.length === 0
-                ? '在上方粘贴抖音、快手、B站、虎牙、斗鱼等 50+ 平台直播间链接，添加后自动巡检开播，可按房间切换自动录制或 PushPlus 通知模式。'
-                : '可以切换上方状态标签或清空关键词。'}
-            </div>
+            {tasks.length === 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {canImportRelay && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={disabled || adding}
+                    onClick={() => void handleImportRelay()}
+                  >
+                    <ClipboardPaste className="mr-1.5 h-3.5 w-3.5" />
+                    导入转播房间
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={disabled}
+                  onClick={onOpenNotifySettings}
+                >
+                  <BellRing className="mr-1.5 h-3.5 w-3.5" />
+                  配置开播推送
+                </Button>
+                {onOpenAssets && (
+                  <Button variant="ghost" size="sm" onClick={onOpenAssets}>
+                    <Film className="mr-1.5 h-3.5 w-3.5" />
+                    浏览素材库{assetCount > 0 ? `（${assetCount}）` : ''}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         ) : (
-          <div className="divide-y" data-testid="recorder-room-list">
-            {filteredTasks.map(task => {
-              const isRecording =
-                task.state === 'recording' || task.state === 'starting' || task.state === 'stopping'
-              const roomMode = deriveRoomMode(task)
-              const isRowBusy = Boolean(busyRoomIds[task.id])
-              return (
-                <div
-                  key={task.id}
-                  data-testid={`recorder-room-${task.id}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-muted/30"
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <span
-                      className={cn(
-                        'h-2.5 w-2.5 shrink-0 rounded-full',
-                        task.state === 'recording'
-                          ? task.write_health === 'stalled'
-                            ? 'bg-amber-500 animate-pulse'
-                            : task.write_health === 'connecting'
-                              ? 'bg-amber-400 animate-pulse'
-                              : 'bg-emerald-500 animate-pulse'
-                          : task.state === 'starting' || task.state === 'stopping'
-                            ? 'bg-yellow-400 animate-pulse'
-                            : task.state === 'error'
-                              ? 'bg-destructive'
-                              : roomMode === 'notify'
-                                ? cn('bg-sky-500', task.is_live && 'animate-pulse')
-                                : roomMode === 'paused'
-                                  ? 'bg-muted-foreground/40'
-                                  : 'bg-yellow-400',
-                      )}
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-medium">
-                          {roomDisplayName(task)}
-                        </span>
-                        <Badge variant="outline" className="h-5 px-1.5 text-[11px]">
-                          {task.platform || '直播源'}
-                        </Badge>
-                        {roomMode === 'notify' &&
-                          task.is_live &&
-                          !isRecording &&
-                          task.state !== 'error' && (
+          <TooltipProvider delayDuration={300}>
+            <div className="divide-y" data-testid="recorder-room-list">
+              {filteredTasks.map(task => {
+                const isRecording =
+                  task.state === 'recording' ||
+                  task.state === 'starting' ||
+                  task.state === 'stopping'
+                const roomMode = deriveRoomMode(task)
+                const isRowBusy = Boolean(busyRoomIds[task.id])
+                return (
+                  <div
+                    key={task.id}
+                    data-testid={`recorder-room-${task.id}`}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-muted/30"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <span
+                        className={cn(
+                          'h-2.5 w-2.5 shrink-0 rounded-full',
+                          task.state === 'recording'
+                            ? task.write_health === 'stalled'
+                              ? 'bg-amber-500 animate-pulse'
+                              : task.write_health === 'connecting'
+                                ? 'bg-amber-400 animate-pulse'
+                                : 'bg-emerald-500 animate-pulse'
+                            : task.state === 'starting' || task.state === 'stopping'
+                              ? 'bg-yellow-400 animate-pulse'
+                              : task.state === 'error'
+                                ? 'bg-destructive'
+                                : roomMode === 'notify'
+                                  ? cn('bg-sky-500', task.is_live && 'animate-pulse')
+                                  : roomMode === 'paused'
+                                    ? 'bg-muted-foreground/40'
+                                    : 'bg-yellow-400',
+                        )}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-sm font-medium">
+                            {roomDisplayName(task)}
+                          </span>
+                          <Badge variant="outline" className="h-5 px-1.5 text-xs">
+                            {task.platform || '直播源'}
+                          </Badge>
+                          {roomMode === 'notify' &&
+                            task.is_live &&
+                            !isRecording &&
+                            task.state !== 'error' && (
+                              <Badge
+                                variant="outline"
+                                className="h-5 border-sky-500/40 bg-sky-500/10 px-1.5 text-xs text-sky-700 dark:text-sky-300"
+                                data-testid={`room-live-badge-${task.id}`}
+                              >
+                                直播中
+                              </Badge>
+                            )}
+                          {task.notify_enabled && task.last_notified_at && (
                             <Badge
                               variant="outline"
-                              className="h-5 border-sky-500/40 bg-sky-500/10 px-1.5 text-[11px] text-sky-700 dark:text-sky-300"
-                              data-testid={`room-live-badge-${task.id}`}
+                              className="h-5 border-emerald-500/30 bg-emerald-500/10 px-1.5 font-mono text-xs font-normal text-emerald-700 dark:text-emerald-300"
+                              title={`最近开播推送时间：${new Date(task.last_notified_at * 1000).toLocaleString()}`}
+                              data-testid={`room-notified-badge-${task.id}`}
                             >
-                              直播中
+                              已推送{' '}
+                              {new Date(task.last_notified_at * 1000).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
                             </Badge>
                           )}
-                        {task.notify_enabled && task.last_notified_at && (
-                          <Badge
-                            variant="outline"
-                            className="h-5 border-emerald-500/30 bg-emerald-500/10 px-1.5 font-mono text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
-                            title={`最近开播推送时间：${new Date(task.last_notified_at * 1000).toLocaleString()}`}
-                            data-testid={`room-notified-badge-${task.id}`}
-                          >
-                            已推送{' '}
-                            {new Date(task.last_notified_at * 1000).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </Badge>
-                        )}
-                        {(isRecording || task.state === 'error') && (
-                          <Badge
-                            variant={task.state === 'error' ? 'destructive' : 'secondary'}
-                            className={cn(
-                              'h-5 px-1.5 text-[11px]',
-                              task.state === 'recording' &&
-                                (task.write_health === 'stalled'
-                                  ? 'border-transparent bg-amber-500 text-amber-950'
-                                  : task.write_health === 'connecting'
-                                    ? ''
-                                    : 'border-transparent bg-emerald-600 text-white dark:bg-emerald-500 dark:text-emerald-950'),
-                            )}
-                          >
-                            {roomWriteHealthLabel(task)}
-                          </Badge>
-                        )}
-                      </div>
-                      <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                        {task.error ? (
-                          <span className="text-destructive">{task.error}</span>
-                        ) : (
-                          task.title || task.room_url
-                        )}
+                          {(isRecording || task.state === 'error') && (
+                            <Badge
+                              variant={task.state === 'error' ? 'destructive' : 'secondary'}
+                              className={cn(
+                                'h-5 px-1.5 text-xs',
+                                task.state === 'recording' &&
+                                  (task.write_health === 'stalled'
+                                    ? 'border-transparent bg-amber-500 text-amber-950'
+                                    : task.write_health === 'connecting'
+                                      ? ''
+                                      : 'border-transparent bg-emerald-600 text-white dark:bg-emerald-500 dark:text-emerald-950'),
+                              )}
+                            >
+                              {roomWriteHealthLabel(task)}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                          {task.error ? (
+                            <span className="text-destructive">{task.error}</span>
+                          ) : (
+                            task.title || task.room_url
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
 
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    {isRecording || task.bytes_written > 0 ? (
-                      <div className="flex items-center gap-2 font-mono text-xs tabular-nums text-muted-foreground">
-                        <span>{formatDurationSec(task.duration_sec)}</span>
-                        {isRecording && <span>{formatBitrate(task.bitrate_bps)}</span>}
-                        <span>{formatBytes(task.bytes_written)}</span>
-                      </div>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">
-                        {(task.format || defaultFormat).toUpperCase()} ·{' '}
-                        {task.quality || defaultQuality}
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {isRecording || task.bytes_written > 0 ? (
+                        <div className="flex items-center gap-2 font-mono text-xs tabular-nums text-muted-foreground">
+                          <span>{formatDurationSec(task.duration_sec)}</span>
+                          {isRecording && <span>{formatBitrate(task.bitrate_bps)}</span>}
+                          <span>{formatBytes(task.bytes_written)}</span>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">
+                          {(task.format || defaultFormat).toUpperCase()} ·{' '}
+                          {task.quality || defaultQuality}
+                        </span>
+                      )}
 
-                    <Select
-                      value={roomMode}
-                      disabled={isRowBusy}
-                      onValueChange={val => void handleChangeMode(task, val as RoomMode)}
-                    >
-                      <SelectTrigger
-                        size="sm"
-                        className={cn(
-                          'h-8 w-[122px] text-xs',
-                          (roomMode === 'notify' || roomMode === 'record_notify') &&
-                            'border-sky-500/40 bg-sky-500/5 text-sky-700 dark:text-sky-300',
-                          roomMode === 'paused' && 'text-muted-foreground',
-                        )}
-                        aria-label={`运行模式 ${roomDisplayName(task)}`}
-                        data-testid={`room-mode-select-${task.id}`}
-                      >
-                        <SelectValue>
-                          {ROOM_MODE_OPTIONS.find(opt => opt.value === roomMode)?.label}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        {ROOM_MODE_OPTIONS.map(opt => (
-                          <SelectItem key={opt.value} value={opt.value}>
-                            <div className="flex flex-col">
-                              <span>{opt.label}</span>
-                              <span className="text-[11px] text-muted-foreground">
-                                {opt.description}
-                              </span>
-                            </div>
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-
-                    {isRecording ? (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 px-2.5 text-xs"
+                      <Select
+                        value={roomMode}
                         disabled={isRowBusy}
-                        onClick={() => void handleControl(task, 'stop')}
+                        onValueChange={val => void handleChangeMode(task, val as RoomMode)}
                       >
-                        {isRowBusy ? (
-                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Square className="mr-1 h-3.5 w-3.5" />
-                        )}
-                        停止录制
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        className="h-8 px-2.5 text-xs"
-                        disabled={isRowBusy || diskLow || disabled}
-                        onClick={() => void handleControl(task, 'start')}
-                      >
-                        {isRowBusy ? (
-                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Play className="mr-1 h-3.5 w-3.5" />
-                        )}
-                        立即录制
-                      </Button>
-                    )}
+                        <SelectTrigger
+                          size="sm"
+                          className={cn(
+                            'h-8 w-[122px] text-xs',
+                            (roomMode === 'notify' || roomMode === 'record_notify') &&
+                              'border-sky-500/40 bg-sky-500/5 text-sky-700 dark:text-sky-300',
+                            roomMode === 'paused' && 'text-muted-foreground',
+                          )}
+                          aria-label={`运行模式 ${roomDisplayName(task)}`}
+                          data-testid={`room-mode-select-${task.id}`}
+                        >
+                          <SelectValue>
+                            {ROOM_MODE_OPTIONS.find(opt => opt.value === roomMode)?.label}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {ROOM_MODE_OPTIONS.map(opt => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              <div className="flex flex-col">
+                                <span>{opt.label}</span>
+                                <span className="text-xs text-muted-foreground">
+                                  {opt.description}
+                                </span>
+                              </div>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
 
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8"
-                      title="发送到转播页面"
-                      aria-label={`发送 ${roomDisplayName(task)} 到转播`}
-                      onClick={() => navigate('/relay', { state: { roomUrl: task.room_url } })}
-                    >
-                      <ArrowRightLeft className="h-3.5 w-3.5" />
-                    </Button>
+                      {isRecording ? (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-8 px-2.5 text-xs"
+                          disabled={isRowBusy}
+                          onClick={() => void handleControl(task, 'stop')}
+                        >
+                          {isRowBusy ? (
+                            <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Square className="mr-1 h-3.5 w-3.5" />
+                          )}
+                          停止录制
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="h-8 px-2.5 text-xs"
+                          disabled={isRowBusy || diskLow || disabled}
+                          onClick={() => void handleControl(task, 'start')}
+                        >
+                          {isRowBusy ? (
+                            <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="mr-1 h-3.5 w-3.5" />
+                          )}
+                          立即录制
+                        </Button>
+                      )}
 
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8"
-                      disabled={isRowBusy}
-                      title="单房参数与录像记录"
-                      aria-label={`编辑 ${roomDisplayName(task)}`}
-                      onClick={() => onInspectTask(task)}
-                    >
-                      <Settings2 className="h-3.5 w-3.5" />
-                    </Button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8"
+                            aria-label={`发送 ${roomDisplayName(task)} 到转播`}
+                            onClick={() =>
+                              navigate('/relay', { state: { roomUrl: task.room_url } })
+                            }
+                          >
+                            <ArrowRightLeft className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>发送到转播页面</TooltipContent>
+                      </Tooltip>
 
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 text-muted-foreground hover:text-destructive"
-                      disabled={isRowBusy}
-                      title="删除房间"
-                      aria-label={`删除 ${roomDisplayName(task)}`}
-                      onClick={() => confirmDelete(task)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8"
+                            disabled={isRowBusy}
+                            aria-label={`编辑 ${roomDisplayName(task)}`}
+                            onClick={() => onInspectTask(task)}
+                          >
+                            <Settings2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>单房参数与录像记录</TooltipContent>
+                      </Tooltip>
+
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                            disabled={isRowBusy}
+                            aria-label={`删除 ${roomDisplayName(task)}`}
+                            onClick={() => confirmDelete(task)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>移除房间</TooltipContent>
+                      </Tooltip>
+                    </div>
                   </div>
-                </div>
-              )
-            })}
-          </div>
+                )
+              })}
+            </div>
+          </TooltipProvider>
         )}
       </Card>
 
       <AlertDialog
         open={pendingDelete !== null}
         onOpenChange={open => {
-          if (!open) setPendingDelete(null)
+          if (!open) setPendingDeleteId(null)
         }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>确认停止并删除该房间？</AlertDialogTitle>
+            <AlertDialogTitle>
+              {stopsRecording ? '确认停止并删除该房间？' : '确认移除该录制房间？'}
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              「{pendingDelete ? roomDisplayName(pendingDelete) : ''}
-              」当前正在录制中，删除前将安全关闭录制并保留已完成片段。
+              {stopsRecording
+                ? `「${roomDisplayName(pendingDelete)}」当前正在录制中，删除前将安全关闭录制并保留已完成片段。`
+                : `将移除「${pendingDelete ? roomDisplayName(pendingDelete) : ''}」的巡检配置与单房覆盖参数，已录制的本地素材文件不会被删除。`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -779,11 +860,11 @@ export function MonitorPanel({
             <AlertDialogAction
               onClick={() => {
                 const target = pendingDelete
-                setPendingDelete(null)
+                setPendingDeleteId(null)
                 if (target) void handleDelete(target)
               }}
             >
-              停止并删除
+              {stopsRecording ? '停止并删除' : '确认移除'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

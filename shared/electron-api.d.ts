@@ -816,7 +816,13 @@ export type AssetSortKey =
   | 'size_desc'
   | 'size_asc'
   | 'duration_desc'
+  | 'duration_asc'
   | 'title_asc'
+  | 'title_desc'
+  | 'container_asc'
+  | 'container_desc'
+
+export type AssetDateRange = 'today' | '7d' | '30d'
 
 export interface AssetListFacets {
   tags: string[]
@@ -875,6 +881,8 @@ export interface RecorderAssetFilter {
   tag?: string
   source?: string
   missing?: boolean
+  date_range?: AssetDateRange
+  created_after?: number
   sort?: AssetSortKey
   q?: string
 }

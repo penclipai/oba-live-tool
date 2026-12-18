@@ -512,6 +512,24 @@ export class VideoRecorderService {
     if (filter.tag) params.set('tag', filter.tag)
     if (filter.source) params.set('source', filter.source)
     if (typeof filter.missing === 'boolean') params.set('missing', String(filter.missing))
+    let createdAfter =
+      typeof filter.created_after === 'number' &&
+      Number.isFinite(filter.created_after) &&
+      filter.created_after > 0
+        ? filter.created_after
+        : undefined
+    if (createdAfter === undefined && filter.date_range) {
+      const now = new Date()
+      if (filter.date_range === 'today') {
+        const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+        createdAfter = startOfDay / 1000
+      } else if (filter.date_range === '7d') {
+        createdAfter = now.getTime() / 1000 - 7 * 86400
+      } else if (filter.date_range === '30d') {
+        createdAfter = now.getTime() / 1000 - 30 * 86400
+      }
+    }
+    if (createdAfter !== undefined) params.set('created_after', String(createdAfter))
     if (filter.sort) params.set('sort', filter.sort)
     if (filter.q) params.set('q', filter.q)
     const query = params.toString()

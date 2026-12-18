@@ -299,7 +299,7 @@ export function RoomInspectorSheet({
                             <SelectItem key={opt.value} value={opt.value}>
                               <div className="flex flex-col">
                                 <span>{opt.label}</span>
-                                <span className="text-[11px] text-muted-foreground">
+                                <span className="text-xs text-muted-foreground">
                                   {opt.description}
                                 </span>
                               </div>
@@ -308,7 +308,7 @@ export function RoomInspectorSheet({
                         </SelectContent>
                       </Select>
                       {task.last_notified_at && (
-                        <p className="text-[11px] text-muted-foreground">
+                        <p className="text-xs text-muted-foreground">
                           最近推送：{new Date(task.last_notified_at * 1000).toLocaleString()}
                         </p>
                       )}

@@ -4766,6 +4766,7 @@ class AssetStore:
         tag: str = "",
         source: str = "",
         missing: bool | None = None,
+        created_after: float | None = None,
         sort: str = "created_desc",
         q: str = "",
     ) -> dict[str, Any]:
@@ -4867,6 +4868,13 @@ class AssetStore:
                 continue
 
             file_name = os.path.basename(file_path) if file_path else ""
+            asset_ts = (
+                item.created_at
+                if item.created_at > 0
+                else (item.file_mtime_ns / 1e9 if item.file_mtime_ns > 0 else 0.0)
+            )
+            if created_after is not None and asset_ts < created_after:
+                continue
             if query:
                 haystack = " ".join([
                     item.anchor_name,
@@ -4883,18 +4891,35 @@ class AssetStore:
             total_bytes += item.size_bytes
             total_duration_sec += item.duration_sec
 
+        def _row_ts(row: tuple[MediaAsset, str, str, bool, str]) -> float:
+            asset = row[0]
+            if asset.created_at > 0:
+                return asset.created_at
+            return asset.file_mtime_ns / 1e9 if asset.file_mtime_ns > 0 else 0.0
+
+        def _row_title(row: tuple[MediaAsset, str, str, bool, str]) -> str:
+            return (row[0].title or row[0].anchor_name or row[4]).lower()
+
         if sort_key == "created_asc":
-            matched.sort(key=lambda row: row[0].created_at)
+            matched.sort(key=lambda row: (_row_ts(row), _row_title(row)))
         elif sort_key == "size_desc":
-            matched.sort(key=lambda row: (row[0].size_bytes, row[0].created_at), reverse=True)
+            matched.sort(key=lambda row: (row[0].size_bytes, _row_ts(row)), reverse=True)
         elif sort_key == "size_asc":
-            matched.sort(key=lambda row: (row[0].size_bytes, row[0].created_at))
+            matched.sort(key=lambda row: (row[0].size_bytes, _row_ts(row)))
         elif sort_key == "duration_desc":
-            matched.sort(key=lambda row: (row[0].duration_sec, row[0].created_at), reverse=True)
+            matched.sort(key=lambda row: (row[0].duration_sec, _row_ts(row)), reverse=True)
+        elif sort_key == "duration_asc":
+            matched.sort(key=lambda row: (row[0].duration_sec, _row_ts(row)))
         elif sort_key == "title_asc":
-            matched.sort(key=lambda row: (row[0].title or row[0].anchor_name or row[4]).lower())
+            matched.sort(key=lambda row: (_row_title(row), -_row_ts(row)))
+        elif sort_key == "title_desc":
+            matched.sort(key=lambda row: (_row_title(row), _row_ts(row)), reverse=True)
+        elif sort_key == "container_asc":
+            matched.sort(key=lambda row: ((row[0].container or "").lower(), -_row_ts(row)))
+        elif sort_key == "container_desc":
+            matched.sort(key=lambda row: ((row[0].container or "").lower(), _row_ts(row)), reverse=True)
         else:
-            matched.sort(key=lambda row: row[0].created_at, reverse=True)
+            matched.sort(key=lambda row: (_row_ts(row), _row_title(row)), reverse=True)
 
         return {
             "assets": [
@@ -4924,6 +4949,7 @@ class AssetStore:
         tag: str = "",
         source: str = "",
         missing: bool | None = None,
+        created_after: float | None = None,
         sort: str = "created_desc",
         q: str = "",
     ) -> list[dict[str, Any]]:
@@ -4938,6 +4964,7 @@ class AssetStore:
             tag=tag,
             source=source,
             missing=missing,
+            created_after=created_after,
             sort=sort,
             q=q,
         )["assets"]

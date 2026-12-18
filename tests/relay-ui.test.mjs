@@ -16,6 +16,12 @@ import {
   relayOfflineMessage,
   relayStatusLabel,
 } from '../src/pages/Relay/relayUiState.ts'
+import {
+  buildRelayRoomLabel,
+  formatRelayHistoryDisplayName,
+  isGenericRelayLabel,
+  resolveNextHistoryLabel,
+} from '../src/utils/relayHistoryLabel.ts'
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
 
@@ -93,6 +99,7 @@ function createRelayHarness(invoke) {
   const iconStub = new Proxy({}, { get: () => () => null })
   const componentStub = new Proxy({}, { get: () => 'stub' })
   const createZustandStub = initializer => {
+    if (!initializer) return createZustandStub
     const listeners = new Set()
     let storeState
     const set = partial => {
@@ -130,6 +137,9 @@ function createRelayHarness(invoke) {
         return { jsx: element, jsxs: element, Fragment: 'fragment' }
       if (specifier === 'lucide-react') return iconStub
       if (specifier === 'zustand') return { create: createZustandStub }
+      if (specifier === 'zustand/middleware') return { persist: config => config }
+      if (specifier === '@/utils/storage')
+        return { STORAGE_KEYS: { RELAY_HISTORY: 'relay-history' } }
       if (specifier === 'react-router') return { useLocation: () => ({ state: null }) }
       if (specifier === 'shared/ipcChannels') {
         return {
@@ -160,15 +170,7 @@ function createRelayHarness(invoke) {
       if (specifier === '@/hooks/useRelayStore')
         return loadTypeScript(path.join(repoRoot, 'src/hooks/useRelayStore.ts'))
       if (specifier === '@/hooks/useRelayHistory') {
-        const history = selector =>
-          selector({
-            urls: [],
-            addUrl() {},
-            removeUrl() {},
-            togglePin() {},
-            setAlias() {},
-          })
-        return { useRelayHistory: history }
+        return loadTypeScript(path.join(repoRoot, 'src/hooks/useRelayHistory.ts'))
       }
       if (specifier === '@/lib/utils')
         return { cn: (...values) => values.filter(Boolean).join(' ') }
@@ -177,6 +179,10 @@ function createRelayHarness(invoke) {
         return loadTypeScript(path.join(repoRoot, 'src/pages/Relay/relayUiState.ts'))
       if (specifier === './platformMatcher')
         return loadTypeScript(path.join(repoRoot, 'src/pages/Relay/platformMatcher.ts'))
+      if (specifier === '@/utils/relayPlatform' || specifier === './relayPlatform')
+        return loadTypeScript(path.join(repoRoot, 'src/utils/relayPlatform.ts'))
+      if (specifier === '@/utils/relayHistoryLabel')
+        return loadTypeScript(path.join(repoRoot, 'src/utils/relayHistoryLabel.ts'))
       if (specifier === './relayModel')
         return loadTypeScript(path.join(repoRoot, 'src/pages/Relay/relayModel.ts'))
       throw new Error(`Unexpected Relay dependency: ${specifier}`)
@@ -242,6 +248,7 @@ function createRelayHarness(invoke) {
     runInterval(index = 0) {
       intervals[index]?.()
     },
+    history: loadTypeScript(path.join(repoRoot, 'src/hooks/useRelayHistory.ts')).useRelayHistory,
   }
 }
 
@@ -595,4 +602,143 @@ test('Relay restores saved form values and clears saved Cookie explicitly', asyn
   assert.ok(updateCall)
   assert.equal(updateCall[1].cookie, '')
   assert.equal(updateCall[1].resolve, false)
+})
+
+test('Relay history labels ignore generic platform names when saving offline rooms and recover legacy corrupted labels', async () => {
+  assert.equal(isGenericRelayLabel('抖音直播', '抖音直播', 'https://live.douyin.com/123456'), true)
+  assert.equal(isGenericRelayLabel('B站直播', 'B站直播', 'https://live.bilibili.com/999'), true)
+  assert.equal(isGenericRelayLabel('FLV 直链', undefined, 'https://pull.example.com/a.flv'), true)
+  assert.equal(
+    isGenericRelayLabel('自定义直播源_1a2b3c4d', '自定义直播源', 'https://a.test/live.flv'),
+    false,
+  )
+  assert.equal(isGenericRelayLabel('主播张三', '抖音直播', 'https://live.douyin.com/123456'), false)
+
+  assert.equal(
+    buildRelayRoomLabel('抖音直播', '', '抖音直播', 'https://live.douyin.com/123456'),
+    '',
+  )
+  assert.equal(
+    buildRelayRoomLabel('主播张三', '带货专场', '抖音直播', 'https://live.douyin.com/123456'),
+    '主播张三 / 带货专场',
+  )
+  assert.equal(
+    resolveNextHistoryLabel(
+      '抖音直播',
+      '主播张三 / 带货专场',
+      '抖音直播',
+      'https://live.douyin.com/123456',
+    ),
+    '主播张三 / 带货专场',
+  )
+  assert.equal(
+    resolveNextHistoryLabel(undefined, '抖音直播', '抖音直播', 'https://live.douyin.com/123456'),
+    undefined,
+  )
+  assert.equal(
+    formatRelayHistoryDisplayName({
+      url: 'https://live.douyin.com/123456/',
+      label: '抖音直播',
+      platform: '抖音直播',
+    }),
+    'live.douyin.com/123456',
+  )
+  assert.equal(
+    formatRelayHistoryDisplayName({
+      url: 'https://live.douyin.com/123456/',
+      label: '抖音直播',
+      alias: '主力号',
+      platform: '抖音直播',
+    }),
+    '主力号',
+  )
+
+  const historyStore = createRelayHarness().history
+
+  const roomUrl = 'https://live.douyin.com/888999'
+  historyStore.getState().addUrl(roomUrl, '测试主播 / 上午场', '抖音直播')
+  historyStore.getState().setAlias(roomUrl, '主力号')
+  assert.equal(historyStore.getState().urls[0].label, '测试主播 / 上午场')
+
+  // Simulate clicking saved room when backend returns offline result echoing "抖音直播" or ""
+  historyStore.getState().addUrl(roomUrl, '抖音直播', '抖音直播')
+  historyStore.getState().addUrl(roomUrl, '', '抖音直播')
+  assert.equal(historyStore.getState().urls[0].label, '测试主播 / 上午场')
+  assert.equal(historyStore.getState().urls[0].alias, '主力号')
+
+  // When a room only had a corrupted legacy "抖音直播" label, heal it to undefined + URL display
+  const legacyUrl = 'https://live.douyin.com/777666'
+  historyStore.getState().addUrl(legacyUrl, '抖音直播', '抖音直播')
+  assert.equal(historyStore.getState().urls[0].label, undefined)
+  assert.equal(
+    formatRelayHistoryDisplayName(historyStore.getState().urls[0]),
+    'live.douyin.com/777666',
+  )
+})
+
+test('Relay saves successful offline and unnamed live sources to history, while skipping failed resolves', async () => {
+  const roomUrl = 'https://live.douyin.com/123456'
+
+  const runSave = async result => {
+    const updated = makeStatus({
+      room_url: roomUrl,
+      quality: 'OD',
+      output_mode: 'auto',
+      upstream_proxy: '',
+      transcode_preset: 'veryfast',
+    })
+    updated.data.stream_enabled = true
+    updated.data.result = result
+    const harness = createRelayHarness(() => Promise.resolve(updated))
+    let tree = harness.render()
+    harness
+      .find(tree, node => node.props?.id === 'relay-room-url')
+      .props.onChange({ target: { value: roomUrl } })
+    tree = harness.render()
+    harness
+      .find(tree, node => node.props?.['data-testid'] === 'relay-primary-action')
+      .props.onClick()
+    await new Promise(resolve => setImmediate(resolve))
+    return Array.from(harness.history.getState().urls, item => [
+      item.url,
+      item.label,
+      item.platform,
+    ])
+  }
+
+  assert.deepEqual(
+    await runSave({
+      ok: false,
+      platform: '抖音直播',
+      is_live: false,
+      anchor_name: '',
+      title: '',
+      selected_url: '',
+      error_code: 'offline',
+    }),
+    [[roomUrl, undefined, '抖音直播']],
+  )
+  assert.deepEqual(
+    await runSave({
+      ok: true,
+      platform: '抖音直播',
+      is_live: true,
+      anchor_name: '',
+      title: '',
+      selected_url: 'https://pull.example/live.flv',
+    }),
+    [[roomUrl, undefined, '抖音直播']],
+  )
+  assert.deepEqual(
+    await runSave({
+      ok: false,
+      platform: '抖音直播',
+      is_live: false,
+      anchor_name: '',
+      title: '请登录后重试',
+      selected_url: '',
+      error_code: 'auth_required',
+    }),
+    [],
+  )
 })

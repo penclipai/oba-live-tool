@@ -8,6 +8,7 @@ from collections import OrderedDict
 import configparser
 import copy
 import json
+import math
 import os
 import queue
 import re
@@ -729,6 +730,15 @@ def enrich_douyin_stream_info(
     quality: str,
 ) -> dict[str, Any]:
     enriched = copy.copy(stream_info)
+    if not str(enriched.get("anchor_name") or "").strip() and isinstance(json_data, dict):
+        owner = json_data.get("owner")
+        fallback_anchor = (
+            json_data.get("anchor_name")
+            or (owner.get("nickname") if isinstance(owner, dict) else "")
+            or ""
+        )
+        if isinstance(fallback_anchor, str) and fallback_anchor.strip():
+            enriched["anchor_name"] = fallback_anchor.strip()
     if not enriched.get("codec"):
         enriched["codec"] = extract_douyin_codec(json_data, quality)
     return enriched
@@ -794,20 +804,27 @@ def _parse_explicit_live_flag(value: Any) -> bool | None:
     return None
 
 
+def _sanitize_anchor_name(raw_anchor: Any, platform: str, source_url: str) -> str:
+    anchor = str(raw_anchor or "").strip()
+    if not anchor or anchor in {platform.strip(), source_url.strip()}:
+        return ""
+    return anchor
+
+
 def normalize_platform_stream_info(stream_info: Any, platform: str, source_url: str) -> dict[str, Any]:
     if stream_info is None:
-        return {"anchor_name": platform, "is_live": False, "_status_unknown": True, "_unknown_code": "empty_response"}
+        return {"anchor_name": "", "is_live": False, "_status_unknown": True, "_unknown_code": "empty_response"}
     if isinstance(stream_info, str):
         stripped = stream_info.strip()
         if not stripped:
-            return {"anchor_name": platform, "is_live": False, "_status_unknown": True, "_unknown_code": "empty_response"}
+            return {"anchor_name": "", "is_live": False, "_status_unknown": True, "_unknown_code": "empty_response"}
         stream_info = {"record_url": stripped}
     if not isinstance(stream_info, dict):
-        return {"anchor_name": platform, "is_live": False, "_status_unknown": True, "_unknown_code": "invalid_response"}
+        return {"anchor_name": "", "is_live": False, "_status_unknown": True, "_unknown_code": "invalid_response"}
 
     has_live_key = "is_live" in stream_info
     normalized = copy.copy(stream_info)
-    normalized.setdefault("anchor_name", platform)
+    normalized["anchor_name"] = _sanitize_anchor_name(normalized.get("anchor_name"), platform, source_url)
 
     record_url = normalized.get("record_url") or normalized.get("url") or normalized.get("play_url") or ""
     flv_url = normalized.get("flv_url") or ""
@@ -828,12 +845,10 @@ def normalize_platform_stream_info(stream_info: Any, platform: str, source_url: 
             normalized["is_live"] = False
             normalized.setdefault("title", "")
             normalized.setdefault("quality", "")
-            if not normalized.get("anchor_name"):
-                normalized["anchor_name"] = platform or source_url
             return normalized
         if parsed_live is not True:
             return {
-                "anchor_name": normalized.get("anchor_name") or platform,
+                "anchor_name": normalized["anchor_name"],
                 "is_live": False,
                 "_status_unknown": True,
                 "_unknown_code": "invalid_live_flag" if has_live_key else "empty_response",
@@ -845,8 +860,6 @@ def normalize_platform_stream_info(stream_info: Any, platform: str, source_url: 
     normalized["is_live"] = bool(parsed_live is True or record_url)
     normalized.setdefault("title", "")
     normalized.setdefault("quality", "")
-    if not normalized.get("anchor_name"):
-        normalized["anchor_name"] = platform or source_url
     return normalized
 
 
@@ -999,7 +1012,7 @@ def get_bilibili_port_info_fallback(settings: ProxySettings, proxy_addr: str | N
     room_info = room_data.get("data") or {}
     room_id = str(room_info.get("room_id") or requested_room_id)
     live_status = room_info.get("live_status") == 1
-    anchor_name = "B站直播"
+    anchor_name = ""
     uid = room_info.get("uid")
     if uid:
         try:
@@ -2466,6 +2479,15 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         missing = True if missing_raw in {"1", "true"} else (False if missing_raw in {"0", "false"} else None)
         recursive_raw = query.get("recursive", ["1"])[0].strip().lower()
         recursive = recursive_raw not in {"0", "false"}
+        created_after: float | None = None
+        created_after_raw = query.get("created_after", [""])[0].strip()
+        if created_after_raw:
+            try:
+                parsed_after = float(created_after_raw)
+                if math.isfinite(parsed_after) and parsed_after > 0:
+                    created_after = parsed_after
+            except ValueError:
+                created_after = None
         listed = ASSET_STORE.list_assets_with_facets(
             room_id=query.get("room_id", [""])[0],
             directory_id=query.get("directory_id", [""])[0],
@@ -2477,6 +2499,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             tag=query.get("tag", [""])[0],
             source=query.get("source", [""])[0],
             missing=missing,
+            created_after=created_after,
             sort=query.get("sort", ["created_desc"])[0],
             q=query.get("q", [""])[0],
         )

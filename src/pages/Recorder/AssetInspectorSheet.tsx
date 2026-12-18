@@ -48,6 +48,7 @@ import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
 import {
+  formatAssetDateFull,
   formatBytes,
   formatDurationSec,
   formatTimecode,
@@ -142,6 +143,18 @@ export function AssetInspectorSheet({
     () => (asset ? allAssets.filter(item => item.parent_asset_id === asset.id) : []),
     [allAssets, asset],
   )
+
+  const trimState = useMemo(() => {
+    const startSec = parseTimecode(trimStartText)
+    const endSec = parseTimecode(trimEndText)
+    if (startSec === null || endSec === null) {
+      return { valid: false as const, message: '时间格式应为 HH:MM:SS.s' }
+    }
+    if (endSec <= startSec) {
+      return { valid: false as const, message: '出点需晚于入点' }
+    }
+    return { valid: true as const, durationSec: endSec - startSec }
+  }, [trimEndText, trimStartText])
 
   const activeMediaEl = useCallback(() => videoRef.current ?? audioRef.current, [])
 
@@ -426,6 +439,9 @@ export function AssetInspectorSheet({
                       {asset.width}×{asset.height}
                     </span>
                   )}
+                  {(asset.created_at > 0 || (asset.file_mtime_ns ?? 0) > 0) && (
+                    <span data-testid="inspector-asset-date">{formatAssetDateFull(asset)}</span>
+                  )}
                 </SheetDescription>
               </SheetHeader>
 
@@ -541,8 +557,8 @@ export function AssetInspectorSheet({
                             className={cn(
                               'rounded px-1.5 py-0.5 font-mono transition-colors',
                               rate === val
-                                ? 'bg-primary text-primary-foreground'
-                                : 'hover:bg-white/10',
+                                ? 'bg-white font-medium text-zinc-950 shadow-xs'
+                                : 'text-zinc-300 hover:bg-white/15 hover:text-white',
                             )}
                           >
                             {val}x
@@ -552,9 +568,9 @@ export function AssetInspectorSheet({
                       <div className="flex flex-wrap items-center gap-1.5">
                         {!isAudioOnly && (
                           <Button
-                            variant="secondary"
+                            variant="ghost"
                             size="sm"
-                            className="h-7 px-2 text-xs"
+                            className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
                             disabled={
                               asset.status !== 'ready' || !asset.file_exists || busyAction !== null
                             }
@@ -570,18 +586,18 @@ export function AssetInspectorSheet({
                           </Button>
                         )}
                         <Button
-                          variant="secondary"
+                          variant="ghost"
                           size="sm"
-                          className="h-7 px-2 text-xs"
+                          className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
                           disabled={asset.status !== 'ready' || !asset.file_exists}
                           onClick={markInPoint}
                         >
                           设为入点
                         </Button>
                         <Button
-                          variant="secondary"
+                          variant="ghost"
                           size="sm"
-                          className="h-7 px-2 text-xs"
+                          className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
                           disabled={asset.status !== 'ready' || !asset.file_exists}
                           onClick={markOutPoint}
                         >
@@ -591,7 +607,7 @@ export function AssetInspectorSheet({
                     </div>
                   </div>
 
-                  <div className="text-[11px] text-muted-foreground">
+                  <div className="text-xs text-muted-foreground">
                     快捷键：空格播放/暂停 · ← / → 快退快进 5 秒 · [ / ] 设入出点
                   </div>
 
@@ -631,12 +647,29 @@ export function AssetInspectorSheet({
                       </div>
                     </div>
                     <div className="mt-2.5 flex items-center justify-between gap-2">
-                      <span className="text-xs text-muted-foreground">
-                        新片段保留原画质，自动生成缩略图并加入素材库。
-                      </span>
+                      {trimState.valid ? (
+                        <span
+                          className="font-mono text-xs tabular-nums text-muted-foreground"
+                          data-testid="trim-duration-preview"
+                        >
+                          预计截取时长 {formatDurationSec(trimState.durationSec)} · 保留原画质
+                        </span>
+                      ) : (
+                        <span
+                          className="text-xs text-destructive"
+                          data-testid="trim-duration-preview"
+                        >
+                          {trimState.message}
+                        </span>
+                      )}
                       <Button
                         size="sm"
-                        disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                        disabled={
+                          isBusyAsset ||
+                          !asset.file_exists ||
+                          busyAction !== null ||
+                          !trimState.valid
+                        }
                         onClick={() => void handleTrim()}
                         data-testid="trim-submit-btn"
                       >
@@ -679,7 +712,7 @@ export function AssetInspectorSheet({
                                 key={child.id}
                                 type="button"
                                 onClick={() => onSelectAsset(child)}
-                                className="rounded border bg-muted/50 px-2 py-1 font-mono text-[11px] hover:bg-muted"
+                                className="rounded border bg-muted/50 px-2 py-1 font-mono text-xs hover:bg-muted"
                               >
                                 {child.title || child.file_name} ·{' '}
                                 {formatDurationSec(child.duration_sec)}
@@ -771,7 +804,7 @@ export function AssetInspectorSheet({
 
                   <div className="space-y-2 rounded-lg border p-3.5 text-xs">
                     <div className="text-sm font-medium">磁盘位置与文件管理</div>
-                    <div className="rounded border bg-muted/40 px-2.5 py-1.5 font-mono text-[11px] break-all text-muted-foreground">
+                    <div className="rounded border bg-muted/40 px-2.5 py-1.5 font-mono text-xs break-all text-muted-foreground">
                       {asset.file_path}
                     </div>
                     <div className="flex flex-wrap gap-2">

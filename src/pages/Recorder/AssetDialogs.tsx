@@ -1,5 +1,5 @@
 import { Folder, FolderPlus, HardDrive, Loader2 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { AssetDirectoryInfo } from 'shared/electron-api'
 import { Button } from '@/components/ui/button'
 import {
@@ -44,10 +44,16 @@ export function TextPromptDialog({
   onSubmit,
 }: TextPromptDialogProps) {
   const [value, setValue] = useState(defaultValue)
+  const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (open) {
       setValue(defaultValue)
+      const frame = window.requestAnimationFrame(() => {
+        inputRef.current?.focus()
+        inputRef.current?.select()
+      })
+      return () => window.cancelAnimationFrame(frame)
     }
   }, [open, defaultValue])
 
@@ -74,6 +80,7 @@ export function TextPromptDialog({
             </Label>
             <div className="flex items-center gap-2">
               <Input
+                ref={inputRef}
                 id="asset-text-dialog-input"
                 autoFocus
                 value={value}
@@ -199,7 +206,7 @@ export function MoveAssetsDialog({
                       style={{ paddingLeft: `${10 + node.depth * 16}px` }}
                       data-testid={`move-target-${node.label}`}
                       className={cn(
-                        'flex w-full items-center justify-between gap-2 rounded-md py-1.5 pr-2.5 text-left text-xs transition-colors',
+                        'flex w-full items-center justify-between gap-2 rounded-md py-1.5 pr-2.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                         selected
                           ? 'bg-primary text-primary-foreground'
                           : 'hover:bg-muted text-foreground',
@@ -215,7 +222,7 @@ export function MoveAssetsDialog({
                         {isCurrent && (
                           <span
                             className={cn(
-                              'shrink-0 text-[10px]',
+                              'shrink-0 text-xs',
                               selected ? 'text-primary-foreground/80' : 'text-muted-foreground',
                             )}
                           >
@@ -225,7 +232,7 @@ export function MoveAssetsDialog({
                       </span>
                       <span
                         className={cn(
-                          'shrink-0 font-mono text-[11px] tabular-nums',
+                          'shrink-0 font-mono text-xs tabular-nums',
                           selected ? 'text-primary-foreground/80' : 'text-muted-foreground',
                         )}
                       >
@@ -241,6 +248,12 @@ export function MoveAssetsDialog({
               <Input
                 value={newFolderName}
                 onChange={e => setNewFolderName(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && selectedPath && newFolderName.trim() && !creating) {
+                    e.preventDefault()
+                    void handleCreateInside()
+                  }
+                }}
                 placeholder="在选中目录下新建子文件夹..."
                 className="h-8 text-xs"
               />

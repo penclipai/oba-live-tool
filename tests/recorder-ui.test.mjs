@@ -5,14 +5,20 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import {
+  assetGridTier,
   buildAssetBreadcrumbs,
   buildFolderPickerNodes,
+  clampAssetGridSize,
   deriveMonitorHealth,
   deriveRecorderSummary,
   deriveRoomMode,
+  formatAssetDate,
+  formatAssetDateFull,
+  formatAssetSubtitle,
   formatBitrate,
   formatBytes,
   formatDurationSec,
+  formatResolutionLabel,
   formatScanSummaryToast,
   formatTimecode,
   isHevcCodec,
@@ -21,6 +27,8 @@ import {
   roomModeToFlags,
   roomWriteHealthLabel,
   summarizeAssets,
+  toggleAssetColumnSort,
+  updateAssetSelection,
 } from '../src/pages/Recorder/recorderModel.ts'
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
@@ -418,6 +426,9 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   s1.setMonitorSearchQuery('temp-search')
   s1.setAddRoomQuality('BD')
   s1.setAssetViewMode('table')
+  s1.setAssetGridSize(999)
+  assert.equal(firstStore.getState().assetGridSize, 400)
+  s1.setAssetGridSize(215)
   s1.toggleDirectoryCollapsed('default')
   s1.setPlaybackRate(1.5)
   s1.setLogExpanded(true)
@@ -442,6 +453,7 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   assert.equal(s2.monitorSearchQuery, '')
   assert.equal(s2.addRoomQuality, 'BD')
   assert.equal(s2.assetViewMode, 'table')
+  assert.equal(s2.assetGridSize, 215)
   assert.equal(s2.collapsedDirs.default, true)
   assert.equal(s2.playbackRate, 1.5)
   assert.equal(s2.logExpanded, false)
@@ -491,6 +503,48 @@ test('deriveRoomMode and roomModeToFlags round-trip all 4 room modes', () => {
     assert.deepEqual(JSON.parse(JSON.stringify(roomModeToFlags(mode))), flags)
     assert.equal(deriveRoomMode(flags), mode)
   }
+})
+
+test('range selection follows the visible order in both directions and preserves manual selection order', () => {
+  const assets = ['a', 'b', 'c', 'd'].map(id => ({ id }))
+  assert.deepEqual(updateAssetSelection(assets, ['c'], 'a', true, 'c'), ['a', 'b', 'c'])
+  assert.deepEqual(updateAssetSelection(assets, ['a'], 'c', true, 'a'), ['a', 'b', 'c'])
+  assert.deepEqual(updateAssetSelection(assets, ['d', 'c', 'b', 'a'], 'a', false, 'c'), ['d'])
+  assert.deepEqual(updateAssetSelection(assets, ['d'], 'b', true), ['d', 'b'])
+  assert.deepEqual(updateAssetSelection(assets, [], 'a', true, 'c'), ['a'])
+  assert.deepEqual(updateAssetSelection(assets, ['b'], 'a', true, 'gone'), ['b', 'a'])
+})
+
+test('changing the save directory refreshes the library when the number of files is unchanged', async () => {
+  let saveDir = 'D:/old'
+  const { useRecorderStore } = loadRecorderStore(async channel => {
+    if (channel === 'recorderStatus') {
+      return { serviceRunning: true, data: { asset_count: 1, settings: { save_dir: saveDir } } }
+    }
+    if (channel === 'recorderListDirectories') {
+      return {
+        ok: true,
+        directories: [{ id: 'default', path: saveDir, asset_count: saveDir === 'D:/old' ? 1 : 0 }],
+      }
+    }
+    if (channel === 'recorderListAssets') {
+      return {
+        ok: true,
+        assets: [{ id: 'old-file', directory_id: saveDir === 'D:/old' ? 'default' : 'external' }],
+      }
+    }
+    throw new Error(channel)
+  })
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(useRecorderStore.getState().directories[0].path, saveDir)
+  saveDir = 'D:/new'
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  const { status, assets, directories } = useRecorderStore.getState()
+  assert.equal(directories[0].path, saveDir)
+  assert.equal(assets[0].directory_id, 'external')
+  assert.equal(status.data.asset_count, 1)
 })
 
 test('refreshAssets discards stale out-of-order search responses', async () => {
@@ -676,4 +730,150 @@ test('UI components include retry state, per-room lock, defaultFormat fallback, 
   assert.ok(inspectorSrc.includes('commitPending'))
   assert.ok(roomSheetSrc.includes('savingDisabled'))
   assert.ok(relaySrc.includes('monitor-restore-banner'))
+})
+
+test('formatAssetSubtitle deduplicates redundant platform prefix on direct stream cards', () => {
+  assert.equal(
+    formatAssetSubtitle({
+      platform: '自定义直播源',
+      anchor_name: '自定义直播源_71f0ebc9',
+      source: 'recorded',
+    }),
+    '自定义直播源_71f0ebc9',
+  )
+  assert.equal(
+    formatAssetSubtitle({
+      platform: '抖音直播',
+      anchor_name: '一号主播',
+      source: 'recorded',
+    }),
+    '抖音直播 · 一号主播',
+  )
+  assert.equal(
+    formatAssetSubtitle({
+      platform: '',
+      anchor_name: '',
+      source: 'imported',
+    }),
+    '本地导入',
+  )
+})
+
+test('Recorder UI polish enforces 12px typography floor, compact bottom-left toast, sticky notify footer, 24h quiet hours, and contrast guards', () => {
+  const recorderDir = path.join(repoRoot, 'src/pages/Recorder')
+  const tsxFiles = fs.readdirSync(recorderDir).filter(name => name.endsWith('.tsx'))
+  for (const name of tsxFiles) {
+    const src = fs.readFileSync(path.join(recorderDir, name), 'utf8')
+    assert.equal(
+      /text-\[1[01]px\]/.test(src),
+      false,
+      `${name} should not contain sub-12px text-[10px]/text-[11px] utility classes`,
+    )
+  }
+
+  const toastSrc = fs.readFileSync(path.join(repoRoot, 'src/components/ui/toast.tsx'), 'utf8')
+  assert.ok(toastSrc.includes('bottom-12 left-4'))
+  assert.ok(toastSrc.includes('w-auto max-w-[300px]'))
+  assert.equal(toastSrc.includes('fixed top-0'), false)
+
+  const notifySrc = fs.readFileSync(path.join(recorderDir, 'NotifySettingsTab.tsx'), 'utf8')
+  assert.equal(notifySrc.includes('type="time"'), false)
+  assert.equal(notifySrc.includes('测试推送已发送至 PushPlus'), false)
+  assert.ok(notifySrc.includes('pushplus-quiet-start-select'))
+  assert.ok(notifySrc.includes('pushplus-sticky-footer'))
+
+  const settingsSrc = fs.readFileSync(path.join(recorderDir, 'SettingsSheet.tsx'), 'utf8')
+  assert.ok(settingsSrc.includes('同步生成北京时间轴标记（.srt）'))
+  assert.ok(settingsSrc.includes("settingsTab === 'cookies'"))
+
+  const inspectorSrc = fs.readFileSync(path.join(recorderDir, 'AssetInspectorSheet.tsx'), 'utf8')
+  assert.ok(inspectorSrc.includes('bg-white font-medium text-zinc-950'))
+  assert.ok(inspectorSrc.includes('border border-white/15 bg-white/10 px-2.5 text-xs text-white'))
+  assert.ok(inspectorSrc.includes('预计截取时长'))
+  assert.ok(inspectorSrc.includes('formatAssetDateFull'))
+
+  const assetLibSrc = fs.readFileSync(path.join(recorderDir, 'AssetLibrary.tsx'), 'utf8')
+  assert.ok(assetLibSrc.includes('focus-visible:opacity-100'))
+  assert.ok(assetLibSrc.includes('asset-filter-popover-btn'))
+  assert.ok(assetLibSrc.includes('loading="lazy"'))
+  assert.ok(assetLibSrc.includes('<fieldset') && assetLibSrc.includes('切换素材视图'))
+  assert.ok(assetLibSrc.includes('<kbd') && assetLibSrc.includes('/'))
+  assert.ok(assetLibSrc.includes('aria-label={`选择 '))
+
+  const railSrc = fs.readFileSync(path.join(recorderDir, 'DirectoryRail.tsx'), 'utf8')
+  assert.ok(railSrc.includes('TooltipProvider'))
+  assert.ok(railSrc.includes('prune_missing: true'))
+  assert.ok(railSrc.includes('md:sticky md:top-0'))
+
+  const cssSrc = fs.readFileSync(path.join(repoRoot, 'src/index.css'), 'utf8')
+  assert.ok(cssSrc.includes('--card: 222.2 47% 7.2%;'))
+
+  const indexSrc = fs.readFileSync(path.join(recorderDir, 'index.tsx'), 'utf8')
+  assert.ok(indexSrc.includes('totalAssetCount'))
+  assert.equal(indexSrc.includes('max-w-6xl'), false)
+  assert.ok(indexSrc.includes('inspectedAssetId={inspectedAssetId}'))
+
+  assert.ok(assetLibSrc.includes('asset-grid-size-slider'))
+  assert.ok(assetLibSrc.includes('asset-date-range-select'))
+  assert.ok(assetLibSrc.includes('asset-sort-col-') && assetLibSrc.includes("col: 'created'"))
+  assert.ok(assetLibSrc.includes("label: '创建时间'"))
+  assert.equal(assetLibSrc.includes('录制/创建时间'), false)
+  assert.ok(railSrc.includes('onDropAssets'))
+})
+
+test('Eagle-inspired asset library date formatting, resolution labels, grid sizing, and column sort helpers behave cleanly', () => {
+  const sameYearNow = new Date(2026, 11, 20, 12, 0, 0)
+  const sameYearTs = new Date(2026, 4, 8, 9, 5, 12).getTime() / 1000
+  const prevYearTs = new Date(2025, 10, 3, 21, 30, 45).getTime() / 1000
+
+  assert.equal(
+    formatAssetDate({ created_at: sameYearTs, file_mtime_ns: 0 }, sameYearNow),
+    '05-08 09:05',
+  )
+  assert.equal(
+    formatAssetDate({ created_at: prevYearTs, file_mtime_ns: 0 }, sameYearNow),
+    '2025-11-03 21:30',
+  )
+  assert.equal(
+    formatAssetDate({ created_at: 0, file_mtime_ns: sameYearTs * 1e9 }, sameYearNow),
+    '05-08 09:05',
+  )
+  assert.equal(formatAssetDate({ created_at: 0, file_mtime_ns: 0 }, sameYearNow), '--')
+  assert.match(
+    formatAssetDateFull({ created_at: sameYearTs, file_mtime_ns: 0, source: 'recorded' }),
+    /^录制于 2026-05-08 09:05:12$/,
+  )
+  assert.match(
+    formatAssetDateFull({ created_at: sameYearTs, file_mtime_ns: 0, source: 'clip' }),
+    /^剪辑于 2026-05-08 09:05:12$/,
+  )
+  assert.match(
+    formatAssetDateFull({ created_at: sameYearTs, file_mtime_ns: 0, source: 'merged' }),
+    /^合并于 2026-05-08 09:05:12$/,
+  )
+  assert.match(
+    formatAssetDateFull({ created_at: sameYearTs, file_mtime_ns: 0, source: 'imported' }),
+    /^创建于 2026-05-08 09:05:12$/,
+  )
+
+  assert.equal(formatResolutionLabel(3840, 2160), '4K')
+  assert.equal(formatResolutionLabel(1920, 1080), '1080P')
+  assert.equal(formatResolutionLabel(720, 1280), '720P')
+  assert.equal(formatResolutionLabel(320, 180), '320×180')
+  assert.equal(formatResolutionLabel(0, 0), '')
+
+  assert.equal(clampAssetGridSize(50), 160)
+  assert.equal(clampAssetGridSize(600), 400)
+  assert.equal(assetGridTier(170), 'compact')
+  assert.equal(assetGridTier(260), 'normal')
+  assert.equal(assetGridTier(350), 'large')
+
+  assert.equal(toggleAssetColumnSort('created_desc', 'created'), 'created_asc')
+  assert.equal(toggleAssetColumnSort('created_asc', 'created'), 'created_desc')
+  assert.equal(toggleAssetColumnSort('created_desc', 'duration'), 'duration_desc')
+  assert.equal(toggleAssetColumnSort('duration_desc', 'duration'), 'duration_asc')
+  assert.equal(toggleAssetColumnSort('created_desc', 'title'), 'title_asc')
+  assert.equal(toggleAssetColumnSort('title_asc', 'title'), 'title_desc')
+  assert.equal(toggleAssetColumnSort('created_desc', 'container'), 'container_asc')
+  assert.equal(toggleAssetColumnSort('container_asc', 'container'), 'container_desc')
 })

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import { resolveNextHistoryLabel } from '@/utils/relayHistoryLabel'
 import { STORAGE_KEYS } from '@/utils/storage'
 
 export interface RelayHistoryItem {
@@ -39,11 +40,12 @@ export const useRelayHistory = create<RelayHistoryStore>()(
 
         set(state => {
           const existing = state.urls.find(item => item.url === trimmedUrl)
+          const nextPlatform = platform?.trim() || existing?.platform
           const nextItem: RelayHistoryItem = {
             url: trimmedUrl,
-            label: label?.trim() || existing?.label,
+            label: resolveNextHistoryLabel(label, existing?.label, nextPlatform, trimmedUrl),
             alias: existing?.alias,
-            platform: platform?.trim() || existing?.platform,
+            platform: nextPlatform,
             pinned: existing?.pinned,
             lastUsedAt: Date.now(),
           }

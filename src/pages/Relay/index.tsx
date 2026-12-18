@@ -62,6 +62,11 @@ import { type RelayHistoryItem, useRelayHistory } from '@/hooks/useRelayHistory'
 import { useRelayStore } from '@/hooks/useRelayStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
+import {
+  buildRelayRoomLabel,
+  formatRelayHistoryDisplayName,
+  isGenericRelayLabel,
+} from '@/utils/relayHistoryLabel'
 import { detectRelayPlatform, RELAY_PLATFORMS } from './platformMatcher'
 import {
   deriveRelayViewModel,
@@ -438,7 +443,10 @@ function HistoryPopover({
         </div>
         <div className="max-h-72 overflow-auto">
           {items.map(item => {
-            const displayName = item.alias || item.label || item.url
+            const displayName = formatRelayHistoryDisplayName(item)
+            const editableLabel = !isGenericRelayLabel(item.label, item.platform, item.url)
+              ? item.label
+              : ''
             const isEditing = editingUrl === item.url
             return (
               <div
@@ -497,7 +505,7 @@ function HistoryPopover({
                     className="h-7 shrink-0 px-1.5 text-xs text-muted-foreground"
                     onClick={() => {
                       setEditingUrl(item.url)
-                      setAliasDraft(item.alias || item.label || '')
+                      setAliasDraft(item.alias || editableLabel || '')
                     }}
                   >
                     备注
@@ -543,6 +551,7 @@ function RelayPipelineStrip({
   vm,
   status,
   data,
+  savedRoomName,
   formOutputMode,
   loadingAction,
   onRefreshResolve,
@@ -551,6 +560,7 @@ function RelayPipelineStrip({
   vm: RelayViewModel
   status: RelayServiceStatus | null
   data: RelayStatusPayload | undefined
+  savedRoomName?: string
   formOutputMode: RelayForm['output_mode']
   loadingAction: string | null
   onRefreshResolve: () => void
@@ -558,7 +568,12 @@ function RelayPipelineStrip({
 }) {
   const [detailOpen, setDetailOpen] = useState(false)
   const result = data?.result
-  const roomTitle = [result?.anchor_name, result?.title].filter(Boolean).join(' / ')
+  const roomTitle = buildRelayRoomLabel(
+    result?.anchor_name,
+    result?.title,
+    result?.platform,
+    data?.settings.room_url,
+  )
   const upstreamHeadline = (() => {
     if (vm.phase === 'idle') return '服务未启动'
     if (vm.phase === 'starting') return '正在启动服务'
@@ -566,6 +581,8 @@ function RelayPipelineStrip({
     if (vm.phase === 'paused') return '输出已暂停'
     if (vm.phase === 'unsupported') return '暂不支持'
     if (roomTitle) return roomTitle
+    if (savedRoomName && result && !result.is_live) return `${savedRoomName} · 未开播`
+    if (savedRoomName) return savedRoomName
     if (result?.ok && result.is_live) return '直播中'
     if (result && !result.is_live) return '未开播'
     return '等待解析'
@@ -754,6 +771,19 @@ export default function Relay() {
     () => relayHistoryUrls.slice(0, MAX_QUICK_CHIPS),
     [relayHistoryUrls],
   )
+  const activeSavedRoomName = useMemo(() => {
+    const activeUrl = data?.settings.room_url?.trim()
+    if (!activeUrl) return undefined
+    const matched = relayHistoryUrls.find(item => item.url === activeUrl)
+    if (!matched) return undefined
+    const cleanAlias = matched.alias?.trim()
+    if (cleanAlias) return cleanAlias
+    const cleanLabel = matched.label?.trim()
+    if (cleanLabel && !isGenericRelayLabel(cleanLabel, matched.platform, matched.url)) {
+      return cleanLabel
+    }
+    return undefined
+  }, [data?.settings.room_url, relayHistoryUrls])
 
   const formDirty = relayUiStateRef.current.dirty
   const vm = useMemo(
@@ -911,7 +941,13 @@ export default function Relay() {
         )
         applyStatus(updated, token, capturedFormRevision, true, mutationEpoch)
         const result = updated.data?.result
-        const roomLabel = [result?.anchor_name, result?.title].filter(Boolean).join(' / ')
+        const savedUrl = updated.data?.settings.room_url || targetUrl
+        const roomLabel = buildRelayRoomLabel(
+          result?.anchor_name,
+          result?.title,
+          result?.platform,
+          savedUrl,
+        )
         const roomInfoResolved = Boolean(updated.serviceRunning && result && roomLabel)
         const streamReady = Boolean(
           updated.serviceRunning && result?.ok && result.is_live && result.selected_url?.trim(),
@@ -925,16 +961,18 @@ export default function Relay() {
           setCookieTouched(false)
         }
 
-        if (roomInfoResolved && saveSucceeded) {
-          const savedUrl = updated.data?.settings.room_url || targetUrl
-          addRelayHistoryUrl(savedUrl, roomLabel, result?.platform)
+        const shouldSaveHistory = Boolean(
+          saveSucceeded && (streamReady || result?.error_code === 'offline'),
+        )
+        if (shouldSaveHistory) {
+          addRelayHistoryUrl(savedUrl, roomLabel || undefined, result?.platform)
         }
 
         if (updated.error || updated.state === 'unknown') {
           toast.error(updated.error || '操作状态待确认，请稍后刷新状态')
         } else if (streamReady) {
           toast.success('直播源已解析，OBS 可使用固定地址拉流')
-        } else if (roomInfoResolved) {
+        } else if (roomInfoResolved || result?.error_code === 'offline') {
           toast.error(result?.error || '直播间信息已保存，但当前未开播或暂无可用直播流')
         } else {
           toast.error(
@@ -1351,6 +1389,7 @@ export default function Relay() {
           vm={vm}
           status={status}
           data={data}
+          savedRoomName={activeSavedRoomName}
           formOutputMode={form.output_mode}
           loadingAction={loadingAction}
           onRefreshResolve={() => void refreshStatus(true)}
@@ -1449,7 +1488,7 @@ export default function Relay() {
             {quickChannels.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                 {quickChannels.map(item => {
-                  const chipLabel = item.alias || item.label || item.url
+                  const chipLabel = formatRelayHistoryDisplayName(item)
                   const isActiveSource =
                     data?.settings.room_url === item.url && form.room_url === item.url
                   return (

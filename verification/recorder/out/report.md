@@ -1,7 +1,6 @@
 # RecorderLifecycle
 
-TLC reached 182 states and 422 steps. The chart draws 57 states and 264 arrows.
-The chart does not draw 22 steps that stay in one chart state.
+TLC reached 548 states, more than the chart budget of 500, so the command wrote no chart.mmd.
 
 ## Rules that hold
-NoDuplicateWriter, NoDataLossOnPostProcess, NoDeleteWhileBusy, AtomicPublishOnly, DiskGuardRespected, CleanShutdownConvergence, NoDeadlock
+NoDuplicateWriter, ConcurrencyBounded, NoWriteAfterCancel, OnlyManagedTempDeleted, NoDataLossOnPostProcess, NoDeleteWhileBusy, AtomicPublishOnly, DiskGuardRespected, CleanShutdownConvergence, NoStuckActiveOnSaveFail, NoDeadlock

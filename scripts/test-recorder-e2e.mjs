@@ -588,6 +588,39 @@ try {
   )
 
   await step(
+    'changing the default folder keeps older recordings in both library totals',
+    async () => {
+      const { settings, asset_count: total } = await (
+        await fetch('http://127.0.0.1:5000/api/recorder/status')
+      ).json()
+      assert.ok(total > 0)
+      const newRoot = path.join(scratch, 'new-recordings')
+      await fs.mkdir(newRoot)
+      const changeRoot = dir =>
+        page.evaluate(
+          save_dir => window.ipcRenderer.invoke('tasks:recorder:updateSettings', { save_dir }),
+          dir,
+        )
+      try {
+        await changeRoot(newRoot)
+        const directory = page.getByTestId('directory-item-default')
+        await eventually(
+          async () => (await directory.textContent()).trim().endsWith('0'),
+          'The new default folder should be empty',
+        )
+        for (const name of ['recorder-tab-assets', 'rail-view-all']) {
+          assert.equal(
+            Number((await page.getByTestId(name).textContent()).match(/\d+$/)?.[0]),
+            total,
+          )
+        }
+      } finally {
+        await changeRoot(settings.save_dir)
+      }
+    },
+  )
+
+  await step(
     'recorder filter, tab, view mode, and route state persist across switches and reload',
     async () => {
       await page.getByTestId('recorder-tab-monitor').click()
@@ -595,10 +628,57 @@ try {
       await monitoringBtn.click()
       assert.equal(await monitoringBtn.getAttribute('aria-pressed'), 'true')
 
-      // Switch to Assets tab and toggle Table view
+      // Switch to Assets tab and toggle Table view + verify date column header sort
+      await setContentSize(1280, 800)
       await page.getByTestId('recorder-tab-assets').click()
       await page.getByRole('button', { name: '列表视图' }).click()
-      await page.getByTestId('asset-table').waitFor({ state: 'visible' })
+      const table = page.getByTestId('asset-table')
+      await table.waitFor({ state: 'visible' })
+      for (const width of [1024, 1280]) {
+        await setContentSize(width, 800)
+        await assertNoHorizontalOverflow()
+        const fits = await table.evaluate(el => {
+          const bounds = el.getBoundingClientRect()
+          const actions = el.querySelectorAll('[data-asset-focus-id] button[aria-label^="操作 "]')
+          return (
+            actions.length > 0 &&
+            Array.from(actions).every(button => {
+              const rect = button.getBoundingClientRect()
+              return rect.width > 0 && rect.left >= bounds.left && rect.right <= bounds.right
+            })
+          )
+        })
+        assert.ok(fits, `Asset row actions clipped at ${width}px`)
+      }
+      await page.screenshot({ path: path.join(reportDir, 'recorder-assets-table-1280.png') })
+      const rows = table.locator('[data-asset-focus-id]')
+      await rows.first().getByRole('checkbox').focus()
+      await page.keyboard.press('ArrowDown')
+      assert.ok(await rows.nth(1).evaluate(row => row.contains(document.activeElement)))
+      await page.keyboard.press('Space')
+      await page.getByTestId('trim-start-input').waitFor()
+      await page.keyboard.press('Escape')
+      await page.locator('[data-slot="sheet-overlay"]').waitFor({ state: 'detached' })
+      await rows.first().getByRole('checkbox').focus()
+      await page.getByTestId('recorder-settings-btn').click()
+      await page.locator('[data-slot="sheet-content"] [role="tab"]').first().focus()
+      await page.keyboard.press('s')
+      await page.keyboard.press('Escape')
+      await page.locator('[data-slot="sheet-overlay"]').waitFor({ state: 'detached' })
+      const response = await fetch('http://127.0.0.1:5000/api/recorder/assets')
+      assert.ok((await response.json()).assets.every(asset => !asset.starred))
+      const createdSortBtn = page.getByTestId('asset-sort-col-created')
+      await createdSortBtn.waitFor({ state: 'visible' })
+      await createdSortBtn.click()
+      await eventually(
+        async () => (await createdSortBtn.getAttribute('data-sort')) === 'ascending',
+        'table created column did not switch to ascending sort',
+      )
+      await createdSortBtn.click()
+      await eventually(
+        async () => (await createdSortBtn.getAttribute('data-sort')) === 'descending',
+        'table created column did not toggle back to descending sort',
+      )
 
       // Switch back to Monitor tab -> monitoring filter stays selected
       await page.getByTestId('recorder-tab-monitor').click()
@@ -655,6 +735,14 @@ try {
       await webhookOpt.waitFor({ state: 'visible' })
       await webhookOpt.fill('e2e_bot')
 
+      const quietToggle = page.getByRole('switch', { name: '启用免打扰时段' })
+      await quietToggle.click()
+      await page.getByTestId('pushplus-quiet-start-minute-select').click()
+      await page.getByRole('option', { name: '15 分', exact: true }).click()
+      await page.getByTestId('pushplus-quiet-end-minute-select').click()
+      await page.getByRole('option', { name: '47 分', exact: true }).click()
+      // Keep the notification fixture independent of the machine's local time.
+      await quietToggle.click()
       await tokenInput.fill('E2E_SECRET_PUSHPLUS_TOKEN_9999')
       await page.getByTestId('pushplus-save-btn').click()
 
@@ -678,6 +766,9 @@ try {
         return false
       }, 'PushPlus token save did not persist masked multi-channel config')
       assert.equal(cfgRes.config.token_preview, 'E2E_****9999')
+      assert.equal(cfgRes.config.quiet_start, '23:15')
+      assert.equal(cfgRes.config.quiet_end, '08:47')
+      assert.equal(cfgRes.config.quiet_hours_enabled, false)
       assert.deepEqual(cfgRes.config.channels, ['wechat', 'webhook'])
       assert.equal(Object.keys(cfgRes.config.channel_options || {}).length, 0)
       assert.equal(cfgRes.config.channel_options_configured?.webhook, true)
@@ -757,10 +848,16 @@ try {
         return snap.monitor_running === false
       }, 'Auto monitor should stop when all rooms are paused')
 
+      await page
+        .getByTestId(`recorder-room-${notifyTaskId}`)
+        .getByRole('button', { name: /^删除 / })
+        .click()
+      await page.getByRole('alertdialog').waitFor()
       await page.evaluate(
         nId => window.ipcRenderer.invoke('tasks:recorder:deleteTask', nId),
         notifyTaskId,
       )
+      await page.getByRole('alertdialog').waitFor({ state: 'detached' })
     },
   )
 

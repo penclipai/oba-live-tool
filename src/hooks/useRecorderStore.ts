@@ -33,6 +33,7 @@ interface RecorderStoreState {
   monitorSearchQuery: string
   addRoomQuality: string | null
   assetViewMode: AssetViewMode
+  assetGridSize: number
   collapsedDirs: Record<string, boolean>
   playbackRate: PlaybackRate
   logExpanded: boolean
@@ -50,6 +51,7 @@ interface RecorderStoreState {
   setMonitorSearchQuery: (query: string) => void
   setAddRoomQuality: (quality: string | null) => void
   setAssetViewMode: (mode: AssetViewMode) => void
+  setAssetGridSize: (size: number) => void
   toggleDirectoryCollapsed: (dirId: string) => void
   setPlaybackRate: (rate: PlaybackRate) => void
   setLogExpanded: (expanded: boolean) => void
@@ -127,7 +129,7 @@ async function runPollCycle(getState: () => RecorderStoreState) {
 function assetFingerprint(status: RecorderServiceStatus | null): string {
   const data = status?.data
   if (!data) return ''
-  return `${data.asset_count}:${data.active_post_processes}:${data.active_recordings}:${data.directory_count ?? 0}:${data.missing_asset_count ?? 0}`
+  return `${data.asset_count}:${data.active_post_processes}:${data.active_recordings}:${data.directory_count ?? 0}:${data.missing_asset_count ?? 0}:${data.settings?.save_dir ?? ''}`
 }
 
 export const useRecorderStore = create<RecorderStoreState>()(
@@ -145,6 +147,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
       monitorSearchQuery: '',
       addRoomQuality: null,
       assetViewMode: 'grid',
+      assetGridSize: 230,
       collapsedDirs: {},
       playbackRate: 1,
       logExpanded: false,
@@ -209,6 +212,12 @@ export const useRecorderStore = create<RecorderStoreState>()(
       setMonitorSearchQuery: monitorSearchQuery => set({ monitorSearchQuery }),
       setAddRoomQuality: addRoomQuality => set({ addRoomQuality }),
       setAssetViewMode: assetViewMode => set({ assetViewMode }),
+      setAssetGridSize: size =>
+        set({
+          assetGridSize: Number.isFinite(size)
+            ? Math.min(400, Math.max(160, Math.round(size)))
+            : 230,
+        }),
       toggleDirectoryCollapsed: dirId =>
         set(state => ({
           collapsedDirs: {
@@ -359,6 +368,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
         monitorFilterTab: state.monitorFilterTab,
         addRoomQuality: state.addRoomQuality,
         assetViewMode: state.assetViewMode,
+        assetGridSize: state.assetGridSize,
         collapsedDirs: state.collapsedDirs,
         playbackRate: state.playbackRate,
         logOnlyErrors: state.logOnlyErrors,

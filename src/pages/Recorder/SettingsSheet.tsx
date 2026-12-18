@@ -28,6 +28,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { type RecorderSettingsTab, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
+import { cn } from '@/lib/utils'
 import { RELAY_PLATFORMS } from '../Relay/platformMatcher'
 import { NotifySettingsTab } from './NotifySettingsTab'
 
@@ -208,9 +209,9 @@ export function SettingsSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full p-0 sm:max-w-xl">
         <SheetHeader className="border-b px-5 py-4">
-          <SheetTitle>录制设置、PushPlus 推送与 Cookie</SheetTitle>
+          <SheetTitle>录制设置</SheetTitle>
           <SheetDescription>
-            管理录制路径、封装策略、开播推送（PushPlus）、代理规则及共享平台 Cookie。
+            配置存储归档、封装格式、网络巡检、共享 Cookie 与开播推送。
           </SheetDescription>
         </SheetHeader>
 
@@ -249,7 +250,9 @@ export function SettingsSheet({
                 </TabsList>
               </div>
 
-              <ScrollArea className="min-h-0 flex-1 px-5 py-4">
+              <ScrollArea
+                className={cn('min-h-0 flex-1 px-5 py-4', settingsTab === 'notify' && 'hidden')}
+              >
                 <TabsContent value="storage" className="mt-0 space-y-4">
                   <div className="space-y-1.5">
                     <Label htmlFor="save-dir-input" className="text-xs">
@@ -454,9 +457,9 @@ export function SettingsSheet({
                     )}
                     <div className="flex items-center justify-between py-1">
                       <div>
-                        <div className="text-sm">同步生成实时时间轴字幕（.srt）</div>
+                        <div className="text-sm">同步生成北京时间轴标记（.srt）</div>
                         <div className="text-xs text-muted-foreground">
-                          记录真实北京时间点，素材详情内支持按时间点击跳转回看
+                          自动记录开播后的真实北京时间节点（非语音转文字），详情页可点击时间戳跳转回看
                         </div>
                       </div>
                       <Switch
@@ -641,16 +644,8 @@ export function SettingsSheet({
                     />
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      size="sm"
-                      disabled={savingCookie || !cookieInput.trim()}
-                      onClick={() => void handleSavePlatformCookie()}
-                    >
-                      {savingCookie && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-                      保存共享 Cookie
-                    </Button>
-                    {sharedCookies[selectedCookiePlatform] && (
+                  {sharedCookies[selectedCookiePlatform] && (
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         variant="outline"
                         size="sm"
@@ -661,8 +656,8 @@ export function SettingsSheet({
                         <Trash2 className="mr-1.5 h-3.5 w-3.5" />
                         清除该平台 Cookie
                       </Button>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   <div className="space-y-1.5 border-t pt-3">
                     <div className="text-xs text-muted-foreground">
@@ -688,26 +683,43 @@ export function SettingsSheet({
                     </div>
                   </div>
                 </TabsContent>
-
-                <TabsContent value="notify" className="mt-0">
-                  <NotifySettingsTab active={open && settingsTab === 'notify'} onSaved={onSaved} />
-                </TabsContent>
               </ScrollArea>
+
+              <TabsContent
+                value="notify"
+                className="mt-0 flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"
+              >
+                <NotifySettingsTab active={open && settingsTab === 'notify'} onSaved={onSaved} />
+              </TabsContent>
             </Tabs>
 
             {settingsTab !== 'notify' && (
-              <SheetFooter className="border-t px-5 py-3 sm:flex-row sm:justify-end">
+              <SheetFooter className="border-t bg-background px-5 py-3 sm:flex-row sm:justify-end">
                 <Button variant="outline" onClick={() => onOpenChange(false)}>
-                  取消
+                  {settingsTab === 'cookies' ? '关闭' : '取消'}
                 </Button>
-                <Button disabled={saving} onClick={() => void handleSaveSettings()}>
-                  {saving ? (
-                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-                  ) : (
-                    <Save className="mr-1.5 h-4 w-4" />
-                  )}
-                  保存录制设置
-                </Button>
+                {settingsTab === 'cookies' ? (
+                  <Button
+                    disabled={savingCookie || !cookieInput.trim()}
+                    onClick={() => void handleSavePlatformCookie()}
+                  >
+                    {savingCookie ? (
+                      <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                    ) : (
+                      <Save className="mr-1.5 h-4 w-4" />
+                    )}
+                    保存共享 Cookie
+                  </Button>
+                ) : (
+                  <Button disabled={saving} onClick={() => void handleSaveSettings()}>
+                    {saving ? (
+                      <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                    ) : (
+                      <Save className="mr-1.5 h-4 w-4" />
+                    )}
+                    保存录制设置
+                  </Button>
+                )}
               </SheetFooter>
             )}
           </>

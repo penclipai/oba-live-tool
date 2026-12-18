@@ -1,4 +1,5 @@
 import type {
+  AssetDateRange,
   AssetDirectoryInfo,
   AssetScanSummary,
   AssetSortKey,
@@ -314,8 +315,155 @@ export const ASSET_SORT_OPTIONS: ReadonlyArray<{ value: AssetSortKey; label: str
   { value: 'size_desc', label: '文件最大' },
   { value: 'size_asc', label: '文件最小' },
   { value: 'duration_desc', label: '时长最长' },
-  { value: 'title_asc', label: '名称排序' },
+  { value: 'duration_asc', label: '时长最短' },
+  { value: 'title_asc', label: '名称 A-Z' },
+  { value: 'title_desc', label: '名称 Z-A' },
+  { value: 'container_asc', label: '格式 A-Z' },
+  { value: 'container_desc', label: '格式 Z-A' },
 ]
+
+export const ASSET_DATE_RANGE_OPTIONS: ReadonlyArray<{
+  value: AssetDateRange | ''
+  label: string
+}> = [
+  { value: '', label: '全部时间' },
+  { value: 'today', label: '今天' },
+  { value: '7d', label: '近 7 天' },
+  { value: '30d', label: '近 30 天' },
+]
+
+export const ASSET_GRID_SIZE_MIN = 160
+export const ASSET_GRID_SIZE_MAX = 400
+export const ASSET_GRID_SIZE_DEFAULT = 230
+export type AssetGridTier = 'compact' | 'normal' | 'large'
+
+export const ASSET_GRID_SIZE_PRESETS: ReadonlyArray<{ size: number; label: string }> = [
+  { size: 165, label: '极简' },
+  { size: 200, label: '小' },
+  { size: 230, label: '标准' },
+  { size: 330, label: '大' },
+]
+
+export function clampAssetGridSize(raw: number): number {
+  if (!Number.isFinite(raw)) return ASSET_GRID_SIZE_DEFAULT
+  return Math.min(ASSET_GRID_SIZE_MAX, Math.max(ASSET_GRID_SIZE_MIN, Math.round(raw)))
+}
+
+export function assetGridTier(size: number): AssetGridTier {
+  if (size <= 190) return 'compact'
+  if (size >= 320) return 'large'
+  return 'normal'
+}
+
+export function formatAssetGridSizeLabel(size: number): string {
+  const tier = assetGridTier(size)
+  if (tier === 'compact') return '极简'
+  if (size <= 215) return '小'
+  if (tier === 'large') return '大'
+  return '标准'
+}
+
+export type AssetSortableColumn = 'title' | 'container' | 'duration' | 'size' | 'created'
+
+export function updateAssetSelection(
+  assets: readonly Pick<MediaAsset, 'id'>[],
+  selectedIds: string[],
+  id: string,
+  checked: boolean,
+  rangeStart?: string | null,
+): string[] {
+  if (rangeStart && rangeStart !== id && selectedIds.length > 0) {
+    const start = assets.findIndex(item => item.id === rangeStart)
+    const end = assets.findIndex(item => item.id === id)
+    if (start >= 0 && end >= 0) {
+      const range = assets.slice(Math.min(start, end), Math.max(start, end) + 1)
+      const rangeIds = new Set(range.map(item => item.id))
+      // FFmpeg concatenates in selection order. Keep a Shift range contiguous even when selected backwards.
+      const rest = selectedIds.filter(item => !rangeIds.has(item))
+      return checked ? [...rest, ...rangeIds] : rest
+    }
+  }
+  return checked
+    ? Array.from(new Set([...selectedIds, id]))
+    : selectedIds.filter(item => item !== id)
+}
+
+export function toggleAssetColumnSort(
+  currentSort: AssetSortKey | undefined,
+  column: AssetSortableColumn,
+): AssetSortKey {
+  const cur = currentSort || 'created_desc'
+  switch (column) {
+    case 'created':
+      return cur === 'created_desc' ? 'created_asc' : 'created_desc'
+    case 'size':
+      return cur === 'size_desc' ? 'size_asc' : 'size_desc'
+    case 'duration':
+      return cur === 'duration_desc' ? 'duration_asc' : 'duration_desc'
+    case 'title':
+      return cur === 'title_asc' ? 'title_desc' : 'title_asc'
+    case 'container':
+      return cur === 'container_asc' ? 'container_desc' : 'container_asc'
+  }
+}
+
+export function resolveAssetTimestampSec(
+  asset: Pick<MediaAsset, 'created_at' | 'file_mtime_ns'>,
+): number {
+  if (Number.isFinite(asset.created_at) && asset.created_at > 0) {
+    return asset.created_at
+  }
+  if (Number.isFinite(asset.file_mtime_ns) && asset.file_mtime_ns > 0) {
+    return asset.file_mtime_ns / 1e9
+  }
+  return 0
+}
+
+export function formatAssetDate(
+  asset: Pick<MediaAsset, 'created_at' | 'file_mtime_ns'>,
+  nowDate = new Date(),
+): string {
+  const tsSec = resolveAssetTimestampSec(asset)
+  if (tsSec <= 0) return '--'
+  const d = new Date(tsSec * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const mdHm = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  if (d.getFullYear() === nowDate.getFullYear()) {
+    return mdHm
+  }
+  return `${d.getFullYear()}-${mdHm}`
+}
+
+export function formatAssetDateFull(
+  asset: Pick<MediaAsset, 'created_at' | 'file_mtime_ns' | 'source'>,
+): string {
+  const tsSec = resolveAssetTimestampSec(asset)
+  if (tsSec <= 0) return '时间未知'
+  const d = new Date(tsSec * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const verb =
+    asset.source === 'clip'
+      ? '剪辑于'
+      : asset.source === 'merged'
+        ? '合并于'
+        : asset.source === 'recorded'
+          ? '录制于'
+          : '创建于'
+  return `${verb} ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+export function formatResolutionLabel(width: number, height: number): string {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return ''
+  }
+  const shortSide = Math.min(width, height)
+  const longSide = Math.max(width, height)
+  if (shortSide >= 2160 || longSide >= 3840) return '4K'
+  if (shortSide >= 1440 || longSide >= 2560) return '2K'
+  if (shortSide >= 1080) return '1080P'
+  if (shortSide >= 720) return '720P'
+  return `${width}×${height}`
+}
 
 export interface AssetBreadcrumbItem {
   label: string
@@ -422,4 +570,16 @@ export function summarizeAssets(assets: MediaAsset[]) {
     totalDurationSec,
     missingCount,
   }
+}
+
+export function formatAssetSubtitle(
+  asset: Pick<MediaAsset, 'platform' | 'anchor_name' | 'source'>,
+): string {
+  const platformLabel = asset.platform || (asset.source === 'imported' ? '本地导入' : '直播')
+  const anchor = asset.anchor_name?.trim()
+  if (!anchor) return platformLabel
+  if (anchor === platformLabel || anchor.startsWith(platformLabel)) {
+    return anchor
+  }
+  return `${platformLabel} · ${anchor}`
 }

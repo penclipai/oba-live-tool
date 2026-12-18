@@ -5023,6 +5023,129 @@ class RecorderAuditRegressionTests(unittest.TestCase):
         self.assertTrue(after_scan2["has_subtitles"])
         self.assertEqual(str(foreign_srt), after_scan2["subtitle_path"])
 
+    def test_asset_library_extended_sort_keys_and_created_after_http_filter(self) -> None:
+        from local_proxy.assets import MediaAsset as AssetRecord
+
+        store = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        now = time.time()
+        older = self._make_media(self._data_dir / "recordings" / "beta_clip.ts", fmt="ts", duration=2.0)
+        newer = self._make_media(self._data_dir / "recordings" / "alpha_clip.mp4", fmt="mp4", duration=4.0)
+        with store._lock:
+            store._assets["a_older"] = AssetRecord(
+                id="a_older",
+                room_id="r1",
+                platform="抖音直播",
+                anchor_name="A",
+                title="Beta Clip",
+                file_path=str(older),
+                container="ts",
+                duration_sec=120.0,
+                size_bytes=5000,
+                status="ready",
+                created_at=now - 20 * 86400,
+                updated_at=now - 20 * 86400,
+            )
+            store._assets["b_newer"] = AssetRecord(
+                id="b_newer",
+                room_id="r1",
+                platform="B站直播",
+                anchor_name="B",
+                title="Alpha Clip",
+                file_path=str(newer),
+                container="mp4",
+                duration_sec=30.0,
+                size_bytes=2000,
+                status="ready",
+                created_at=now - 3600,
+                updated_at=now - 3600,
+            )
+
+        self.assertEqual(
+            ["b_newer", "a_older"],
+            [item["id"] for item in store.list_assets_with_facets(sort="duration_asc")["assets"]],
+        )
+        self.assertEqual(
+            ["a_older", "b_newer"],
+            [item["id"] for item in store.list_assets_with_facets(sort="title_desc")["assets"]],
+        )
+        self.assertEqual(
+            ["b_newer", "a_older"],
+            [item["id"] for item in store.list_assets_with_facets(sort="container_asc")["assets"]],
+        )
+        self.assertEqual(
+            ["a_older", "b_newer"],
+            [item["id"] for item in store.list_assets_with_facets(sort="container_desc")["assets"]],
+        )
+
+        orig_asset_store = server_module.ASSET_STORE
+        server_module.ASSET_STORE = store
+        server, base_url = _start_server()
+        try:
+            res_recent = _get_json(f"{base_url}/api/recorder/assets?{urlencode({'created_after': now - 7 * 86400, 'sort': 'duration_asc'})}")
+            self.assertTrue(res_recent["ok"])
+            self.assertEqual(["b_newer"], [item["id"] for item in res_recent["assets"]])
+
+            for invalid in ("invalid", "inf", "1e999", "NaN", "-1", "0"):
+                with self.subTest(created_after=invalid):
+                    query = urlencode({"created_after": invalid, "sort": "container_desc"})
+                    res = _get_json(f"{base_url}/api/recorder/assets?{query}")
+                    self.assertEqual(["a_older", "b_newer"], [item["id"] for item in res["assets"]])
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_module.ASSET_STORE = orig_asset_store
+
+    def test_offline_poll_with_platform_echo_never_overwrites_saved_anchor_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = AssetStore(root, lambda: "", lambda: "")
+            cookies = PlatformCookieStore(root / "config")
+            notifier = PushPlusNotifier(root, root / "config", burst_merge_sec=0.05)
+            fake_resolve = SimpleNamespace(
+                ok=False,
+                is_live=False,
+                platform="抖音直播",
+                anchor_name="抖音直播",
+                title="",
+                error="offline",
+                error_code="offline",
+                codec="",
+                selected_type="",
+            )
+            manager = RecorderManager(
+                root,
+                assets,
+                cookies,
+                lambda _u, _q, _c, _p: fake_resolve,
+                lambda: "",
+                lambda _u: "抖音直播",
+                notifier=notifier,
+            )
+            try:
+                added = manager.add_tasks([{
+                    "room_url": "https://live.douyin.com/preserve123",
+                    "monitor_enabled": True,
+                    "notify_enabled": True,
+                }])
+                self.assertEqual(1, added["added"])
+                task_id = added["snapshot"]["tasks"][0]["id"]
+                with manager._lock:
+                    manager.tasks[task_id].anchor_name = "主播保留测试"
+
+                manager._probe_room_notify_only(task_id)
+                with manager._lock:
+                    self.assertEqual("主播保留测试", manager.tasks[task_id].anchor_name)
+
+                ok, _finalized, _state, _err = manager._start_task_capture_with_probe_info(
+                    task_id,
+                    prefetched_resolve=fake_resolve,
+                )
+                self.assertFalse(ok)
+                with manager._lock:
+                    self.assertEqual("主播保留测试", manager.tasks[task_id].anchor_name)
+            finally:
+                manager.stop_all(wait=True, timeout=1.0, shutdown=True)
+
 
 if __name__ == "__main__":
     unittest.main()

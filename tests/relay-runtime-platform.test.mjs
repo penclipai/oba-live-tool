@@ -10,7 +10,12 @@ import {
   unixRuntimeDirectory,
   unixRuntimeTarget,
 } from '../scripts/build-video-box.mjs'
-import { macPackageArches, macRuntimeIsComplete } from '../scripts/package-app.mjs'
+import {
+  electronBuilderCliPath,
+  launchElectronBuilder,
+  macPackageArches,
+  macRuntimeIsComplete,
+} from '../scripts/package-app.mjs'
 
 test('unix runtime archives use platform-native FFmpeg, ffprobe, and Node names', () => {
   const linux = unixRuntimeTarget('linux', 'x64')
@@ -71,6 +76,44 @@ test('Apple Silicon builds both macOS runtime architectures and CI requires both
     () => macPackageArches({ hostArch: 'arm64', runtimeArches: ['x64'], ci: false }),
     /Missing arm64/,
   )
+})
+
+test('packaging launches the electron-builder CLI through Node', () => {
+  const cli = electronBuilderCliPath()
+  assert.equal(path.basename(cli), 'cli.js')
+  assert.match(cli, /electron-builder/)
+  assert.equal(fs.existsSync(cli), true)
+
+  let launched
+  const status = launchElectronBuilder(
+    ['--publish', 'never', '--mac', '--arm64'],
+    (command, args) => {
+      launched = { command, args }
+      return { status: 0 }
+    },
+  )
+  assert.equal(status, 0)
+  assert.equal(launched.command, process.execPath)
+  assert.equal(launched.args[0], cli)
+  assert.deepEqual(launched.args.slice(1), ['--publish', 'never', '--mac', '--arm64'])
+})
+
+test('packaging prints the spawn error when electron-builder cannot start', () => {
+  const errors = []
+  const original = console.error
+  console.error = message => {
+    errors.push(String(message))
+  }
+  try {
+    const status = launchElectronBuilder(['--publish', 'never'], () => ({
+      error: new Error('spawn pnpm ENOENT'),
+      status: null,
+    }))
+    assert.equal(status, 1)
+    assert.match(errors.join('\n'), /Failed to launch electron-builder: spawn pnpm ENOENT/)
+  } finally {
+    console.error = original
+  }
 })
 
 test('macOS packaging rejects a runtime whose architecture marker does not match', () => {

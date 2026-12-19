@@ -1,9 +1,12 @@
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { normalizeCpuArch } from './build-video-box.mjs'
+
+const require = createRequire(import.meta.url)
 
 const runtimeFiles = [
   'video-box',
@@ -50,6 +53,25 @@ export function macPackageArches({
   return ['x64', 'arm64'].filter(arch => runtimeArches.includes(arch))
 }
 
+export function electronBuilderCliPath() {
+  return require.resolve('electron-builder/cli.js')
+}
+
+export function launchElectronBuilder(builderArgs, spawn = spawnSync) {
+  const result = spawn(process.execPath, [electronBuilderCliPath(), ...builderArgs], {
+    stdio: 'inherit',
+  })
+  if (result.error) {
+    console.error(`Failed to launch electron-builder: ${result.error.message}`)
+    return 1
+  }
+  if (result.signal) {
+    console.error(`electron-builder exited from signal ${result.signal}`)
+    return 1
+  }
+  return result.status ?? 1
+}
+
 function packageApp() {
   const builderArgs = ['--publish', 'never']
 
@@ -62,10 +84,7 @@ function packageApp() {
     builderArgs.push('--mac', ...arches.map(arch => `--${arch}`))
   }
 
-  const result = spawnSync('pnpm', ['exec', 'electron-builder', ...builderArgs], {
-    stdio: 'inherit',
-  })
-  process.exit(result.status ?? 1)
+  process.exit(launchElectronBuilder(builderArgs))
 }
 
 const invokedDirectly =

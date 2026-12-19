@@ -102,6 +102,7 @@ export function AssetInspectorSheet({
     failedPaths: string[]
   } | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [permanentDeleteOpen, setPermanentDeleteOpen] = useState(false)
   const [renameOpen, setRenameOpen] = useState(false)
   const [moveOpen, setMoveOpen] = useState(false)
 
@@ -333,7 +334,7 @@ export function AssetInspectorSheet({
     }
   }
 
-  const handleDelete = async (trashFile: boolean) => {
+  const handleDelete = async (trashFile: boolean, permanent = false) => {
     if (!asset) return
     setBusyAction('delete')
     try {
@@ -341,9 +342,15 @@ export function AssetInspectorSheet({
         IPC_CHANNELS.tasks.recorder.deleteAsset,
         asset.id,
         trashFile,
+        permanent,
       )
       if (!res.ok) {
         toast.error(res.error || '删除素材失败')
+        if (res.recycleUnavailable) {
+          setDeleteOpen(false)
+          setPermanentDeleteOpen(true)
+          return
+        }
         if (res.commitPending && res.leaseId) {
           setPendingDeleteCommit({
             id: asset.id,
@@ -352,17 +359,22 @@ export function AssetInspectorSheet({
             failedPaths: (res.failedFiles ?? []).map(item => item.path),
           })
           setDeleteOpen(false)
+          setPermanentDeleteOpen(false)
           return
         }
         if (res.partial) {
           setDeleteOpen(false)
+          setPermanentDeleteOpen(false)
           await onChanged(null)
         }
         return
       }
       setPendingDeleteCommit(null)
-      toast.success(trashFile ? '素材已移至系统回收站' : '已清理失效记录')
+      toast.success(
+        permanent ? '素材已永久删除' : trashFile ? '素材已移至系统回收站' : '已清理失效记录',
+      )
       setDeleteOpen(false)
+      setPermanentDeleteOpen(false)
       onOpenChange(false)
       await onChanged(null)
     } finally {
@@ -994,6 +1006,25 @@ export function AssetInspectorSheet({
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
             <AlertDialogAction onClick={() => void handleDelete(true)}>确认删除</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={permanentDeleteOpen} onOpenChange={setPermanentDeleteOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>改为永久删除？</AlertDialogTitle>
+            <AlertDialogDescription>
+              Windows 回收站无法接收「
+              {asset?.title || asset?.anchor_name || asset?.file_name}
+              」。永久删除后无法从回收站恢复。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>保留文件</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void handleDelete(true, true)}>
+              确认永久删除
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

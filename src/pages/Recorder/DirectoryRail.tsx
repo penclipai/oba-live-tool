@@ -135,7 +135,7 @@ export function DirectoryRail({
 
   return (
     <Card
-      className="flex w-full shrink-0 flex-col gap-3 p-3 md:sticky md:top-0 md:w-56 lg:w-64"
+      className="flex max-h-[40dvh] w-full shrink-0 flex-col gap-3 overflow-hidden p-3 md:h-full md:max-h-none md:w-56 lg:w-64"
       data-testid="asset-directory-rail"
     >
       <div className="space-y-1">
@@ -204,7 +204,7 @@ export function DirectoryRail({
         </button>
       </div>
 
-      <div className="border-t pt-2.5">
+      <div className="flex min-h-0 flex-1 flex-col border-t pt-2.5">
         <div className="mb-1.5 flex items-center justify-between px-2">
           <span className="text-xs font-medium text-muted-foreground">素材目录</span>
           <div className="flex items-center gap-0.5">
@@ -244,7 +244,11 @@ export function DirectoryRail({
           </div>
         </div>
 
-        <div className="space-y-1">
+        <div
+          className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]"
+          data-directory-scroll=""
+          data-testid="asset-directory-scroll"
+        >
           {directories.map(dir => {
             const isRootSelected = filter.directory_id === dir.id && !filter.folder_path
             const isExpanded = !collapsedDirs[dir.id]

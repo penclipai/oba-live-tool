@@ -23,6 +23,26 @@ import { videoRelayService } from './VideoRelayService'
 
 const LONG_POST_PROCESS_TIMEOUT_MS = 180000
 
+function trashErrorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isWindowsRecycleUnavailable(error: unknown) {
+  const message = trashErrorMessage(error)
+  return /Failed to perform delete operation|Operation was aborted|Failed to enqueue DeleteItem/i.test(
+    message,
+  )
+}
+
+async function permanentlyRemovePath(targetPath: string) {
+  const stats = await fs.promises.lstat(targetPath)
+  if (stats.isDirectory()) {
+    await fs.promises.rm(targetPath, { recursive: true, force: true })
+    return
+  }
+  await fs.promises.unlink(targetPath)
+}
+
 export class VideoRecorderService {
   private lastInstanceId: string | null = null
   private lastNotifiedEventSeq = 0
@@ -673,7 +693,7 @@ export class VideoRecorderService {
     }
   }
 
-  async deleteAsset(id: string, trashFile = true) {
+  async deleteAsset(id: string, trashFile = true, permanent = false) {
     const failure = await this.ensureRunning()
     if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
     try {
@@ -765,12 +785,16 @@ export class VideoRecorderService {
           }
           const targetPath = filesToTrash[i]
           try {
-            await shell.trashItem(targetPath)
+            if (permanent) {
+              await permanentlyRemovePath(targetPath)
+            } else {
+              await shell.trashItem(targetPath)
+            }
             trashedPaths.push(targetPath)
           } catch (trashErr) {
             failedFiles.push({
               path: targetPath,
-              error: trashErr instanceof Error ? trashErr.message : String(trashErr),
+              error: trashErrorMessage(trashErr),
             })
           }
         }
@@ -789,10 +813,15 @@ export class VideoRecorderService {
             })
             .catch(() => {})
         }
+        const recycleUnavailable =
+          !permanent && failedFiles.some(item => isWindowsRecycleUnavailable(item.error))
         return {
           ok: false,
           partial: false,
-          error: `移至回收站失败，素材索引已保留：${failedFiles[0].error}`,
+          recycleUnavailable,
+          error: recycleUnavailable
+            ? 'Windows 回收站无法接收该文件，常见原因是录像超过回收站容量或该磁盘未启用回收站。文件仍保留在原位置，可改为永久删除。'
+            : `移至回收站失败，素材索引已保留：${failedFiles[0].error}`,
         }
       }
 
@@ -849,12 +878,17 @@ export class VideoRecorderService {
       }
 
       if (failedFiles.length > 0 || commitRes?.partial) {
+        const recycleUnavailable =
+          !permanent && failedFiles.some(item => isWindowsRecycleUnavailable(item.error))
         return {
           ok: false,
           partial: true,
+          recycleUnavailable,
           trashedPaths,
           failedFiles,
-          error: `部分文件已移至回收站，但仍有文件因占用删除失败（可从回收站还原或解除占用后重试）：${failedFiles[0]?.error ?? ''}`,
+          error: recycleUnavailable
+            ? '部分文件已处理，但仍有文件无法进入 Windows 回收站。可改为永久删除剩余文件。'
+            : `部分文件已移至回收站，但仍有文件因占用删除失败（可从回收站还原或解除占用后重试）：${failedFiles[0]?.error ?? ''}`,
         }
       }
       return { ok: true }
@@ -908,7 +942,7 @@ export class VideoRecorderService {
     }
   }
 
-  async batchDeleteAssets(ids: string[], trashFile = true) {
+  async batchDeleteAssets(ids: string[], trashFile = true, permanent = false) {
     const failure = await this.ensureRunning()
     if (failure) {
       return {
@@ -920,15 +954,17 @@ export class VideoRecorderService {
     }
     const deletedIds: string[] = []
     const failed: Array<{ id: string; error: string }> = []
+    let recycleUnavailable = false
     for (const id of ids) {
-      const res = await this.deleteAsset(id, trashFile)
+      const res = await this.deleteAsset(id, trashFile, permanent)
       if (res.ok) {
         deletedIds.push(id)
       } else {
         failed.push({ id, error: res.error || '删除失败' })
+        if (res.recycleUnavailable) recycleUnavailable = true
       }
     }
-    return { ok: true, deletedIds, failed }
+    return { ok: true, deletedIds, failed, recycleUnavailable }
   }
 
   async renameAsset(payload: { id: string; new_name: string; sync_title?: boolean }) {
@@ -1287,7 +1323,7 @@ export class VideoRecorderService {
     }
   }
 
-  async deleteSubfolder(folder_path: string) {
+  async deleteSubfolder(folder_path: string, permanent = false) {
     const failure = await this.ensureRunning()
     if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
     try {
@@ -1301,7 +1337,22 @@ export class VideoRecorderService {
         timeoutMs: 10000,
       })
       if (fs.existsSync(folder_path)) {
-        await shell.trashItem(folder_path)
+        try {
+          if (permanent) {
+            await permanentlyRemovePath(folder_path)
+          } else {
+            await shell.trashItem(folder_path)
+          }
+        } catch (trashErr) {
+          const recycleUnavailable = !permanent && isWindowsRecycleUnavailable(trashErr)
+          return {
+            ok: false,
+            recycleUnavailable,
+            error: recycleUnavailable
+              ? 'Windows 回收站无法接收该文件夹，常见原因是内部录像超过回收站容量。文件夹仍保留在原位置，可改为永久删除。'
+              : trashErrorMessage(trashErr),
+          }
+        }
       }
       return await videoRelayService.requestSidecarJson<{
         ok: boolean

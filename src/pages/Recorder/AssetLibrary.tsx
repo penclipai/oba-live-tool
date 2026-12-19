@@ -269,6 +269,12 @@ export function AssetLibrary({
   const [removeDirTarget, setRemoveDirTarget] = useState<AssetDirectoryInfo | null>(null)
   const [deleteSubTarget, setDeleteSubTarget] = useState<AssetSubfolderNode | null>(null)
   const [singleDeleteTarget, setSingleDeleteTarget] = useState<MediaAsset | null>(null)
+  const [permanentDelete, setPermanentDelete] = useState<
+    | { kind: 'asset'; asset: MediaAsset }
+    | { kind: 'batch'; ids: string[] }
+    | { kind: 'folder'; folder: AssetSubfolderNode }
+    | null
+  >(null)
   const [pendingDeleteCommit, setPendingDeleteCommit] = useState<{
     id: string
     title: string
@@ -392,6 +398,7 @@ export function AssetLibrary({
         removeDirTarget ||
         deleteSubTarget ||
         singleDeleteTarget ||
+        permanentDelete ||
         batchDeleteOpen ||
         tagPopoverOpen ||
         filterPopoverOpen ||
@@ -507,6 +514,7 @@ export function AssetLibrary({
     selectedIds.length,
     setAssetGridSize,
     singleDeleteTarget,
+    permanentDelete,
     tagPopoverOpen,
     toggleQuickStar,
     viewMode,
@@ -762,19 +770,13 @@ export function AssetLibrary({
     }
   }
 
-  const handleConfirmDeleteSubfolder = async () => {
-    if (!deleteSubTarget) return
-    const res = await window.ipcRenderer.invoke(
-      IPC_CHANNELS.tasks.recorder.deleteSubfolder,
-      deleteSubTarget.path,
+  const finishDeletedSubfolder = async (folder: AssetSubfolderNode, permanent: boolean) => {
+    toast.success(
+      permanent ? `已永久删除「${folder.name}」` : `已将「${folder.name}」移至系统回收站`,
     )
-    if (!res.ok) {
-      toast.error(res.error || '删除文件夹失败')
-      return
-    }
-    toast.success(`已将「${deleteSubTarget.name}」移至系统回收站`)
-    const deletedPath = deleteSubTarget.path
+    const deletedPath = folder.path
     setDeleteSubTarget(null)
+    setPermanentDelete(null)
     if (filter.folder_path === deletedPath) {
       onFilterChange({ ...filter, folder_path: undefined })
     } else {
@@ -782,35 +784,69 @@ export function AssetLibrary({
     }
   }
 
-  const handleConfirmSingleDelete = async () => {
-    if (!singleDeleteTarget) return
+  const handleConfirmDeleteSubfolder = async (permanent = false) => {
+    const folder = permanent
+      ? permanentDelete?.kind === 'folder'
+        ? permanentDelete.folder
+        : null
+      : deleteSubTarget
+    if (!folder) return
+    const res = await window.ipcRenderer.invoke(
+      IPC_CHANNELS.tasks.recorder.deleteSubfolder,
+      folder.path,
+      permanent,
+    )
+    if (!res.ok) {
+      toast.error(res.error || '删除文件夹失败')
+      if (res.recycleUnavailable) {
+        setDeleteSubTarget(null)
+        setPermanentDelete({ kind: 'folder', folder })
+      }
+      return
+    }
+    await finishDeletedSubfolder(folder, permanent)
+  }
+
+  const handleConfirmSingleDelete = async (permanent = false) => {
+    const target =
+      permanent && permanentDelete?.kind === 'asset' ? permanentDelete.asset : singleDeleteTarget
+    if (!target) return
     const res = await window.ipcRenderer.invoke(
       IPC_CHANNELS.tasks.recorder.deleteAsset,
-      singleDeleteTarget.id,
+      target.id,
       true,
+      permanent,
     )
     if (!res.ok) {
       toast.error(res.error || '删除素材失败')
+      if (res.recycleUnavailable) {
+        setSingleDeleteTarget(null)
+        setPermanentDelete({ kind: 'asset', asset: target })
+        return
+      }
       if (res.commitPending && res.leaseId) {
         setPendingDeleteCommit({
-          id: singleDeleteTarget.id,
-          title: singleDeleteTarget.title || singleDeleteTarget.file_name || singleDeleteTarget.id,
+          id: target.id,
+          title: target.title || target.file_name || target.id,
           leaseId: res.leaseId,
           trashedPaths: res.trashedPaths ?? [],
           failedPaths: (res.failedFiles ?? []).map(item => item.path),
         })
         setSingleDeleteTarget(null)
+        setPermanentDelete(null)
         return
       }
       if (res.partial) {
         setSingleDeleteTarget(null)
+        setPermanentDelete(null)
         await onRefresh()
       }
       return
     }
     setPendingDeleteCommit(null)
-    toast.success('素材已移至系统回收站')
+    toast.success(permanent ? '素材已永久删除' : '素材已移至系统回收站')
     setSingleDeleteTarget(null)
+    setPermanentDelete(null)
     await onRefresh()
   }
 
@@ -930,22 +966,41 @@ export function AssetLibrary({
     }
   }
 
-  const handleBatchDelete = async () => {
+  const handleBatchDelete = async (permanent = false) => {
+    const ids = permanent && permanentDelete?.kind === 'batch' ? permanentDelete.ids : selectedIds
+    if (ids.length === 0) return
     setBatchBusy(true)
     try {
       const res = await window.ipcRenderer.invoke(
         IPC_CHANNELS.tasks.recorder.batchDeleteAssets,
-        selectedIds,
+        ids,
         true,
+        permanent,
       )
       if (!res.ok) {
         toast.error(res.error || '批量删除失败')
         return
       }
       if (res.failed.length > 0) {
-        toast.error(`${res.failed.length} 条素材处于锁定状态未能删除`)
+        toast.error(
+          res.recycleUnavailable
+            ? `${res.failed.length} 条素材无法进入 Windows 回收站，可改为永久删除`
+            : `${res.failed.length} 条素材处于锁定状态未能删除`,
+        )
+        if (res.recycleUnavailable) {
+          setBatchDeleteOpen(false)
+          setPermanentDelete({
+            kind: 'batch',
+            ids: res.failed.map(item => item.id),
+          })
+        }
       } else {
-        toast.success(`已将 ${res.deletedIds.length} 项素材移至回收站`)
+        toast.success(
+          permanent
+            ? `已永久删除 ${res.deletedIds.length} 项素材`
+            : `已将 ${res.deletedIds.length} 项素材移至回收站`,
+        )
+        setPermanentDelete(null)
       }
       setSelectedIds([])
       setBatchDeleteOpen(false)
@@ -1126,7 +1181,11 @@ export function AssetLibrary({
   )
 
   return (
-    <div ref={libraryRef} className="flex flex-col gap-3 md:flex-row md:items-start">
+    <div
+      ref={libraryRef}
+      className="flex min-h-0 flex-1 flex-col gap-3 md:flex-row"
+      data-testid="asset-library"
+    >
       <DirectoryRail
         directories={directories}
         libraryTotalCount={totalAssetCount}
@@ -1149,7 +1208,10 @@ export function AssetLibrary({
         onDropAssets={targetPath => void handleDropToFolder(targetPath)}
       />
 
-      <div className="min-w-0 flex-1 space-y-3">
+      <div
+        className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain"
+        data-testid="asset-results-pane"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <nav
             aria-label="素材位置"
@@ -2403,6 +2465,38 @@ export function AssetLibrary({
             <AlertDialogCancel>取消</AlertDialogCancel>
             <AlertDialogAction onClick={() => void handleConfirmDeleteSubfolder()}>
               确认移至回收站
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={permanentDelete !== null}
+        onOpenChange={open => {
+          if (!open) setPermanentDelete(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>改为永久删除？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {permanentDelete?.kind === 'folder'
+                ? `Windows 回收站无法接收文件夹「${permanentDelete.folder.name}」。永久删除后无法从回收站恢复。`
+                : permanentDelete?.kind === 'batch'
+                  ? `有 ${permanentDelete.ids.length} 项素材无法进入 Windows 回收站，常见原因是文件超过回收站容量。永久删除后无法从回收站恢复。`
+                  : `Windows 回收站无法接收「${permanentDelete?.kind === 'asset' ? permanentDelete.asset.title || permanentDelete.asset.file_name : ''}」。永久删除后无法从回收站恢复。`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>保留文件</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (permanentDelete?.kind === 'folder') void handleConfirmDeleteSubfolder(true)
+                else if (permanentDelete?.kind === 'batch') void handleBatchDelete(true)
+                else void handleConfirmSingleDelete(true)
+              }}
+            >
+              确认永久删除
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

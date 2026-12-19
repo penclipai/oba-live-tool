@@ -444,8 +444,11 @@ export default function Recorder() {
   }
 
   return (
-    <div className="flex min-w-0 w-full flex-col gap-3" data-testid="recorder-page">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div
+      className="flex h-full min-h-0 w-full min-w-0 flex-1 flex-col gap-3"
+      data-testid="recorder-page"
+    >
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight">直播录制</h1>
           <Tabs value={activeTab} onValueChange={val => setActiveTab(val as RecorderMainTab)}>
@@ -550,9 +553,12 @@ export default function Recorder() {
         <Tabs
           value={activeTab}
           onValueChange={val => setActiveTab(val as RecorderMainTab)}
-          className="space-y-3"
+          className="flex min-h-0 flex-1 flex-col gap-3"
         >
-          <TabsContent value="monitor" className="mt-0 space-y-3">
+          <TabsContent
+            value="monitor"
+            className="mt-0 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain"
+          >
             <MonitorPanel
               tasks={data?.tasks ?? []}
               defaultQuality={data?.settings.quality ?? 'OD'}
@@ -575,7 +581,7 @@ export default function Recorder() {
             <RecorderLogPanel logs={data?.logs ?? []} />
           </TabsContent>
 
-          <TabsContent value="assets" className="mt-0 space-y-3">
+          <TabsContent value="assets" className="mt-0 flex min-h-0 flex-1 flex-col">
             <AssetLibrary
               assets={assets}
               totalAssetCount={totalAssetCount}

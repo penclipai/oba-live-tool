@@ -952,6 +952,66 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   assert.ok(railSrc.includes('onDropAssets'))
 })
 
+test('Recorder chrome stays flat and fixed: toolbar and selection dock outside the scroll pane, shared sheet anatomy, red destructive confirms', () => {
+  const recorderDir = path.join(repoRoot, 'src/pages/Recorder')
+  const read = name => fs.readFileSync(path.join(recorderDir, name), 'utf8')
+  for (const name of fs.readdirSync(recorderDir).filter(file => file.endsWith('.tsx'))) {
+    const src = read(name)
+    assert.equal(
+      /\bborder-[lr]-[248]\b/.test(src),
+      false,
+      `${name} must not use side-stripe borders`,
+    )
+    assert.equal(src.includes('backdrop-blur'), false, `${name} must not use glass surfaces`)
+  }
+
+  const uiSrc = read('recorderUi.tsx')
+  assert.ok(uiSrc.includes("panelClass = 'rounded-xl border bg-card text-card-foreground'"))
+  assert.ok(uiSrc.includes("buttonVariants({ variant: 'destructive' })"))
+
+  const assetLibSrc = read('AssetLibrary.tsx')
+  const toolbarAt = assetLibSrc.indexOf('data-testid="asset-search-input"')
+  const dockAt = assetLibSrc.indexOf('data-testid="asset-selection-bar"')
+  const paneAt = assetLibSrc.indexOf('data-testid="asset-results-pane"')
+  assert.ok(
+    toolbarAt > 0 && toolbarAt < paneAt,
+    'the toolbar must sit above the scroll pane, not inside it',
+  )
+  assert.ok(
+    dockAt > 0 && dockAt < paneAt,
+    'the selection dock must float over the scroll pane, not scroll with it',
+  )
+  assert.ok(assetLibSrc.includes('role="toolbar"'))
+  assert.ok(assetLibSrc.includes('data-testid="asset-result-summary"'))
+  assert.ok(assetLibSrc.includes('data-testid="asset-empty-state"'))
+  assert.ok(assetLibSrc.split('destructiveActionClass').length - 1 >= 4)
+
+  for (const name of [
+    'AssetInspectorSheet.tsx',
+    'RoomInspectorSheet.tsx',
+    'RoomNoteSheet.tsx',
+    'SettingsSheet.tsx',
+  ]) {
+    const src = read(name)
+    assert.ok(src.includes('sheetContentClass'), `${name} should use the shared sheet frame`)
+    assert.ok(src.includes('sheetFooterClass'), `${name} should keep its actions in a fixed footer`)
+    assert.equal(
+      src.includes('ScrollArea'),
+      false,
+      `${name} should scroll natively inside the frame`,
+    )
+  }
+
+  const monitorSrc = read('MonitorPanel.tsx')
+  assert.ok(monitorSrc.includes('describeRoomStatus'))
+  assert.ok(monitorSrc.includes('<StatusDot tone={status.tone} pulse={status.pulse} />'))
+  assert.ok(monitorSrc.includes('data-testid="monitor-empty-state"'))
+  assert.ok(monitorSrc.includes('destructiveActionClass'))
+
+  const cssSrc = fs.readFileSync(path.join(repoRoot, 'src/index.css'), 'utf8')
+  assert.ok(cssSrc.includes('@utility scrollbar-quiet'))
+})
+
 test('Eagle-inspired asset library date formatting, resolution labels, grid sizing, and column sort helpers behave cleanly', () => {
   const sameYearNow = new Date(2026, 11, 20, 12, 0, 0)
   const sameYearTs = new Date(2026, 4, 8, 9, 5, 12).getTime() / 1000

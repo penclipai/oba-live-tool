@@ -81,21 +81,23 @@ import { useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
+import { AssetPoster } from './AssetPoster'
 import { DirectoryRail } from './DirectoryRail'
 import {
   ASSET_DATE_RANGE_OPTIONS,
   ASSET_GRID_SIZE_DEFAULT,
   ASSET_GRID_SIZE_MAX,
   ASSET_GRID_SIZE_MIN,
+  ASSET_GRID_SIZE_STEP,
   ASSET_SORT_OPTIONS,
   type AssetSortableColumn,
-  assetGridTier,
   buildAssetBreadcrumbs,
   clampAssetGridSize,
   formatAssetDate,
   formatAssetDateFull,
   formatAssetGridSizeLabel,
   formatAssetSubtitle,
+  formatAssetSubtitleShort,
   formatBytes,
   formatDurationSec,
   formatResolutionLabel,
@@ -131,6 +133,8 @@ type PromptModalState =
   | { kind: 'rename_asset'; asset: MediaAsset }
   | null
 
+const ASSET_AUDIO_CONTAINERS = ['mp3', 'm4a']
+
 interface AssetActionEntry {
   key: string
   label: string
@@ -156,7 +160,7 @@ function buildAssetActions(
   },
 ): AssetActionEntry[] {
   const isBusy = asset.status === 'writing' || asset.status === 'processing'
-  const isAudio = ['mp3', 'm4a'].includes(asset.container.toLowerCase())
+  const isAudio = ASSET_AUDIO_CONTAINERS.includes(asset.container.toLowerCase())
   return [
     {
       key: 'inspect',
@@ -261,7 +265,7 @@ export function AssetLibrary({
   const shiftSelectRef = useRef(false)
   const libraryRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
-  const gridRef = useRef<HTMLDivElement>(null)
+  const gridRef = useRef<HTMLUListElement>(null)
 
   const [promptModal, setPromptModal] = useState<PromptModalState>(null)
   const [promptBusy, setPromptBusy] = useState(false)
@@ -309,8 +313,6 @@ export function AssetLibrary({
       lastSelectedIdRef.current = null
     }
   }, [assets])
-
-  const gridTier = assetGridTier(assetGridSize)
 
   const moveAssetIdsToDir = useCallback(
     async (ids: string[], targetDir: string) => {
@@ -431,12 +433,12 @@ export function AssetLibrary({
       if ((e.ctrlKey || e.metaKey) && viewMode === 'grid') {
         if (e.key === '=' || e.key === '+') {
           e.preventDefault()
-          setAssetGridSize(clampAssetGridSize(assetGridSize + 35))
+          setAssetGridSize(clampAssetGridSize(assetGridSize + ASSET_GRID_SIZE_STEP))
           return
         }
         if (e.key === '-') {
           e.preventDefault()
-          setAssetGridSize(clampAssetGridSize(assetGridSize - 35))
+          setAssetGridSize(clampAssetGridSize(assetGridSize - ASSET_GRID_SIZE_STEP))
           return
         }
         if (e.key === '0') {
@@ -562,6 +564,7 @@ export function AssetLibrary({
   )
   const allSelectedStarred = selectedAssets.length > 0 && selectedAssets.every(item => item.starred)
   const allVisibleSelected = assets.length > 0 && assets.every(item => selectedSet.has(item.id))
+  const sortedBySize = (filter.sort ?? '').startsWith('size_')
 
   const hasActiveFilter = Boolean(
     filter.q ||
@@ -1209,7 +1212,7 @@ export function AssetLibrary({
       />
 
       <div
-        className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain"
+        className="-m-1 min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-1"
         data-testid="asset-results-pane"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1650,7 +1653,9 @@ export function AssetLibrary({
                         type="button"
                         aria-label="缩小网格封面"
                         disabled={assetGridSize <= ASSET_GRID_SIZE_MIN}
-                        onClick={() => setAssetGridSize(clampAssetGridSize(assetGridSize - 35))}
+                        onClick={() =>
+                          setAssetGridSize(clampAssetGridSize(assetGridSize - ASSET_GRID_SIZE_STEP))
+                        }
                         className="inline-flex h-6 w-5 items-center justify-center rounded-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
                       >
                         <ZoomOut className="h-3.5 w-3.5" />
@@ -1659,7 +1664,7 @@ export function AssetLibrary({
                         type="range"
                         min={ASSET_GRID_SIZE_MIN}
                         max={ASSET_GRID_SIZE_MAX}
-                        step={10}
+                        step={4}
                         value={assetGridSize}
                         aria-label="调整网格封面大小"
                         data-testid="asset-grid-size-slider"
@@ -1670,7 +1675,9 @@ export function AssetLibrary({
                         type="button"
                         aria-label="放大网格封面"
                         disabled={assetGridSize >= ASSET_GRID_SIZE_MAX}
-                        onClick={() => setAssetGridSize(clampAssetGridSize(assetGridSize + 35))}
+                        onClick={() =>
+                          setAssetGridSize(clampAssetGridSize(assetGridSize + ASSET_GRID_SIZE_STEP))
+                        }
                         className="inline-flex h-6 w-5 items-center justify-center rounded-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
                       >
                         <ZoomIn className="h-3.5 w-3.5" />
@@ -1678,8 +1685,8 @@ export function AssetLibrary({
                     </div>
                   </TooltipTrigger>
                   <TooltipContent>
-                    封面尺寸：{formatAssetGridSizeLabel(assetGridSize)} ({assetGridSize}px · Ctrl
-                    +/-/0)
+                    封面尺寸：{formatAssetGridSizeLabel(assetGridSize)} (宽 {assetGridSize}px 起 ·
+                    Ctrl +/-/0)
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
@@ -1894,11 +1901,13 @@ export function AssetLibrary({
           </Card>
         ) : viewMode === 'grid' ? (
           <TooltipProvider delayDuration={300}>
-            <div
+            <ul
               ref={gridRef}
-              className="grid gap-3"
+              aria-label="素材网格"
+              className="grid gap-x-3 gap-y-4"
               style={{
-                gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${assetGridSize}px), 1fr))`,
+                // Never fewer than two columns, so a narrow pane cannot stretch one poster past the viewport.
+                gridTemplateColumns: `repeat(auto-fill, minmax(min(calc(50% - 0.375rem), ${assetGridSize}px), 1fr))`,
               }}
               data-testid="asset-grid"
             >
@@ -1910,40 +1919,43 @@ export function AssetLibrary({
                 const canDrag =
                   asset.file_exists && asset.status !== 'writing' && asset.status !== 'processing'
                 const resLabel = formatResolutionLabel(asset.width, asset.height)
+                const displayTitle = asset.title || asset.anchor_name || asset.file_name
+                const shortSubtitle = formatAssetSubtitleShort(asset)
+                const subtitle =
+                  asset.anchor_name?.trim() === asset.title?.trim()
+                    ? shortSubtitle
+                    : formatAssetSubtitle(asset)
                 return (
                   <ContextMenu key={asset.id}>
                     <ContextMenuTrigger asChild>
-                      <Card
+                      <li
                         data-testid={`asset-card-${asset.id}`}
                         data-asset-focus-id={asset.id}
                         draggable={canDrag}
                         onDragStart={e => handleCardDragStart(e, asset)}
                         onDragEnd={handleCardDragEnd}
                         tabIndex={-1}
-                        className={cn(
-                          'group overflow-hidden transition-[border-color,box-shadow] duration-150 hover:border-primary/40 hover:shadow-sm motion-reduce:transition-none',
-                          checked && 'border-primary ring-1 ring-primary/30',
-                          !checked &&
-                            'focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/70',
-                        )}
+                        className="group @container min-w-0 outline-none"
                       >
-                        <div className="relative aspect-video overflow-hidden border-b border-border/60 bg-muted">
-                          {thumbSrc ? (
-                            <img
-                              src={thumbSrc}
-                              alt={asset.title || asset.anchor_name}
-                              loading="lazy"
-                              decoding="async"
-                              className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.02] motion-reduce:transition-none motion-reduce:group-hover:scale-100"
-                            />
-                          ) : (
-                            <div className="flex h-full w-full items-center justify-center text-muted-foreground">
-                              <Film className="h-8 w-8 opacity-40" />
-                            </div>
+                        <div
+                          data-asset-poster=""
+                          className={cn(
+                            'relative aspect-[9/16] overflow-hidden rounded-lg bg-muted ring-1 ring-foreground/10 transition-shadow duration-150 motion-reduce:transition-none',
+                            checked
+                              ? 'ring-2 ring-primary ring-offset-2 ring-offset-background'
+                              : 'group-hover:ring-foreground/25 group-focus-within:ring-2 group-focus-within:ring-ring/70',
                           )}
+                        >
+                          <AssetPoster
+                            src={thumbSrc}
+                            alt={asset.title || asset.anchor_name}
+                            width={asset.width}
+                            height={asset.height}
+                            audio={ASSET_AUDIO_CONTAINERS.includes(asset.container.toLowerCase())}
+                          />
 
                           <div
-                            className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-zinc-950/60 to-transparent"
+                            className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-zinc-950/75 to-transparent"
                             aria-hidden="true"
                           />
 
@@ -1952,106 +1964,47 @@ export function AssetLibrary({
                             aria-label={`打开预览 ${asset.title || asset.anchor_name}`}
                             data-asset-preview=""
                             onClick={() => onSelectAsset(asset)}
-                            className="absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-all duration-150 group-hover:bg-black/30 group-hover:opacity-100 focus-visible:bg-black/35 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary motion-reduce:transition-none"
+                            className="absolute inset-0 flex items-center justify-center rounded-lg bg-black/0 opacity-0 transition-all duration-150 group-hover:bg-black/25 group-hover:opacity-100 focus-visible:bg-black/30 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white motion-reduce:transition-none"
                           >
-                            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-background/90 text-foreground shadow transition-transform duration-150 group-hover:scale-105 motion-reduce:transition-none">
+                            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-background/90 text-foreground shadow transition-transform duration-150 group-hover:scale-105 motion-reduce:transition-none">
                               <Play className="h-4 w-4 translate-x-px fill-current" />
                             </span>
                           </button>
 
-                          <div className="absolute top-2 left-2 flex items-center gap-1.5">
-                            <div
-                              className={cn(
-                                'rounded bg-background/90 p-1 shadow-xs transition-opacity',
-                                checked || selectedIds.length > 0
-                                  ? 'opacity-100'
-                                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
-                              )}
-                            >
-                              <Checkbox
-                                checked={checked}
-                                aria-label={`选择 ${asset.title || asset.anchor_name}`}
-                                onClick={e => {
-                                  shiftSelectRef.current = e.shiftKey
-                                }}
-                                onCheckedChange={val => toggleSelect(asset.id, Boolean(val))}
-                              />
-                            </div>
-                            {asset.status === 'writing' && (
-                              <Badge className="h-5 gap-1 bg-emerald-600 px-1.5 text-xs text-white">
-                                <span className="h-1.5 w-1.5 rounded-full bg-white" />
-                                录制中
-                              </Badge>
+                          <div
+                            className={cn(
+                              'absolute top-2 left-2 flex transition-opacity',
+                              checked || selectedIds.length > 0
+                                ? 'opacity-100'
+                                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100',
                             )}
-                            {!asset.file_exists && asset.status !== 'writing' && (
-                              <Badge className="h-5 gap-1 bg-amber-600 px-1.5 text-xs text-white">
-                                <AlertTriangle className="h-3 w-3" />
-                                文件丢失
-                              </Badge>
-                            )}
-                            {asset.file_exists && asset.status === 'corrupted' && (
-                              <Badge variant="destructive" className="h-5 px-1.5 text-xs">
-                                文件异常
-                              </Badge>
-                            )}
+                          >
+                            <Checkbox
+                              checked={checked}
+                              aria-label={`选择 ${asset.title || asset.anchor_name}`}
+                              className="h-[18px] w-[18px] rounded-[5px] border-white/90 bg-zinc-950/40 text-white focus-visible:ring-2 focus-visible:ring-white data-[state=checked]:border-white"
+                              onClick={e => {
+                                shiftSelectRef.current = e.shiftKey
+                              }}
+                              onCheckedChange={val => toggleSelect(asset.id, Boolean(val))}
+                            />
                           </div>
 
-                          <div className="absolute top-2 right-2 flex items-center gap-1">
-                            <Badge
-                              variant="secondary"
-                              className="h-5 rounded-sm bg-zinc-950/80 px-1.5 font-mono text-xs text-zinc-50 ring-1 ring-white/10"
-                            >
-                              {asset.container.toUpperCase()}
-                              {asset.codec ? ` · ${asset.codec.toUpperCase()}` : ''}
-                              {gridTier === 'large' && resLabel ? ` · ${resLabel}` : ''}
-                            </Badge>
-                          </div>
-
-                          <div className="absolute right-2 bottom-2 rounded-sm bg-zinc-950/80 px-1.5 py-0.5 font-mono text-xs tabular-nums text-zinc-50 ring-1 ring-white/10">
-                            {formatDurationSec(asset.duration_sec)}
-                          </div>
-
-                          {asset.status === 'processing' && (
-                            <div className="absolute inset-x-0 bottom-0 bg-black/80 px-2.5 py-1.5 text-white">
-                              <div className="mb-1 flex items-center justify-between text-xs">
-                                <span>无损转 MP4 中...</span>
-                                <span className="font-mono">{asset.post_progress}%</span>
-                              </div>
-                              <Progress value={asset.post_progress} className="h-1" />
-                            </div>
-                          )}
-                        </div>
-
-                        <div
-                          className={cn(
-                            gridTier === 'compact' ? 'space-y-1 p-2' : 'space-y-1.5 p-3',
-                          )}
-                        >
-                          <div className="flex items-center justify-between gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => onSelectAsset(asset)}
-                              className="min-w-0 flex-1 truncate rounded-sm text-left text-sm font-medium hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            >
-                              {asset.title || asset.anchor_name || asset.file_name}
-                            </button>
-
+                          <div className="absolute top-1.5 right-1.5 flex items-center gap-0.5">
                             <button
                               type="button"
                               aria-label={asset.starred ? '取消标星' : '标星'}
+                              aria-pressed={asset.starred}
                               onClick={() => void toggleQuickStar(asset)}
                               className={cn(
-                                'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-zinc-950/55 transition-[opacity,background-color] hover:bg-zinc-950/80 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white',
                                 asset.starred
-                                  ? 'text-amber-500'
-                                  : 'text-muted-foreground opacity-65 hover:opacity-100 hover:text-amber-500',
+                                  ? 'text-amber-400'
+                                  : 'text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100',
                               )}
                             >
                               <Star
-                                className={cn(
-                                  'h-4 w-4',
-                                  asset.starred && 'fill-amber-400 text-amber-500',
-                                )}
+                                className={cn('h-3.5 w-3.5', asset.starred && 'fill-current')}
                               />
                             </button>
 
@@ -2064,7 +2017,7 @@ export function AssetLibrary({
                                   type="button"
                                   aria-label={`更多操作 ${asset.title || asset.anchor_name}`}
                                   data-testid={`asset-card-menu-${asset.id}`}
-                                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-65 transition-colors hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-muted data-[state=open]:opacity-100"
+                                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-zinc-950/55 text-white opacity-0 transition-[opacity,background-color] hover:bg-zinc-950/80 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white data-[state=open]:bg-zinc-950/80 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
                                 >
                                   <MoreHorizontal className="h-4 w-4" />
                                 </button>
@@ -2073,17 +2026,84 @@ export function AssetLibrary({
                             </Popover>
                           </div>
 
-                          {gridTier !== 'compact' && (
-                            <div className="truncate text-xs text-muted-foreground">
-                              {formatAssetSubtitle(asset)}
+                          {asset.status === 'processing' ? (
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/80 px-2 py-1.5 text-white">
+                              <div className="mb-1 flex items-center justify-between gap-1.5 text-xs">
+                                <span className="truncate">无损转 MP4 中...</span>
+                                <span className="shrink-0 font-mono tabular-nums">
+                                  {asset.post_progress}%
+                                </span>
+                              </div>
+                              <Progress value={asset.post_progress} className="h-1" />
+                            </div>
+                          ) : (
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col items-start gap-1 px-2 pb-1.5">
+                              {asset.status === 'writing' && (
+                                <Badge className="h-5 gap-1 bg-emerald-600 px-1.5 text-xs text-white">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                  录制中
+                                </Badge>
+                              )}
+                              {!asset.file_exists && asset.status !== 'writing' && (
+                                <Badge className="h-5 gap-1 bg-amber-600 px-1.5 text-xs text-white">
+                                  <AlertTriangle className="h-3 w-3" />
+                                  文件丢失
+                                </Badge>
+                              )}
+                              {asset.file_exists && asset.status === 'corrupted' && (
+                                <Badge variant="destructive" className="h-5 px-1.5 text-xs">
+                                  文件异常
+                                </Badge>
+                              )}
+                              <div className="flex w-full items-end justify-between gap-1.5 font-mono text-xs leading-4 text-white">
+                                <span className="truncate text-white/80">
+                                  {asset.container.toUpperCase()}
+                                  {asset.codec && (
+                                    <span className="hidden @[160px]:inline">
+                                      {` · ${asset.codec.toUpperCase()}`}
+                                    </span>
+                                  )}
+                                  {resLabel && (
+                                    <span className="hidden @[216px]:inline">{` · ${resLabel}`}</span>
+                                  )}
+                                </span>
+                                <span className="shrink-0 tabular-nums">
+                                  {formatDurationSec(asset.duration_sec)}
+                                </span>
+                              </div>
                             </div>
                           )}
+                        </div>
 
-                          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <div className="min-w-0 space-y-0.5 px-0.5 pt-2">
+                          <button
+                            type="button"
+                            title={displayTitle}
+                            onClick={() => onSelectAsset(asset)}
+                            className="block w-full rounded-sm text-left text-xs leading-4 font-medium hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring @[168px]:text-sm @[168px]:leading-5"
+                          >
+                            <span className="line-clamp-2 wrap-anywhere">{displayTitle}</span>
+                          </button>
+
+                          <div className="hidden truncate text-xs leading-4 text-muted-foreground @[104px]:block">
+                            {shortSubtitle === subtitle ? (
+                              subtitle
+                            ) : (
+                              <>
+                                <span className="@[152px]:hidden">{shortSubtitle}</span>
+                                <span className="hidden @[152px]:inline">{subtitle}</span>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 text-xs leading-4 text-muted-foreground">
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <span
-                                  className="truncate font-mono tabular-nums"
+                                  className={cn(
+                                    'truncate font-mono tabular-nums',
+                                    sortedBySize && 'hidden @[152px]:inline',
+                                  )}
                                   data-testid={`asset-card-date-${asset.id}`}
                                 >
                                   {formatAssetDate(asset)}
@@ -2091,17 +2111,23 @@ export function AssetLibrary({
                               </TooltipTrigger>
                               <TooltipContent>{formatAssetDateFull(asset)}</TooltipContent>
                             </Tooltip>
-                            <span className="shrink-0 font-mono tabular-nums">
+                            <span
+                              className={cn(
+                                'shrink-0 font-mono tabular-nums',
+                                !sortedBySize && 'hidden @[152px]:inline',
+                              )}
+                            >
                               {formatBytes(asset.size_bytes)}
                             </span>
                           </div>
 
-                          {gridTier !== 'compact' && asset.tags.length > 0 && (
-                            <div className="flex flex-wrap gap-1 pt-0.5">
+                          {asset.tags.length > 0 && (
+                            <div className="hidden h-5 flex-wrap gap-1 overflow-hidden @[104px]:flex">
                               {asset.tags.slice(0, 3).map(tag => (
                                 <button
                                   key={tag}
                                   type="button"
+                                  className="max-w-full min-w-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                                   onClick={() =>
                                     onFilterChange({
                                       ...filter,
@@ -2111,22 +2137,22 @@ export function AssetLibrary({
                                 >
                                   <Badge
                                     variant={filter.tag === tag ? 'default' : 'outline'}
-                                    className="h-5 cursor-pointer px-1.5 text-xs"
+                                    className="h-5 max-w-full cursor-pointer px-1.5 text-xs"
                                   >
-                                    {tag}
+                                    <span className="truncate">{tag}</span>
                                   </Badge>
                                 </button>
                               ))}
                             </div>
                           )}
                         </div>
-                      </Card>
+                      </li>
                     </ContextMenuTrigger>
                     {renderContextItems(asset)}
                   </ContextMenu>
                 )
               })}
-            </div>
+            </ul>
           </TooltipProvider>
         ) : (
           <TooltipProvider delayDuration={300}>
@@ -2203,7 +2229,7 @@ export function AssetLibrary({
                                   type="button"
                                   onClick={() => onSelectAsset(asset)}
                                   aria-label={`预览 ${asset.title || asset.anchor_name}`}
-                                  className="hidden h-8 w-14 shrink-0 overflow-hidden rounded border border-border/60 bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring @2xl:flex @2xl:items-center @2xl:justify-center"
+                                  className="hidden h-9 w-[27px] shrink-0 overflow-hidden rounded border border-border/60 bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring @2xl:flex @2xl:items-center @2xl:justify-center"
                                 >
                                   {thumbSrc ? (
                                     <img

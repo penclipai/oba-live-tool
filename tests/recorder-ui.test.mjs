@@ -5,7 +5,11 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import {
+  ASSET_GRID_SIZE_DEFAULT,
+  ASSET_GRID_SIZE_MAX,
+  ASSET_GRID_SIZE_MIN,
   assetGridTier,
+  assetPosterFit,
   buildAssetBreadcrumbs,
   buildFolderPickerNodes,
   clampAssetGridSize,
@@ -14,7 +18,9 @@ import {
   deriveRoomMode,
   formatAssetDate,
   formatAssetDateFull,
+  formatAssetGridSizeLabel,
   formatAssetSubtitle,
+  formatAssetSubtitleShort,
   formatBitrate,
   formatBytes,
   formatDurationSec,
@@ -117,7 +123,11 @@ function loadRecorderStore(invoke, storageMap = new Map()) {
     if (!raw) return baseState
     try {
       const parsed = JSON.parse(raw)
-      return { ...baseState, ...(parsed?.state ?? {}) }
+      const stored =
+        options.migrate && parsed?.version !== options.version
+          ? options.migrate(parsed?.state, parsed?.version)
+          : parsed?.state
+      return { ...baseState, ...(stored ?? {}) }
     } catch {
       return baseState
     }
@@ -464,8 +474,10 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   s1.setAddRoomQuality('BD')
   s1.setAssetViewMode('table')
   s1.setAssetGridSize(999)
-  assert.equal(firstStore.getState().assetGridSize, 400)
-  s1.setAssetGridSize(215)
+  assert.equal(firstStore.getState().assetGridSize, 200)
+  s1.setAssetGridSize(10)
+  assert.equal(firstStore.getState().assetGridSize, 88)
+  s1.setAssetGridSize(136)
   s1.toggleDirectoryCollapsed('default')
   s1.setPlaybackRate(1.5)
   s1.setLogExpanded(true)
@@ -490,7 +502,7 @@ test('recorder UI selections persist cleanly across store reloads and self-heal 
   assert.equal(s2.monitorSearchQuery, '')
   assert.equal(s2.addRoomQuality, 'BD')
   assert.equal(s2.assetViewMode, 'table')
-  assert.equal(s2.assetGridSize, 215)
+  assert.equal(s2.assetGridSize, 136)
   assert.equal(s2.collapsedDirs.default, true)
   assert.equal(s2.playbackRate, 1.5)
   assert.equal(s2.logExpanded, false)
@@ -796,6 +808,82 @@ test('formatAssetSubtitle deduplicates redundant platform prefix on direct strea
   )
 })
 
+test('asset grid posters fill with portrait frames and show other ratios whole', () => {
+  assert.equal(assetPosterFit(720, 1280), 'cover')
+  assert.equal(assetPosterFit(1080, 1920), 'cover')
+  assert.equal(assetPosterFit(720, 1560), 'cover')
+  assert.equal(assetPosterFit(480, 720), 'cover')
+  assert.equal(assetPosterFit(720, 960), 'contain')
+  assert.equal(assetPosterFit(720, 720), 'contain')
+  assert.equal(assetPosterFit(1280, 720), 'contain')
+  assert.equal(assetPosterFit(720, 2560), 'contain')
+  assert.equal(assetPosterFit(0, 0), 'cover')
+  assert.equal(assetPosterFit(Number.NaN, 1280), 'cover')
+
+  const assetLibSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/AssetLibrary.tsx'),
+    'utf8',
+  )
+  const posterSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/AssetPoster.tsx'),
+    'utf8',
+  )
+  assert.ok(assetLibSrc.includes('<AssetPoster'))
+  assert.ok(assetLibSrc.includes('aspect-[9/16]'))
+  assert.equal(assetLibSrc.includes('aspect-video'), false)
+  assert.ok(assetLibSrc.includes('data-testid="asset-grid"'))
+  assert.ok(assetLibSrc.includes('[@media(hover:none)]:opacity-100'))
+  assert.ok(posterSrc.includes('assetPosterFit('))
+  assert.ok(posterSrc.includes('object-contain') && posterSrc.includes('object-cover'))
+  assert.ok(posterSrc.includes('loading="lazy"'))
+})
+
+test('formatAssetSubtitleShort keeps narrow grid captions to one word without repeating the title', () => {
+  assert.equal(
+    formatAssetSubtitleShort({
+      platform: '抖音直播',
+      anchor_name: '一号主播',
+      source: 'recorded',
+      title: '一号主播_2026-12-01_20-00-00',
+    }),
+    '一号主播',
+  )
+  assert.equal(
+    formatAssetSubtitleShort({
+      platform: '',
+      anchor_name: '口红试色高光 01',
+      source: 'imported',
+      title: '口红试色高光 01',
+    }),
+    '本地导入',
+  )
+  assert.equal(
+    formatAssetSubtitleShort({ platform: '', anchor_name: '', source: 'recorded', title: '' }),
+    '直播',
+  )
+})
+
+test('persisted 16:9 card widths migrate to the equivalent 9:16 poster width', () => {
+  const invoke = async () => ({ ok: true })
+  const load = (state, version) => {
+    const storageMap = new Map([['recorder-ui-storage', JSON.stringify({ state, version })]])
+    return loadRecorderStore(invoke, storageMap).useRecorderStore.getState()
+  }
+
+  const migrated = load({ assetGridSize: 230, assetViewMode: 'table', playbackRate: 1.5 }, 1)
+  assert.equal(migrated.assetGridSize, ASSET_GRID_SIZE_DEFAULT)
+  assert.equal(migrated.assetViewMode, 'table')
+  assert.equal(migrated.playbackRate, 1.5)
+  assert.equal(load({ assetGridSize: 160 }, 1).assetGridSize, ASSET_GRID_SIZE_MIN)
+  assert.equal(load({ assetGridSize: 400 }, 1).assetGridSize, 181)
+  assert.equal(load({ assetViewMode: 'table' }, 1).assetGridSize, ASSET_GRID_SIZE_DEFAULT)
+  assert.equal(load({ assetGridSize: 136 }, 2).assetGridSize, 136)
+
+  const unknown = load({ assetGridSize: 230, assetViewMode: 'table' }, 0)
+  assert.equal(unknown.assetGridSize, ASSET_GRID_SIZE_DEFAULT)
+  assert.equal(unknown.assetViewMode, 'grid')
+})
+
 test('Recorder UI polish enforces 12px typography floor, compact bottom-left toast, sticky notify footer, 24h quiet hours, and contrast guards', () => {
   const recorderDir = path.join(repoRoot, 'src/pages/Recorder')
   const tsxFiles = fs.readdirSync(recorderDir).filter(name => name.endsWith('.tsx'))
@@ -905,11 +993,21 @@ test('Eagle-inspired asset library date formatting, resolution labels, grid sizi
   assert.equal(formatResolutionLabel(320, 180), '320×180')
   assert.equal(formatResolutionLabel(0, 0), '')
 
-  assert.equal(clampAssetGridSize(50), 160)
-  assert.equal(clampAssetGridSize(600), 400)
-  assert.equal(assetGridTier(170), 'compact')
-  assert.equal(assetGridTier(260), 'normal')
-  assert.equal(assetGridTier(350), 'large')
+  assert.equal(clampAssetGridSize(50), ASSET_GRID_SIZE_MIN)
+  assert.equal(clampAssetGridSize(600), ASSET_GRID_SIZE_MAX)
+  assert.equal(clampAssetGridSize(Number.NaN), ASSET_GRID_SIZE_DEFAULT)
+  assert.equal(clampAssetGridSize(131.6), 132)
+  assert.equal(assetGridTier(88), 'compact')
+  assert.equal(assetGridTier(ASSET_GRID_SIZE_DEFAULT), 'normal')
+  assert.equal(assetGridTier(184), 'large')
+  assert.deepEqual([88, 96, ASSET_GRID_SIZE_DEFAULT, 152, 168, 200].map(formatAssetGridSizeLabel), [
+    '极简',
+    '小',
+    '标准',
+    '标准',
+    '大',
+    '大',
+  ])
 
   assert.equal(toggleAssetColumnSort('created_desc', 'created'), 'created_asc')
   assert.equal(toggleAssetColumnSort('created_asc', 'created'), 'created_desc')

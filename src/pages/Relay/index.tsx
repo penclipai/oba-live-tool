@@ -1360,7 +1360,7 @@ export default function Relay() {
 
       {isUnsupported && (
         <div className="rounded-md border border-destructive/30 px-3 py-2 text-sm text-destructive">
-          转播功能当前仅支持 Windows。macOS 版本暂不托管 video-box 后台服务。
+          当前系统暂不支持转播功能。
         </div>
       )}
 

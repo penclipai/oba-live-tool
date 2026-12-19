@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
 
 jobs:
   release:
@@ -12,7 +12,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [windows-latest, macos-latest] 
+        os: [windows-latest, macos-latest]
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -25,10 +25,10 @@ jobs:
           node-version: lts/*
 
       - name: Setup Python for relay runtime
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' || runner.os == 'macOS'
         uses: actions/setup-python@v5
         with:
-          python-version: '3.14.3'
+          python-version: "3.14.3"
 
       - name: install pnpm
         uses: pnpm/action-setup@v4
@@ -45,17 +45,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: build macOS application
-        run: pnpm build:app && pnpm exec electron-builder --publish never
+        run: pnpm build
         if: runner.os == 'macOS'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # 提取 changelog 里当前版本的内容，并保存到 output 中
       # 多行内容需要使用 <<EOF 和 EOF 包裹
-      # https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/workflow-commands-for-github-actions#multiline-strings 
+      # https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/workflow-commands-for-github-actions#multiline-strings
       - name: Extract changelog
         id: changelog
-        run: | 
+        run: |
           echo "notes<<EOF" >> $GITHUB_OUTPUT
           node scripts/extract-changelog.js >> $GITHUB_OUTPUT  
           echo "EOF" >> $GITHUB_OUTPUT

@@ -51,7 +51,7 @@ if getattr(sys, 'frozen', False):
 else:
     JS_SCRIPT_PATH = current_dir / 'javascript'
     node_execute_dir = current_file_path.parents[2] / 'vendor' / 'node'
-node_executable = node_execute_dir / 'node.exe'
+node_executable = node_execute_dir / ('node.exe' if sys.platform.startswith('win') else 'node')
 if not node_executable.is_file():
     raise RuntimeError(f'Bundled Node runtime is missing: {node_executable}')
 os.environ['PATH'] = str(node_execute_dir) + os.pathsep + os.environ.get('PATH', '')

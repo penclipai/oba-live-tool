@@ -544,7 +544,7 @@ export default function Recorder() {
 
       {isUnsupported ? (
         <Card className="p-6 text-sm text-muted-foreground">
-          {status?.error || '直播录制后台引擎当前仅支持 Windows。'}
+          {status?.error || '当前系统暂不支持直播录制后台引擎。'}
         </Card>
       ) : (
         <Tabs

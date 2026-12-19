@@ -1,11 +1,15 @@
 # OBA Video Relay build input
 
-This directory is the tracked, reproducible build input for the Windows relay
-runtime. `scripts/build-video-box.ps1` clones
+This directory is the tracked, reproducible build input for the relay
+runtime. On Windows, `scripts/build-video-box.ps1` clones
 `penclipai/DouyinLiveRecorder` at `add187f8d8c7ff7d231fcbee45cbb4f1ed247d3a`,
 applies `patch_upstream_logger.py`, verifies the fixed FFmpeg 8.1.1 and Node.js
-24.19.0 archives,
-and produces `build/video-box-runtime`.
+24.19.0 archives, and produces `build/video-box-runtime` with `video-box.exe`.
+On macOS and Linux, `scripts/build-video-box.mjs` performs the same clone, patch,
+and PyInstaller steps with platform-native FFmpeg and Node archives, and writes
+`video-box` without a Windows suffix. `pnpm build:relay` selects the matching
+script. Linux has no installer target; development startup still looks for
+`build/video-box-runtime/video-box`.
 
 The patch redirects the upstream Loguru files to `VIDEO_BOX_DATA_DIR`,
 which Electron supplies through `--data-dir`; application settings, locks, and

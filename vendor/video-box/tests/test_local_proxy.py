@@ -26,13 +26,17 @@ from local_proxy.server import (
     LocalProxyHandler,
     ProxySettings,
     ResolveResult,
+    acquire_instance_lock,
     build_bilibili_stream_info_from_play_data,
     choose_stream,
     enrich_douyin_stream_info,
+    executable_name,
+    ffmpeg_binary_name,
     find_ffmpeg,
     get_ffmpeg_command,
     get_platform_resolver,
     normalize_platform_stream_info,
+    release_instance_lock,
     resolve_platform_stream_async,
     rewrite_hls_playlist,
     save_settings,
@@ -40,6 +44,7 @@ from local_proxy.server import (
     should_close_transcode_response,
     start_ffmpeg_process,
     strip_flv_header,
+    vendored_ffmpeg_relpath,
 )
 
 
@@ -448,7 +453,7 @@ class ConfigTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            vendored = root / "vendor" / "ffmpeg" / "bin" / "ffmpeg.exe"
+            vendored = root / "vendor" / "ffmpeg" / "bin" / ffmpeg_binary_name()
             vendored.parent.mkdir(parents=True)
             vendored.write_bytes(b"test")
             server_module.PROJECT_ROOT = root
@@ -477,7 +482,7 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "冻结版缺少"):
                     find_ffmpeg()
 
-                bundled = server_module.BUNDLE_ROOT / server_module.VENDORED_FFMPEG
+                bundled = server_module.BUNDLE_ROOT / vendored_ffmpeg_relpath()
                 bundled.parent.mkdir(parents=True)
                 bundled.write_bytes(b"ffmpeg")
                 self.assertEqual(str(bundled), find_ffmpeg())
@@ -489,6 +494,7 @@ class ConfigTests(unittest.TestCase):
                 else:
                     server_module.sys.frozen = original_frozen
 
+    @unittest.skipUnless(hasattr(__import__("subprocess"), "STARTUPINFO"), "Windows STARTUPINFO is unavailable")
     def test_start_ffmpeg_process_hides_window_on_windows(self) -> None:
         original_platform = server_module.sys.platform
         original_popen = server_module.subprocess.Popen
@@ -516,6 +522,88 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(server_module.subprocess.DEVNULL, captured["stderr"])
         self.assertEqual(getattr(server_module.subprocess, "CREATE_NO_WINDOW", 0), captured["creationflags"])
         self.assertIsNotNone(captured["startupinfo"])
+
+    def test_executable_names_follow_the_host_platform(self) -> None:
+        original_platform = server_module.sys.platform
+        try:
+            server_module.sys.platform = "win32"
+            self.assertEqual("ffmpeg.exe", executable_name("ffmpeg"))
+            self.assertEqual("ffprobe.exe", executable_name("ffprobe"))
+            self.assertEqual("node.exe", executable_name("node"))
+            server_module.sys.platform = "darwin"
+            self.assertEqual("ffmpeg", executable_name("ffmpeg"))
+            self.assertEqual("ffprobe", executable_name("ffprobe"))
+            self.assertEqual("node", executable_name("node"))
+            server_module.sys.platform = "linux"
+            self.assertEqual("ffmpeg", ffmpeg_binary_name())
+            self.assertEqual(Path("vendor") / "ffmpeg" / "bin" / "ffmpeg", vendored_ffmpeg_relpath())
+        finally:
+            server_module.sys.platform = original_platform
+
+    def test_instance_lock_is_released_for_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            previous = (
+                server_module.PROJECT_ROOT,
+                server_module.CONFIG_DIR,
+                server_module.CONFIG_FILE,
+                server_module.INSTANCE_LOCK_FILE,
+                server_module.INSTANCE_INFO_FILE,
+            )
+            try:
+                release_instance_lock()
+                server_module.configure_data_dir(directory)
+                self.assertTrue(acquire_instance_lock(5000))
+                lock_dir = Path(str(server_module.INSTANCE_LOCK_FILE) + ".dir")
+                release_instance_lock()
+                self.assertFalse(lock_dir.exists())
+                self.assertTrue(acquire_instance_lock(5000))
+                blocked = __import__("subprocess").run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import sys; from pathlib import Path; "
+                            "import local_proxy.server as s; "
+                            f"s.configure_data_dir({directory!r}); "
+                            "print('held' if not s.acquire_instance_lock(5000) else 'free')"
+                        ),
+                    ],
+                    cwd=str(Path(__file__).resolve().parents[1]),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual("held", blocked.stdout.strip(), blocked.stderr)
+                release_instance_lock()
+                restarted = __import__("subprocess").run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import sys; "
+                            "import local_proxy.server as s; "
+                            f"s.configure_data_dir({directory!r}); "
+                            "ok = s.acquire_instance_lock(5000); "
+                            "s.release_instance_lock(); "
+                            "print('free' if ok else 'held')"
+                        ),
+                    ],
+                    cwd=str(Path(__file__).resolve().parents[1]),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual("free", restarted.stdout.strip(), restarted.stderr)
+                self.assertTrue(acquire_instance_lock(5000))
+            finally:
+                release_instance_lock()
+                (
+                    server_module.PROJECT_ROOT,
+                    server_module.CONFIG_DIR,
+                    server_module.CONFIG_FILE,
+                    server_module.INSTANCE_LOCK_FILE,
+                    server_module.INSTANCE_INFO_FILE,
+                ) = previous
 
     def test_ffmpeg_command_sends_browser_headers_before_input(self) -> None:
         original_find_ffmpeg = server_module.find_ffmpeg

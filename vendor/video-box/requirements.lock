@@ -13,15 +13,15 @@ hyperframe==6.1.0
 idna==3.18
 loguru==0.7.3
 packaging==26.2
-pefile==2024.8.26
+pefile==2024.8.26; sys_platform == "win32"
 pycryptodome==3.23.0
 PyExecJS==1.5.1
 pyinstaller==6.20.0
 pyinstaller-hooks-contrib==2026.5
-pywin32-ctypes==0.2.3
+pywin32-ctypes==0.2.3; sys_platform == "win32"
 requests==2.34.2
 setuptools==84.0.0
 six==1.17.0
 tqdm==4.67.3
 urllib3==2.7.0
-win32_setctime==1.2.0
+win32_setctime==1.2.0; sys_platform == "win32"

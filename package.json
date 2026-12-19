@@ -16,7 +16,7 @@
     "dev": "vite",
     "build:relay": "node ./scripts/build-relay.mjs",
     "build:app": "tsc && vite build",
-    "build": "pnpm build:relay && pnpm build:app && electron-builder --publish never",
+    "build": "pnpm build:relay && pnpm build:app && node ./scripts/package-app.mjs",
     "preview": "vite preview",
     "test": "node --import tsx --test tests/*.test.mjs",
     "prepare": "husky",

@@ -192,6 +192,33 @@ function chmodIfNeeded(filePath) {
   fs.chmodSync(filePath, 0o755)
 }
 
+export function copyRuntimeTree(source, destination) {
+  fs.cpSync(source, destination, { recursive: true, verbatimSymlinks: true })
+}
+
+function assertRuntimeSymlinksStayInside(runtimeDir) {
+  const root = path.resolve(runtimeDir)
+  const stack = [root]
+  while (stack.length) {
+    const current = stack.pop()
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name)
+      if (entry.isSymbolicLink()) {
+        const target = fs.readlinkSync(full)
+        if (path.isAbsolute(target)) {
+          fail(`Runtime symlink must stay relative: ${full} -> ${target}`)
+        }
+        const resolved = path.resolve(path.dirname(full), target)
+        if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+          fail(`Runtime symlink escapes the runtime directory: ${full} -> ${target}`)
+        }
+      } else if (entry.isDirectory()) {
+        stack.push(full)
+      }
+    }
+  }
+}
+
 function extractArchive(archivePath, destination) {
   fs.mkdirSync(destination, { recursive: true })
   if (archivePath.endsWith('.zip')) {
@@ -250,7 +277,7 @@ async function buildUnixRuntime({ clean = false } = {}) {
   }
 
   removeBuildDirectory(workRoot)
-  fs.cpSync(sourceRoot, workRoot, { recursive: true })
+  copyRuntimeTree(sourceRoot, workRoot)
   removeBuildDirectory(path.join(workRoot, '__pycache__'))
 
   run('git', [
@@ -357,9 +384,11 @@ async function buildUnixRuntime({ clean = false } = {}) {
   }
   chmodIfNeeded(path.join(builtRuntime, 'video-box'))
   removeBuildDirectory(runtimeRoot)
-  fs.cpSync(builtRuntime, runtimeRoot, { recursive: true })
+  copyRuntimeTree(builtRuntime, runtimeRoot)
   copyRuntimeNotices(target.ffmpeg.notice, target.node.url, target.node.sha256)
+  fs.writeFileSync(path.join(runtimeRoot, 'RUNTIME_ARCH'), `${target.arch}\n`)
   chmodIfNeeded(path.join(runtimeRoot, 'video-box'))
+  assertRuntimeSymlinksStayInside(runtimeRoot)
 
   const verificationDataDir = path.join(buildRoot, 'video-box-verification')
   removeBuildDirectory(verificationDataDir)

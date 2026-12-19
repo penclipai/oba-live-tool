@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { unixRuntimeTarget } from '../scripts/build-video-box.mjs'
+import { copyRuntimeTree, unixRuntimeTarget } from '../scripts/build-video-box.mjs'
 
 test('unix runtime archives use platform-native FFmpeg, ffprobe, and Node names', () => {
   const linux = unixRuntimeTarget('linux', 'x64')
@@ -29,4 +32,18 @@ test('unix runtime archives use platform-native FFmpeg, ffprobe, and Node names'
 test('unix runtime builder rejects Windows and unknown architectures', () => {
   assert.throws(() => unixRuntimeTarget('win32', 'x64'), /darwin and linux/)
   assert.throws(() => unixRuntimeTarget('linux', 'ia32'), /architecture/)
+})
+
+test('runtime copies keep relative symlink targets after the source tree is removed', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'video-box-copy-'))
+  const source = path.join(root, 'src')
+  const destination = path.join(root, 'dst')
+  fs.mkdirSync(source)
+  fs.writeFileSync(path.join(source, 'libpython.so'), 'lib')
+  fs.symlinkSync('libpython.so', path.join(source, 'libpython.so.1'))
+  copyRuntimeTree(source, destination)
+  assert.equal(fs.readlinkSync(path.join(destination, 'libpython.so.1')), 'libpython.so')
+  fs.rmSync(source, { recursive: true, force: true })
+  assert.equal(fs.readFileSync(path.join(destination, 'libpython.so.1'), 'utf8'), 'lib')
+  fs.rmSync(root, { recursive: true, force: true })
 })

@@ -71,17 +71,20 @@ export function setupRecorderIpcHandlers() {
     return videoRecorderService.remuxAsset(payload)
   })
 
-  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.deleteAsset, (_, id, trashFile) => {
-    return videoRecorderService.deleteAsset(id, trashFile)
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.deleteAsset, (_, id, trashFile, permanent) => {
+    return videoRecorderService.deleteAsset(id, trashFile, permanent)
   })
 
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.retryDeleteCommit, (_, payload) => {
     return videoRecorderService.retryDeleteCommit(payload)
   })
 
-  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.batchDeleteAssets, (_, ids, trashFile) => {
-    return videoRecorderService.batchDeleteAssets(ids, trashFile)
-  })
+  typedIpcMainHandle(
+    IPC_CHANNELS.tasks.recorder.batchDeleteAssets,
+    (_, ids, trashFile, permanent) => {
+      return videoRecorderService.batchDeleteAssets(ids, trashFile, permanent)
+    },
+  )
 
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.renameAsset, (_, payload) => {
     return videoRecorderService.renameAsset(payload)
@@ -147,8 +150,8 @@ export function setupRecorderIpcHandlers() {
     return videoRecorderService.renameSubfolder(payload)
   })
 
-  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.deleteSubfolder, (_, folderPath) => {
-    return videoRecorderService.deleteSubfolder(folderPath)
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.deleteSubfolder, (_, folderPath, permanent) => {
+    return videoRecorderService.deleteSubfolder(folderPath, permanent)
   })
 
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.getSubtitles, (_, id) => {

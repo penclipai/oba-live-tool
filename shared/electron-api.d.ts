@@ -190,9 +190,11 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.recorder.deleteAsset]: (
     id: string,
     trashFile?: boolean,
+    permanent?: boolean,
   ) => Promise<{
     ok: boolean
     partial?: boolean
+    recycleUnavailable?: boolean
     commitPending?: boolean
     leaseId?: string
     trashedPaths?: string[]
@@ -214,10 +216,12 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.recorder.batchDeleteAssets]: (
     ids: string[],
     trashFile?: boolean,
+    permanent?: boolean,
   ) => Promise<{
     ok: boolean
     deletedIds: string[]
     failed: Array<{ id: string; error: string }>
+    recycleUnavailable?: boolean
     error?: string
   }>
   [IPC_CHANNELS.tasks.recorder.renameAsset]: (payload: {
@@ -335,8 +339,12 @@ export interface IpcChannels {
     directories?: AssetDirectoryInfo[]
     error?: string
   }>
-  [IPC_CHANNELS.tasks.recorder.deleteSubfolder]: (folder_path: string) => Promise<{
+  [IPC_CHANNELS.tasks.recorder.deleteSubfolder]: (
+    folder_path: string,
+    permanent?: boolean,
+  ) => Promise<{
     ok: boolean
+    recycleUnavailable?: boolean
     folder_path?: string
     removed_assets?: number
     directories?: AssetDirectoryInfo[]
@@ -554,12 +562,7 @@ export interface RecorderDiskInfo {
 }
 
 export type RecorderRoomState =
-  | 'idle'
-  | 'monitoring'
-  | 'starting'
-  | 'recording'
-  | 'stopping'
-  | 'error'
+  'idle' | 'monitoring' | 'starting' | 'recording' | 'stopping' | 'error'
 
 export interface RecorderRoomTask {
   id: string

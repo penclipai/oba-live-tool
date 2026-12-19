@@ -119,6 +119,7 @@ function loadServices({
   }
   NotificationMock.isSupported = () => true
 
+  const removed = []
   const fsMock = {
     existsSync: p => {
       const name = path.basename(String(p))
@@ -135,6 +136,19 @@ function loadServices({
       throw new Error('ENOENT')
     },
     writeFileSync() {},
+    promises: {
+      lstat: async p => ({
+        isDirectory: () => String(p).endsWith('\\') || String(p).includes('Anchor'),
+      }),
+      unlink: async p => {
+        removed.push(p)
+        existingSet.delete(p)
+      },
+      rm: async p => {
+        removed.push(p)
+        existingSet.delete(p)
+      },
+    },
   }
 
   const electron = {
@@ -243,6 +257,7 @@ function loadServices({
     VideoRecorderService: recorderModule.exports.VideoRecorderService,
     notifications,
     trashed,
+    removed,
     revealed,
     opened,
     spawnedExecutables,
@@ -1199,4 +1214,94 @@ test('listAssets translates date_range into created_after query parameter', asyn
   const createdAfter = Number(parsed.searchParams.get('created_after'))
   assert.equal(Number.isFinite(createdAfter) && createdAfter > 0, true)
   assert.equal(parsed.searchParams.get('sort'), 'container_asc')
+})
+
+test('deleteAsset reports recycleUnavailable when Windows trash rejects oversized files, and permanent delete removes them', async () => {
+  const videoFile = 'D:\\recordings\\huge-live.mp4'
+  const deletePayloads = []
+  const h = loadServices({
+    existsPaths: [videoFile],
+    trashImpl: async () => {
+      throw new Error('Operation was aborted')
+    },
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/assets/delete')) {
+        const body = JSON.parse(options.body || '{}')
+        deletePayloads.push(body)
+        if (body.phase === 'prepare') {
+          return jsonResponse({
+            ok: true,
+            id: 'asset-huge',
+            lease_id: 'lease-huge',
+            file_paths: [videoFile],
+          })
+        }
+        if (body.phase === 'abort') {
+          return jsonResponse({ ok: true, id: 'asset-huge', aborted: true })
+        }
+        if (body.phase === 'trashing' || body.phase === 'renew') {
+          return jsonResponse({ ok: true, id: 'asset-huge', lease_id: 'lease-huge' })
+        }
+        if (body.phase === 'commit') {
+          return jsonResponse({ ok: true, id: 'asset-huge' })
+        }
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const blocked = await recorder.deleteAsset('asset-huge', true)
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.recycleUnavailable, true)
+  assert.match(blocked.error ?? '', /回收站无法接收/)
+  assert.equal(h.trashed.length, 0)
+  assert.equal(h.removed.length, 0)
+  assert.equal(deletePayloads.at(-1)?.phase, 'abort')
+
+  const permanent = await recorder.deleteAsset('asset-huge', true, true)
+  assert.equal(permanent.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.removed)), [videoFile])
+  assert.equal(h.trashed.length, 0)
+  assert.equal(deletePayloads.at(-1)?.phase, 'commit')
+})
+
+test('deleteSubfolder reports recycleUnavailable for Windows trash abort and permanently removes on retry', async () => {
+  const folder = 'D:\\recordings\\AnchorHuge'
+  let failTrash = true
+  const deletePayloads = []
+  const h = loadServices({
+    existsPaths: [folder],
+    trashImpl: async () => {
+      if (failTrash) throw new Error('Failed to perform delete operation')
+    },
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/folders/delete')) {
+        const body = JSON.parse(options.body || '{}')
+        deletePayloads.push(body)
+        if (body.dry_run) {
+          return jsonResponse({ ok: true, folder_path: folder, affected_count: 4 })
+        }
+        return jsonResponse({ ok: true, folder_path: folder, removed_assets: 4, directories: [] })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const blocked = await recorder.deleteSubfolder(folder)
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.recycleUnavailable, true)
+  assert.equal(
+    deletePayloads.some(p => p.dry_run === false),
+    false,
+  )
+
+  failTrash = false
+  const permanent = await recorder.deleteSubfolder(folder, true)
+  assert.equal(permanent.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.removed)), [folder])
+  assert.equal(deletePayloads.at(-1)?.dry_run, false)
 })

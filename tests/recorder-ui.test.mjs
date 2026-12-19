@@ -90,13 +90,13 @@ function loadRecorderStore(invoke, storageMap = new Map()) {
       }
       const get = () => storeState
       storeState = nextInitializer(set, get)
-      const useStore = selector => (selector ? selector(storeState) : storeState)
-      useStore.getState = get
-      useStore.subscribe = listener => {
+      const storeApi = selector => (selector ? selector(storeState) : storeState)
+      storeApi.getState = get
+      storeApi.subscribe = listener => {
         listeners.add(listener)
         return () => listeners.delete(listener)
       }
-      return useStore
+      return storeApi
     }
     if (typeof initializer === 'function') return build(initializer)
     return build
@@ -840,7 +840,13 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   const railSrc = fs.readFileSync(path.join(recorderDir, 'DirectoryRail.tsx'), 'utf8')
   assert.ok(railSrc.includes('TooltipProvider'))
   assert.ok(railSrc.includes('prune_missing: true'))
-  assert.ok(railSrc.includes('md:sticky md:top-0'))
+  assert.ok(railSrc.includes('data-testid="asset-directory-scroll"'))
+  assert.ok(railSrc.includes('overflow-y-auto'))
+  assert.ok(railSrc.includes('overscroll-contain'))
+  assert.ok(assetLibSrc.includes('data-testid="asset-results-pane"'))
+  assert.ok(assetLibSrc.includes('overscroll-contain'))
+  assert.ok(assetLibSrc.includes('data-testid="asset-table"'))
+  assert.ok(assetLibSrc.includes('@container shrink-0 overflow-hidden'))
 
   const cssSrc = fs.readFileSync(path.join(repoRoot, 'src/index.css'), 'utf8')
   assert.ok(cssSrc.includes('--card: 222.2 47% 7.2%;'))

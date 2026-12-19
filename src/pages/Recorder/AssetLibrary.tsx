@@ -1209,7 +1209,7 @@ export function AssetLibrary({
       />
 
       <div
-        className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain"
+        className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain"
         data-testid="asset-results-pane"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1862,7 +1862,7 @@ export function AssetLibrary({
         )}
 
         {assets.length === 0 ? (
-          <Card className="flex flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+          <Card className="flex shrink-0 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
             <Film className="h-8 w-8 text-muted-foreground/50" />
             <div className="text-sm font-medium">
               {hasActiveFilter ? '当前位置或筛选条件下暂无匹配素材' : '素材库暂无录像'}
@@ -2130,7 +2130,7 @@ export function AssetLibrary({
           </TooltipProvider>
         ) : (
           <TooltipProvider delayDuration={300}>
-            <Card className="@container overflow-hidden" data-testid="asset-table">
+            <Card className="@container shrink-0 overflow-hidden" data-testid="asset-table">
               <table className="w-full table-fixed text-left" aria-label="素材列表">
                 <thead className="border-b bg-muted/30 text-xs text-muted-foreground">
                   <tr className="[&>th]:py-2 [&>th]:font-medium">

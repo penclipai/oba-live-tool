@@ -845,6 +845,8 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   assert.ok(railSrc.includes('overscroll-contain'))
   assert.ok(assetLibSrc.includes('data-testid="asset-results-pane"'))
   assert.ok(assetLibSrc.includes('overscroll-contain'))
+  assert.ok(assetLibSrc.includes('data-testid="asset-table"'))
+  assert.ok(assetLibSrc.includes('@container shrink-0 overflow-hidden'))
 
   const cssSrc = fs.readFileSync(path.join(repoRoot, 'src/index.css'), 'utf8')
   assert.ok(cssSrc.includes('--card: 222.2 47% 7.2%;'))

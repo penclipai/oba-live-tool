@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  AudioLines,
   Clock,
   Copy,
   ExternalLink,
@@ -7,6 +8,7 @@ import {
   FolderInput,
   FolderOpen,
   GitBranch,
+  HardDrive,
   ImagePlus,
   Loader2,
   Pencil,
@@ -15,6 +17,7 @@ import {
   SearchCheck,
   Sparkles,
   Star,
+  StickyNote,
   Trash2,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -30,11 +33,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   Sheet,
   SheetContent,
@@ -55,6 +56,15 @@ import {
   isHevcCodec,
   parseTimecode,
 } from './recorderModel'
+import {
+  ConfirmIcon,
+  destructiveActionClass,
+  fieldLabelClass,
+  SheetSection,
+  sheetContentClass,
+  sheetFooterClass,
+  sheetHeaderClass,
+} from './recorderUi'
 
 interface AssetInspectorSheetProps {
   asset: MediaAsset | null
@@ -67,6 +77,17 @@ interface AssetInspectorSheetProps {
 }
 
 const playbackRates: readonly PlaybackRate[] = [0.5, 1, 1.5, 2]
+
+const stageKbdClass =
+  'inline-flex h-5 min-w-5 items-center justify-center rounded border border-white/15 bg-white/5 px-1 font-mono text-xs leading-none text-zinc-400'
+const inspectorBannerClass =
+  'flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-xs'
+const warningBannerClass = 'bg-amber-500/10 text-amber-800 dark:text-amber-200'
+const inspectorChipClass =
+  'rounded-md bg-muted px-2 py-1 text-xs transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+const inspectorIconButtonClass =
+  'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+const inspectorFileActionClass = 'h-8 gap-1.5 px-2 text-xs font-normal'
 
 export function AssetInspectorSheet({
   asset,
@@ -411,6 +432,7 @@ export function AssetInspectorSheet({
   }
 
   const isAudioOnly = asset ? ['mp3', 'm4a'].includes(asset.container.toLowerCase()) : false
+  const isPortrait = Boolean(asset && !isAudioOnly && asset.height > asset.width)
   const mediaSrc = asset?.media_url ? `${mediaBaseUrl}${asset.media_url.replace(/^\//, '')}` : ''
   const posterSrc = asset?.thumb_url
     ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
@@ -429,18 +451,23 @@ export function AssetInspectorSheet({
   return (
     <>
       <Sheet open={asset !== null} onOpenChange={onOpenChange}>
-        <SheetContent side="right" className="w-full p-0 sm:max-w-2xl">
+        <SheetContent side="right" className={cn(sheetContentClass, 'sm:max-w-3xl')}>
           {asset && (
             <>
-              <SheetHeader className="border-b px-5 py-4">
-                <div className="flex items-center gap-2 pr-8">
-                  <SheetTitle className="truncate">
+              <SheetHeader className={sheetHeaderClass}>
+                <div className="flex min-w-0 items-center gap-2">
+                  <SheetTitle className="truncate text-base">
                     {asset.title || asset.anchor_name || asset.file_name}
                   </SheetTitle>
-                  <Badge variant="outline">{asset.container.toUpperCase()}</Badge>
-                  {asset.codec && <Badge variant="secondary">{asset.codec.toUpperCase()}</Badge>}
+                  <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                    {asset.container.toUpperCase()}
+                    {asset.codec ? ` · ${asset.codec.toUpperCase()}` : ''}
+                  </span>
+                  {asset.starred && (
+                    <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-500" />
+                  )}
                 </div>
-                <SheetDescription className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums">
+                <SheetDescription className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs tabular-nums">
                   <span>
                     {asset.platform || (asset.source === 'imported' ? '本地导入' : '直播录制')}
                   </span>
@@ -457,71 +484,32 @@ export function AssetInspectorSheet({
                 </SheetDescription>
               </SheetHeader>
 
-              <ScrollArea className="min-h-0 flex-1 px-5 py-4">
-                <div className="space-y-4">
-                  {pendingDeleteCommit && (
-                    <div
-                      data-testid="inspector-pending-delete-commit-banner"
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
-                    >
-                      <div className="flex items-center gap-2">
-                        <AlertTriangle className="h-4 w-4 shrink-0" />
-                        <span>文件已移至回收站，但索引尚未提交，可点击重试或重启后自动对账。</span>
-                      </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        data-testid="retry-delete-commit-btn"
-                        className="h-7 px-2.5 text-xs"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleRetryDeleteCommit()}
-                      >
-                        {busyAction === 'retry-delete-commit' ? '正在提交...' : '重试提交索引'}
-                      </Button>
-                    </div>
+              <div className="@container/inspector flex min-h-0 flex-1 flex-col">
+                <div
+                  data-inspector-scroll=""
+                  data-layout={isPortrait ? 'side' : 'stacked'}
+                  className={cn(
+                    'min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-quiet',
+                    isPortrait && '@[620px]/inspector:flex @[620px]/inspector:overflow-hidden',
                   )}
-
-                  {!asset.file_exists && asset.status !== 'writing' && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
-                      <div className="flex items-center gap-2">
-                        <AlertTriangle className="h-4 w-4 shrink-0" />
-                        <span>磁盘上找不到该视频文件，可能已被外部移动或删除。</span>
-                      </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 px-2.5 text-xs"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleDelete(false)}
-                      >
-                        清理此记录
-                      </Button>
-                    </div>
-                  )}
-
-                  {asset.file_exists && asset.status === 'corrupted' && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
-                      <span>媒体校验未通过：{asset.post_error || '封装或编码可能损坏'}</span>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 px-2.5 text-xs"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleReprobe()}
-                      >
-                        {busyAction === 'reprobe' ? (
-                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <SearchCheck className="mr-1 h-3.5 w-3.5" />
-                        )}
-                        重新检测
-                      </Button>
-                    </div>
-                  )}
-
-                  <div className="overflow-hidden rounded-lg border bg-black">
+                >
+                  <div
+                    data-testid="inspector-stage"
+                    className={cn(
+                      'flex flex-col bg-zinc-950',
+                      isPortrait &&
+                        '@[620px]/inspector:w-[42%] @[620px]/inspector:max-w-[360px] @[620px]/inspector:shrink-0',
+                    )}
+                  >
                     {asset.status !== 'ready' || !mediaSrc || !asset.file_exists ? (
-                      <div className="flex aspect-video items-center justify-center text-xs text-white/70">
+                      <div
+                        className={cn(
+                          'flex items-center justify-center px-6 text-center text-xs leading-relaxed text-white/70',
+                          isPortrait
+                            ? 'min-h-56 @[620px]/inspector:min-h-0 @[620px]/inspector:flex-1'
+                            : 'aspect-video max-h-[46vh] w-full',
+                        )}
+                      >
                         {asset.status === 'writing'
                           ? '正在录制写入中，停播或停止后可预览播放'
                           : asset.status === 'processing'
@@ -529,7 +517,10 @@ export function AssetInspectorSheet({
                             : '当前文件不可播放'}
                       </div>
                     ) : isAudioOnly ? (
-                      <div className="flex flex-col items-center justify-center gap-3 p-6">
+                      <div className="flex flex-col items-center justify-center gap-4 px-6 py-8">
+                        <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/10 text-white/70">
+                          <AudioLines className="h-5 w-5" />
+                        </span>
                         <audio
                           ref={audioRef}
                           controls
@@ -552,376 +543,493 @@ export function AssetInspectorSheet({
                         onLoadedMetadata={() => {
                           if (videoRef.current) videoRef.current.playbackRate = rate
                         }}
-                        className="aspect-video w-full bg-black object-contain"
+                        className={cn(
+                          'w-full bg-black object-contain',
+                          isPortrait
+                            ? 'max-h-[56vh] @[620px]/inspector:max-h-none @[620px]/inspector:min-h-0 @[620px]/inspector:flex-1'
+                            : 'max-h-[46vh]',
+                        )}
+                        style={
+                          asset.width > 0 && asset.height > 0
+                            ? { aspectRatio: `${asset.width} / ${asset.height}` }
+                            : undefined
+                        }
                       >
                         <track kind="captions" />
                       </video>
                     )}
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-zinc-950 px-3 py-2 text-xs text-zinc-300">
-                      <div className="flex items-center gap-1">
-                        <span className="mr-1 text-zinc-400">倍速</span>
-                        {playbackRates.map(val => (
-                          <button
-                            key={val}
-                            type="button"
-                            onClick={() => handleRateChange(val)}
-                            className={cn(
-                              'rounded px-1.5 py-0.5 font-mono transition-colors',
-                              rate === val
-                                ? 'bg-white font-medium text-zinc-950 shadow-xs'
-                                : 'text-zinc-300 hover:bg-white/15 hover:text-white',
-                            )}
-                          >
-                            {val}x
-                          </button>
-                        ))}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {!isAudioOnly && (
+                    <div className="shrink-0 space-y-2 border-t border-white/10 px-3 py-2.5 text-xs text-zinc-300">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-0.5">
+                          <span className="mr-1.5 text-zinc-500">倍速</span>
+                          {playbackRates.map(val => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => handleRateChange(val)}
+                              className={cn(
+                                'rounded-md px-1.5 py-0.5 font-mono transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70',
+                                rate === val
+                                  ? 'bg-white font-medium text-zinc-950 shadow-xs'
+                                  : 'text-zinc-300 hover:bg-white/15 hover:text-white',
+                              )}
+                            >
+                              {val}x
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {!isAudioOnly && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
+                              disabled={
+                                asset.status !== 'ready' ||
+                                !asset.file_exists ||
+                                busyAction !== null
+                              }
+                              onClick={() => void handleSetCoverFrame()}
+                              data-testid="set-cover-btn"
+                            >
+                              {busyAction === 'cover' ? (
+                                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                              ) : (
+                                <ImagePlus className="mr-1 h-3 w-3" />
+                              )}
+                              设为封面
+                            </Button>
+                          )}
                           <Button
                             variant="ghost"
                             size="sm"
                             className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
-                            disabled={
-                              asset.status !== 'ready' || !asset.file_exists || busyAction !== null
-                            }
-                            onClick={() => void handleSetCoverFrame()}
-                            data-testid="set-cover-btn"
+                            disabled={asset.status !== 'ready' || !asset.file_exists}
+                            onClick={markInPoint}
                           >
-                            {busyAction === 'cover' ? (
-                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                            ) : (
-                              <ImagePlus className="mr-1 h-3 w-3" />
-                            )}
-                            设为封面
+                            设为入点
                           </Button>
-                        )}
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
-                          disabled={asset.status !== 'ready' || !asset.file_exists}
-                          onClick={markInPoint}
-                        >
-                          设为入点
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
-                          disabled={asset.status !== 'ready' || !asset.file_exists}
-                          onClick={markOutPoint}
-                        >
-                          设为出点
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="text-xs text-muted-foreground">
-                    快捷键：空格播放/暂停 · ← / → 快退快进 5 秒 · [ / ] 设入出点
-                  </div>
-
-                  <div className="rounded-lg border bg-card p-3.5">
-                    <div className="mb-2.5 flex items-center gap-2 text-sm font-medium">
-                      <Scissors className="h-4 w-4 text-primary" />
-                      无损快剪片段（秒级生成，零重编码损耗）
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                      <div className="space-y-1">
-                        <Label className="text-xs text-muted-foreground">入点时间</Label>
-                        <Input
-                          value={trimStartText}
-                          onChange={e => setTrimStartText(e.target.value)}
-                          className="font-mono text-xs tabular-nums"
-                          data-testid="trim-start-input"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs text-muted-foreground">出点时间</Label>
-                        <Input
-                          value={trimEndText}
-                          onChange={e => setTrimEndText(e.target.value)}
-                          className="font-mono text-xs tabular-nums"
-                          data-testid="trim-end-input"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs text-muted-foreground">片段名称（可选）</Label>
-                        <Input
-                          value={trimTitle}
-                          onChange={e => setTrimTitle(e.target.value)}
-                          placeholder="如：高光时刻"
-                          className="text-xs"
-                          data-testid="trim-title-input"
-                        />
-                      </div>
-                    </div>
-                    <div className="mt-2.5 flex items-center justify-between gap-2">
-                      {trimState.valid ? (
-                        <span
-                          className="font-mono text-xs tabular-nums text-muted-foreground"
-                          data-testid="trim-duration-preview"
-                        >
-                          预计截取时长 {formatDurationSec(trimState.durationSec)} · 保留原画质
-                        </span>
-                      ) : (
-                        <span
-                          className="text-xs text-destructive"
-                          data-testid="trim-duration-preview"
-                        >
-                          {trimState.message}
-                        </span>
-                      )}
-                      <Button
-                        size="sm"
-                        disabled={
-                          isBusyAsset ||
-                          !asset.file_exists ||
-                          busyAction !== null ||
-                          !trimState.valid
-                        }
-                        onClick={() => void handleTrim()}
-                        data-testid="trim-submit-btn"
-                      >
-                        {busyAction === 'trim' ? (
-                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Scissors className="mr-1.5 h-3.5 w-3.5" />
-                        )}
-                        无损截取片段
-                      </Button>
-                    </div>
-                  </div>
-
-                  {(parentAsset || childClips.length > 0) && (
-                    <div className="space-y-2 rounded-lg border p-3.5 text-xs">
-                      <div className="flex items-center gap-2 text-sm font-medium">
-                        <GitBranch className="h-4 w-4 text-muted-foreground" />
-                        素材关联链路
-                      </div>
-                      {parentAsset && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-muted-foreground">剪辑自原视频：</span>
-                          <button
-                            type="button"
-                            onClick={() => onSelectAsset(parentAsset)}
-                            className="rounded border bg-muted/50 px-2 py-0.5 font-medium hover:bg-muted"
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white disabled:opacity-40"
+                            disabled={asset.status !== 'ready' || !asset.file_exists}
+                            onClick={markOutPoint}
                           >
-                            {parentAsset.title || parentAsset.file_name}
-                          </button>
+                            设为出点
+                          </Button>
                         </div>
-                      )}
-                      {childClips.length > 0 && (
-                        <div className="space-y-1.5">
-                          <div className="text-muted-foreground">
-                            衍生快剪片段（{childClips.length} 条）
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-500">
+                        <span className="flex items-center gap-1">
+                          <kbd className={stageKbdClass}>空格</kbd>
+                          播放/暂停
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <kbd className={stageKbdClass}>←</kbd>
+                          <kbd className={stageKbdClass}>→</kbd>
+                          快退/快进 5 秒
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <kbd className={stageKbdClass}>[</kbd>
+                          <kbd className={stageKbdClass}>]</kbd>
+                          设入出点
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    data-inspector-scroll=""
+                    className={cn(
+                      'px-5',
+                      isPortrait &&
+                        '@[620px]/inspector:min-h-0 @[620px]/inspector:min-w-0 @[620px]/inspector:flex-1 @[620px]/inspector:overflow-y-auto @[620px]/inspector:overscroll-contain scrollbar-quiet',
+                    )}
+                  >
+                    {(pendingDeleteCommit ||
+                      (!asset.file_exists && asset.status !== 'writing') ||
+                      (asset.file_exists && asset.status === 'corrupted')) && (
+                      <div className="space-y-2 pt-4">
+                        {pendingDeleteCommit && (
+                          <div
+                            data-testid="inspector-pending-delete-commit-banner"
+                            className={cn(inspectorBannerClass, warningBannerClass)}
+                          >
+                            <div className="flex items-center gap-2">
+                              <AlertTriangle className="h-4 w-4 shrink-0" />
+                              <span>
+                                文件已移至回收站，但索引尚未提交，可点击重试或重启后自动对账。
+                              </span>
+                            </div>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              data-testid="retry-delete-commit-btn"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleRetryDeleteCommit()}
+                            >
+                              {busyAction === 'retry-delete-commit'
+                                ? '正在提交...'
+                                : '重试提交索引'}
+                            </Button>
                           </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {childClips.map(child => (
+                        )}
+
+                        {!asset.file_exists && asset.status !== 'writing' && (
+                          <div className={cn(inspectorBannerClass, warningBannerClass)}>
+                            <div className="flex items-center gap-2">
+                              <AlertTriangle className="h-4 w-4 shrink-0" />
+                              <span>磁盘上找不到该视频文件，可能已被外部移动或删除。</span>
+                            </div>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleDelete(false)}
+                            >
+                              清理此记录
+                            </Button>
+                          </div>
+                        )}
+
+                        {asset.file_exists && asset.status === 'corrupted' && (
+                          <div
+                            className={cn(
+                              inspectorBannerClass,
+                              'bg-red-500/10 text-red-700 dark:text-red-300',
+                            )}
+                          >
+                            <span>媒体校验未通过：{asset.post_error || '封装或编码可能损坏'}</span>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleReprobe()}
+                            >
+                              {busyAction === 'reprobe' ? (
+                                <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <SearchCheck className="mr-1 h-3.5 w-3.5" />
+                              )}
+                              重新检测
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <SheetSection
+                      icon={Scissors}
+                      title="无损快剪片段"
+                      description="秒级生成，零重编码损耗"
+                    >
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <Label className={fieldLabelClass}>入点时间</Label>
+                          <Input
+                            value={trimStartText}
+                            onChange={e => setTrimStartText(e.target.value)}
+                            className="font-mono text-xs tabular-nums"
+                            data-testid="trim-start-input"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className={fieldLabelClass}>出点时间</Label>
+                          <Input
+                            value={trimEndText}
+                            onChange={e => setTrimEndText(e.target.value)}
+                            className="font-mono text-xs tabular-nums"
+                            data-testid="trim-end-input"
+                          />
+                        </div>
+                        <div className="col-span-2 space-y-1">
+                          <Label className={fieldLabelClass}>片段名称（可选）</Label>
+                          <Input
+                            value={trimTitle}
+                            onChange={e => setTrimTitle(e.target.value)}
+                            placeholder="如：高光时刻"
+                            className="text-xs"
+                            data-testid="trim-title-input"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {trimState.valid ? (
+                          <span
+                            className="font-mono text-xs tabular-nums text-muted-foreground"
+                            data-testid="trim-duration-preview"
+                          >
+                            预计截取时长 {formatDurationSec(trimState.durationSec)} · 保留原画质
+                          </span>
+                        ) : (
+                          <span
+                            className="text-xs text-red-600 dark:text-red-400"
+                            data-testid="trim-duration-preview"
+                          >
+                            {trimState.message}
+                          </span>
+                        )}
+                        <Button
+                          size="sm"
+                          disabled={
+                            isBusyAsset ||
+                            !asset.file_exists ||
+                            busyAction !== null ||
+                            !trimState.valid
+                          }
+                          onClick={() => void handleTrim()}
+                          data-testid="trim-submit-btn"
+                        >
+                          {busyAction === 'trim' ? (
+                            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Scissors className="mr-1.5 h-3.5 w-3.5" />
+                          )}
+                          无损截取片段
+                        </Button>
+                      </div>
+                    </SheetSection>
+
+                    {(parentAsset || childClips.length > 0) && (
+                      <SheetSection icon={GitBranch} title="素材关联链路" className="text-xs">
+                        {parentAsset && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-muted-foreground">剪辑自原视频</span>
+                            <button
+                              type="button"
+                              onClick={() => onSelectAsset(parentAsset)}
+                              className={inspectorChipClass}
+                            >
+                              {parentAsset.title || parentAsset.file_name}
+                            </button>
+                          </div>
+                        )}
+                        {childClips.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="text-muted-foreground">
+                              衍生快剪片段（{childClips.length} 条）
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {childClips.map(child => (
+                                <button
+                                  key={child.id}
+                                  type="button"
+                                  onClick={() => onSelectAsset(child)}
+                                  className={cn(inspectorChipClass, 'font-mono')}
+                                >
+                                  {child.title || child.file_name} ·{' '}
+                                  {formatDurationSec(child.duration_sec)}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </SheetSection>
+                    )}
+
+                    {asset.has_subtitles && (
+                      <SheetSection icon={Clock} title="录制时间轴" description="点击跳转对应时间">
+                        {cues.length === 0 ? (
+                          <div className="text-xs text-muted-foreground">暂无可用时间点记录。</div>
+                        ) : (
+                          <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto scrollbar-quiet">
+                            {cues.map(cue => (
                               <button
-                                key={child.id}
+                                key={cue.index}
                                 type="button"
-                                onClick={() => onSelectAsset(child)}
-                                className="rounded border bg-muted/50 px-2 py-1 font-mono text-xs hover:bg-muted"
+                                onClick={() => handleSeek(cue.start_sec)}
+                                className={cn(inspectorChipClass, 'font-mono tabular-nums')}
                               >
-                                {child.title || child.file_name} ·{' '}
-                                {formatDurationSec(child.duration_sec)}
+                                {formatDurationSec(cue.start_sec)} · {cue.text.split(' ').at(-1)}
                               </button>
                             ))}
                           </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                        )}
+                      </SheetSection>
+                    )}
 
-                  {asset.has_subtitles && (
-                    <div className="space-y-2 rounded-lg border p-3.5">
-                      <div className="flex items-center gap-2 text-sm font-medium">
-                        <Clock className="h-4 w-4 text-muted-foreground" />
-                        录制时间轴（点击跳转对应时间）
-                      </div>
-                      {cues.length === 0 ? (
-                        <div className="text-xs text-muted-foreground">暂无可用时间点记录。</div>
-                      ) : (
-                        <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto">
-                          {cues.map(cue => (
-                            <button
-                              key={cue.index}
-                              type="button"
-                              onClick={() => handleSeek(cue.start_sec)}
-                              className="rounded border bg-muted/40 px-2 py-1 font-mono text-xs transition-colors hover:bg-muted"
-                            >
-                              {formatDurationSec(cue.start_sec)} · {cue.text.split(' ').at(-1)}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="space-y-3 rounded-lg border p-3.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-medium">素材备注与标签</span>
-                      <Button
-                        variant={starred ? 'default' : 'outline'}
-                        size="sm"
-                        className="h-7 px-2.5 text-xs"
-                        onClick={() => setStarred(prev => !prev)}
-                      >
-                        <Star className={cn('mr-1 h-3.5 w-3.5', starred && 'fill-current')} />
-                        {starred ? '已标星' : '标星收藏'}
-                      </Button>
-                    </div>
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <SheetSection
+                      icon={StickyNote}
+                      title="素材备注与标签"
+                      action={
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-pressed={starred}
+                          className={cn(
+                            'h-7 gap-1 px-2 text-xs',
+                            starred
+                              ? 'bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 hover:text-amber-700 dark:text-amber-300 dark:hover:text-amber-300'
+                              : 'text-muted-foreground',
+                          )}
+                          onClick={() => setStarred(prev => !prev)}
+                        >
+                          <Star className={cn('h-3.5 w-3.5', starred && 'fill-current')} />
+                          {starred ? '已标星' : '标星收藏'}
+                        </Button>
+                      }
+                    >
                       <div className="space-y-1">
-                        <Label className="text-xs text-muted-foreground">标题</Label>
+                        <Label className={fieldLabelClass}>标题</Label>
                         <Input value={title} onChange={e => setTitle(e.target.value)} />
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-xs text-muted-foreground">标签（逗号分隔）</Label>
+                        <Label className={fieldLabelClass}>标签（逗号分隔）</Label>
                         <Input
                           value={tagsText}
                           onChange={e => setTagsText(e.target.value)}
                           placeholder="如：高光, 待剪辑, 商品讲解"
                         />
                       </div>
-                    </div>
-                    <div className="space-y-1">
-                      <Label className="text-xs text-muted-foreground">备注</Label>
-                      <Textarea
-                        rows={2}
-                        value={note}
-                        onChange={e => setNote(e.target.value)}
-                        placeholder="记录直播重点或剪辑说明..."
-                      />
-                    </div>
-                    <div className="flex justify-end">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleSaveMeta()}
-                      >
-                        {busyAction === 'meta' ? (
-                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Save className="mr-1.5 h-3.5 w-3.5" />
+                      <div className="space-y-1">
+                        <Label className={fieldLabelClass}>备注</Label>
+                        <Textarea
+                          rows={2}
+                          value={note}
+                          onChange={e => setNote(e.target.value)}
+                          placeholder="记录直播重点或剪辑说明..."
+                        />
+                      </div>
+                      <div className="flex justify-end">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="shadow-none"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleSaveMeta()}
+                        >
+                          {busyAction === 'meta' ? (
+                            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Save className="mr-1.5 h-3.5 w-3.5" />
+                          )}
+                          保存备注信息
+                        </Button>
+                      </div>
+                    </SheetSection>
+
+                    <SheetSection icon={HardDrive} title="磁盘位置与文件管理">
+                      <div className="flex items-start gap-1 rounded-md bg-muted/60 py-1 pr-1 pl-2.5">
+                        <span className="min-w-0 flex-1 py-1 font-mono text-xs leading-5 break-all text-muted-foreground">
+                          {asset.file_path}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="复制路径"
+                          title="复制路径"
+                          className={inspectorIconButtonClass}
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(asset.file_path)
+                              toast.success('已复制文件路径')
+                            } catch {
+                              toast.error('复制文件路径失败，请检查剪贴板权限')
+                            }
+                          }}
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="-mx-2 flex flex-wrap gap-x-0.5 gap-y-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className={inspectorFileActionClass}
+                          disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                          onClick={() => setRenameOpen(true)}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          重命名文件
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className={inspectorFileActionClass}
+                          disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                          onClick={() => setMoveOpen(true)}
+                        >
+                          <FolderInput className="h-3.5 w-3.5" />
+                          移动到目录
+                        </Button>
+                        {asset.container !== 'mp4' && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className={inspectorFileActionClass}
+                            disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                            onClick={() => void handleRemux(false)}
+                          >
+                            <FileVideo className="h-3.5 w-3.5" />
+                            无损转 MP4
+                          </Button>
                         )}
-                        保存备注信息
-                      </Button>
-                    </div>
+                        {isHevcCodec(asset.codec) && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className={inspectorFileActionClass}
+                            disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                            onClick={() => void handleRemux(true)}
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            转码 H.264 兼容
+                          </Button>
+                        )}
+                      </div>
+                    </SheetSection>
                   </div>
+                </div>
 
-                  <div className="space-y-2 rounded-lg border p-3.5 text-xs">
-                    <div className="text-sm font-medium">磁盘位置与文件管理</div>
-                    <div className="rounded border bg-muted/40 px-2.5 py-1.5 font-mono text-xs break-all text-muted-foreground">
-                      {asset.file_path}
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(asset.file_path)
-                            toast.success('已复制文件路径')
-                          } catch {
-                            toast.error('复制文件路径失败，请检查剪贴板权限')
-                          }
-                        }}
-                      >
-                        <Copy className="mr-1.5 h-3.5 w-3.5" />
-                        复制路径
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
-                        onClick={() => setRenameOpen(true)}
-                      >
-                        <Pencil className="mr-1.5 h-3.5 w-3.5" />
-                        重命名文件
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
-                        onClick={() => setMoveOpen(true)}
-                      >
-                        <FolderInput className="mr-1.5 h-3.5 w-3.5" />
-                        移动到目录
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={!asset.file_exists}
-                        onClick={() =>
-                          void window.ipcRenderer.invoke(
-                            IPC_CHANNELS.tasks.recorder.revealAsset,
-                            asset.id,
-                          )
-                        }
-                      >
-                        <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
-                        定位文件
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={!asset.file_exists}
-                        onClick={() =>
-                          void window.ipcRenderer.invoke(
-                            IPC_CHANNELS.tasks.recorder.openAsset,
-                            asset.id,
-                          )
-                        }
-                      >
-                        <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                        系统播放器打开
-                      </Button>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-                    <div className="flex flex-wrap gap-2">
-                      {asset.container !== 'mp4' && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
-                          onClick={() => void handleRemux(false)}
-                        >
-                          <FileVideo className="mr-1.5 h-3.5 w-3.5" />
-                          无损转 MP4
-                        </Button>
-                      )}
-                      {isHevcCodec(asset.codec) && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
-                          onClick={() => void handleRemux(true)}
-                        >
-                          <Sparkles className="mr-1.5 h-3.5 w-3.5" />
-                          转码 H.264 兼容
-                        </Button>
-                      )}
-                    </div>
-
+                <div className={cn(sheetFooterClass, 'justify-between')}>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-red-600 hover:bg-red-500/10 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                    disabled={isBusyAsset || busyAction !== null}
+                    onClick={() => setDeleteOpen(true)}
+                  >
+                    <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    移至回收站
+                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button
-                      variant="destructive"
+                      variant="outline"
                       size="sm"
-                      disabled={isBusyAsset || busyAction !== null}
-                      onClick={() => setDeleteOpen(true)}
+                      className="shadow-none"
+                      disabled={!asset.file_exists}
+                      onClick={() =>
+                        void window.ipcRenderer.invoke(
+                          IPC_CHANNELS.tasks.recorder.revealAsset,
+                          asset.id,
+                        )
+                      }
                     >
-                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                      移至回收站
+                      <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
+                      定位文件
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="shadow-none"
+                      disabled={!asset.file_exists}
+                      onClick={() =>
+                        void window.ipcRenderer.invoke(
+                          IPC_CHANNELS.tasks.recorder.openAsset,
+                          asset.id,
+                        )
+                      }
+                    >
+                      <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                      系统播放器打开
                     </Button>
                   </div>
                 </div>
-              </ScrollArea>
+              </div>
             </>
           )}
         </SheetContent>
@@ -997,6 +1105,7 @@ export function AssetInspectorSheet({
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
+            <ConfirmIcon icon={Trash2} tone="danger" />
             <AlertDialogTitle>确认将素材移至回收站？</AlertDialogTitle>
             <AlertDialogDescription>
               将移除素材库记录并将磁盘文件「{asset?.title || asset?.anchor_name || asset?.file_name}
@@ -1005,7 +1114,12 @@ export function AssetInspectorSheet({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleDelete(true)}>确认删除</AlertDialogAction>
+            <AlertDialogAction
+              className={destructiveActionClass}
+              onClick={() => void handleDelete(true)}
+            >
+              确认删除
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -1013,6 +1127,7 @@ export function AssetInspectorSheet({
       <AlertDialog open={permanentDeleteOpen} onOpenChange={setPermanentDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
+            <ConfirmIcon icon={AlertTriangle} tone="danger" />
             <AlertDialogTitle>改为永久删除？</AlertDialogTitle>
             <AlertDialogDescription>
               Windows 回收站无法接收「
@@ -1022,7 +1137,10 @@ export function AssetInspectorSheet({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>保留文件</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleDelete(true, true)}>
+            <AlertDialogAction
+              className={destructiveActionClass}
+              onClick={() => void handleDelete(true, true)}
+            >
               确认永久删除
             </AlertDialogAction>
           </AlertDialogFooter>

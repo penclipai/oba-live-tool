@@ -1,4 +1,4 @@
-import { ChevronDown, HardDrive, Settings, Trash2 } from 'lucide-react'
+import { ChevronDown, HardDrive, MonitorX, Settings, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type {
   RecorderAddTaskInput,
@@ -8,7 +8,6 @@ import type {
   RecorderUpdateTaskInput,
 } from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
@@ -32,7 +31,11 @@ import {
   type RoomMode,
   roomModeToFlags,
 } from './recorderModel'
+import { EmptyState, StatusDot } from './recorderUi'
 import { SettingsSheet } from './SettingsSheet'
+
+const headerStatusClass =
+  'inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs whitespace-nowrap'
 
 function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
   const expanded = useRecorderStore(state => state.logExpanded)
@@ -82,16 +85,16 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
 
   return (
     <Collapsible open={expanded} onOpenChange={setExpanded}>
-      <Card data-testid="recorder-logs" className="overflow-hidden">
+      <Card data-testid="recorder-logs" className="shrink-0 overflow-hidden rounded-xl shadow-none">
         <div className="flex h-10 min-w-0 items-center gap-2 px-3">
           <CollapsibleTrigger asChild>
             <Button
               variant="ghost"
               size="sm"
-              className="group shrink-0 gap-2 px-1"
+              className="group shrink-0 gap-2 px-1.5 hover:bg-transparent"
               data-testid="recorder-log-toggle"
             >
-              <ChevronDown className="h-4 w-4 transition-transform group-data-[state=open]:rotate-180" />
+              <ChevronDown className="h-4 w-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
               录制日志
               <span className="text-xs font-normal text-muted-foreground">
                 {activeLogs.length} 条记录
@@ -99,14 +102,16 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
             </Button>
           </CollapsibleTrigger>
           {errorCount > 0 && (
-            <span className="shrink-0 text-xs font-medium text-destructive">
+            <span className="shrink-0 rounded-md bg-red-500/10 px-1.5 py-0.5 text-xs font-medium text-red-700 dark:text-red-300">
               {errorCount} 条异常
             </span>
           )}
           <span
             className={cn(
               'min-w-0 flex-1 truncate text-xs text-muted-foreground',
-              latest && ['error', 'fatal'].includes(latest.level) && 'text-destructive',
+              latest &&
+                ['error', 'fatal'].includes(latest.level) &&
+                'text-red-600 dark:text-red-400',
             )}
           >
             {latest ? (
@@ -124,25 +129,32 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
           </span>
         </div>
 
-        <CollapsibleContent className="border-t bg-muted/20">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+        <CollapsibleContent className="border-t">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5">
             <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-1">
+              <div className="inline-flex items-center rounded-lg bg-muted p-0.5">
                 {categoryButtons.map(btn => (
-                  <Button
+                  <button
                     key={btn.key}
-                    variant={categoryFilter === btn.key ? 'secondary' : 'ghost'}
-                    size="sm"
-                    className="h-7 px-2 text-xs"
+                    type="button"
+                    className={cn(
+                      'h-6 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      categoryFilter === btn.key
+                        ? 'bg-background text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
                     aria-pressed={categoryFilter === btn.key}
                     data-testid={`recorder-log-filter-${btn.key}`}
                     onClick={() => setCategoryFilter(btn.key)}
                   >
                     {btn.label}
-                  </Button>
+                  </button>
                 ))}
               </div>
-              <label htmlFor={onlyErrorsId} className="flex items-center gap-2 text-xs">
+              <label
+                htmlFor={onlyErrorsId}
+                className="flex items-center gap-2 text-xs text-muted-foreground"
+              >
                 <Switch id={onlyErrorsId} checked={onlyErrors} onCheckedChange={setOnlyErrors} />
                 只看错误
               </label>
@@ -150,7 +162,7 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
             <Button
               variant="ghost"
               size="sm"
-              className="h-7 px-2 text-xs"
+              className="h-7 px-2 text-xs text-muted-foreground"
               disabled={activeLogs.length === 0}
               onClick={() => setClearedSeq(logs.at(-1)?.seq ?? 0)}
             >
@@ -162,25 +174,30 @@ function RecorderLogPanel({ logs }: { logs: RecorderLogEntry[] }) {
             {visibleLogs.length === 0 ? (
               <div className="py-6 text-center text-xs text-muted-foreground">暂无匹配日志</div>
             ) : (
-              <div className="space-y-1 font-mono text-xs">
+              <div className="space-y-0.5 font-mono text-xs leading-5">
                 {visibleLogs.map(entry => (
                   <div
                     key={entry.seq}
-                    className={
-                      entry.level === 'error'
-                        ? 'text-destructive'
+                    className={cn(
+                      'flex gap-2.5',
+                      entry.level === 'error' || entry.level === 'fatal'
+                        ? 'text-red-600 dark:text-red-400'
                         : entry.level === 'warn'
                           ? 'text-amber-600 dark:text-amber-400'
-                          : 'text-muted-foreground'
-                    }
-                  >
-                    [{new Date(entry.time * 1000).toLocaleTimeString()}]{' '}
-                    {entry.category === 'notify' && (
-                      <span className="mr-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300">
-                        [推送]
-                      </span>
+                          : 'text-foreground/80',
                     )}
-                    {entry.message}
+                  >
+                    <span className="shrink-0 text-muted-foreground tabular-nums">
+                      {new Date(entry.time * 1000).toLocaleTimeString()}
+                    </span>
+                    <span className="min-w-0 break-words">
+                      {entry.category === 'notify' && (
+                        <span className="mr-1.5 rounded bg-sky-500/15 px-1.5 py-0.5 font-sans text-xs font-medium text-sky-700 dark:text-sky-300">
+                          推送
+                        </span>
+                      )}
+                      {entry.message}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -471,18 +488,57 @@ export default function Recorder() {
 
         <div className="flex flex-wrap items-center gap-2">
           {status?.stale && (
-            <Badge
-              variant="outline"
-              className="h-8 gap-1.5 border-amber-500/40 bg-amber-500/10 px-2.5 text-xs font-normal text-amber-700 dark:text-amber-300"
+            <span
+              className={cn(
+                headerStatusClass,
+                'bg-amber-500/10 text-amber-700 dark:text-amber-300',
+              )}
               data-testid="recorder-stale-badge"
             >
+              <StatusDot tone="warning" />
               连接波动 · 显示上次状态
-            </Badge>
+            </span>
           )}
 
-          <Badge
-            variant={summary.diskLow || summary.diskUnavailable ? 'destructive' : 'outline'}
-            className="h-8 gap-1.5 px-2.5 font-mono text-xs tabular-nums"
+          {activeWatchCount > 0 && (
+            <span
+              className={cn(
+                headerStatusClass,
+                monitorHealth.status === 'error'
+                  ? 'bg-red-500/10 text-red-700 dark:text-red-300'
+                  : monitorHealth.status === 'delayed'
+                    ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                    : 'text-muted-foreground',
+              )}
+              title={monitorHealth.detail || undefined}
+              data-testid="recorder-auto-monitor-badge"
+            >
+              <StatusDot
+                tone={
+                  monitorHealth.status === 'healthy'
+                    ? 'recording'
+                    : monitorHealth.status === 'starting'
+                      ? 'live'
+                      : monitorHealth.status === 'delayed'
+                        ? 'warning'
+                        : monitorHealth.status === 'error'
+                          ? 'error'
+                          : 'off'
+                }
+                pulse={monitorHealth.status === 'healthy' || monitorHealth.status === 'starting'}
+              />
+              {monitorHealth.label}
+            </span>
+          )}
+
+          <span
+            className={cn(
+              headerStatusClass,
+              'font-mono tabular-nums',
+              summary.diskLow || summary.diskUnavailable
+                ? 'bg-red-500/10 text-red-700 dark:text-red-300'
+                : 'text-muted-foreground',
+            )}
             data-testid="recorder-disk-badge"
             title={summary.diskError || undefined}
           >
@@ -492,47 +548,20 @@ export default function Recorder() {
               : summary.diskLow
                 ? `空间不足 · ${summary.freeLabel}`
                 : summary.freeLabel}
-          </Badge>
-
-          {activeWatchCount > 0 && (
-            <Badge
-              variant={monitorHealth.status === 'error' ? 'destructive' : 'outline'}
-              className={cn(
-                'h-8 gap-1.5 px-2.5 text-xs font-normal',
-                monitorHealth.status === 'delayed' &&
-                  'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
-              )}
-              title={monitorHealth.detail || undefined}
-              data-testid="recorder-auto-monitor-badge"
-            >
-              <span
-                className={cn(
-                  'h-2 w-2 rounded-full',
-                  monitorHealth.status === 'healthy'
-                    ? 'bg-emerald-500 animate-pulse'
-                    : monitorHealth.status === 'starting'
-                      ? 'bg-sky-500 animate-pulse'
-                      : monitorHealth.status === 'delayed'
-                        ? 'bg-amber-500'
-                        : 'bg-muted-foreground/50',
-                )}
-              />
-              {monitorHealth.label}
-            </Badge>
-          )}
+          </span>
 
           <Button
             variant="outline"
             disabled={isUnsupported}
             onClick={() => setSettingsOpen(true)}
             data-testid="recorder-settings-btn"
-            className="relative"
+            className="relative shadow-none"
           >
             <Settings className="mr-1.5 h-4 w-4" />
             录制设置
             {data?.notify?.circuit_open ? (
               <span
-                className="ml-1.5 h-2 w-2 rounded-full bg-destructive"
+                className="ml-1.5 h-2 w-2 rounded-full bg-red-500"
                 title="PushPlus 自动推送当前处于熔断保护状态"
               />
             ) : (data?.notify?.recent_failed_count ?? 0) > 0 ? (
@@ -546,9 +575,13 @@ export default function Recorder() {
       </div>
 
       {isUnsupported ? (
-        <Card className="p-6 text-sm text-muted-foreground">
-          {status?.error || '当前系统暂不支持直播录制后台引擎。'}
-        </Card>
+        <EmptyState
+          icon={MonitorX}
+          title="录制引擎不可用"
+          description={status?.error || '当前系统暂不支持直播录制后台引擎。'}
+          className="flex-1"
+          data-testid="recorder-unsupported"
+        />
       ) : (
         <Tabs
           value={activeTab}
@@ -557,7 +590,7 @@ export default function Recorder() {
         >
           <TabsContent
             value="monitor"
-            className="mt-0 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain"
+            className="mt-0 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain scrollbar-quiet"
           >
             <MonitorPanel
               tasks={data?.tasks ?? []}

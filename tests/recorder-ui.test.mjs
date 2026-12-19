@@ -984,6 +984,9 @@ test('Recorder chrome stays flat and fixed: toolbar and selection dock outside t
   assert.ok(assetLibSrc.includes('role="toolbar"'))
   assert.ok(assetLibSrc.includes('data-testid="asset-result-summary"'))
   assert.ok(assetLibSrc.includes('data-testid="asset-empty-state"'))
+  assert.ok(assetLibSrc.includes('data-testid="asset-results-panel"'))
+  assert.ok(assetLibSrc.includes('panelClass'))
+  assert.ok(assetLibSrc.includes('ring-offset-card'))
   assert.ok(assetLibSrc.split('destructiveActionClass').length - 1 >= 4)
 
   for (const name of [

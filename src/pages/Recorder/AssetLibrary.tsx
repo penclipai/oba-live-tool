@@ -66,7 +66,6 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
   ContextMenu,
@@ -116,7 +115,13 @@ import {
   toggleAssetColumnSort,
   updateAssetSelection,
 } from './recorderModel'
-import { ConfirmIcon, destructiveActionClass, EmptyState, fieldLabelClass } from './recorderUi'
+import {
+  ConfirmIcon,
+  destructiveActionClass,
+  EmptyState,
+  fieldLabelClass,
+  panelClass,
+} from './recorderUi'
 
 interface AssetLibraryProps {
   assets: MediaAsset[]
@@ -1288,9 +1293,15 @@ export function AssetLibrary({
         onDropAssets={targetPath => void handleDropToFolder(targetPath)}
       />
 
-      <div className="@container/results relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        className={cn(
+          panelClass,
+          '@container/results relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden',
+        )}
+        data-testid="asset-results-panel"
+      >
         <TooltipProvider delayDuration={300}>
-          <div className="shrink-0 space-y-2 pb-1.5">
+          <div className="shrink-0 space-y-2 px-2 pt-2.5 pb-2">
             <div className="flex min-h-8 items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-2.5">
                 <nav
@@ -1824,7 +1835,7 @@ export function AssetLibrary({
         </TooltipProvider>
 
         {selectedIds.length > 0 && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3">
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-2">
             <div
               role="toolbar"
               aria-label="批量操作"
@@ -1955,7 +1966,7 @@ export function AssetLibrary({
 
         <div
           className={cn(
-            '-mx-1.5 min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-quiet px-1.5 pt-1.5',
+            'min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-quiet px-2 pt-1.5',
             selectedIds.length > 0 ? 'pb-20' : 'pb-1.5',
           )}
           data-testid="asset-results-pane"
@@ -2039,7 +2050,7 @@ export function AssetLibrary({
                             className={cn(
                               'relative aspect-[9/16] overflow-hidden rounded-lg bg-muted ring-1 ring-foreground/10 transition-shadow duration-150 motion-reduce:transition-none',
                               checked
-                                ? 'ring-2 ring-primary ring-offset-2 ring-offset-background'
+                                ? 'ring-2 ring-primary ring-offset-2 ring-offset-card'
                                 : 'group-hover:ring-foreground/25 group-focus-within:ring-2 group-focus-within:ring-ring/70',
                             )}
                           >
@@ -2253,10 +2264,7 @@ export function AssetLibrary({
             </TooltipProvider>
           ) : (
             <TooltipProvider delayDuration={300}>
-              <Card
-                className="@container shrink-0 overflow-hidden rounded-xl shadow-none"
-                data-testid="asset-table"
-              >
+              <div className="@container shrink-0 overflow-hidden" data-testid="asset-table">
                 <table className="w-full table-fixed text-left" aria-label="素材列表">
                   <thead className="border-b bg-muted/40 text-xs text-muted-foreground">
                     <tr className="[&>th]:py-2 [&>th]:font-medium">
@@ -2451,7 +2459,7 @@ export function AssetLibrary({
                     })}
                   </tbody>
                 </table>
-              </Card>
+              </div>
             </TooltipProvider>
           )}
         </div>

@@ -81,11 +81,15 @@ accessible names for icon-only controls.
   `destructiveActionClass` button whenever the action deletes or discards
   something. Empty results use the dashed `EmptyState` with one next step.
 - Media assets pair a compact left directory navigation rail (`w-56` to `w-60`,
-  stacking cleanly below `md`) with a breadcrumb location bar, a consolidated
-  filter popover (`筛选`) beside search (`/`) / sort / select-all, unified
-  `prune_missing` refresh semantics, and a 9:16 poster grid or list view. Both
-  roots and subfolders expose hover/focus-revealed action menus and right-click
-  context menus; a rail row swaps its count for the menu button on hover.
+  stacking cleanly below `md`) with a matching results panel: the same
+  `rounded-xl` border and `bg-card` surface, separated by the library `gap-3`.
+  The folder title, toolbars, grid or list, empty state, and selection dock
+  all live inside that panel. Poster tiles stay unframed. Inside the panel, a
+  breadcrumb location bar sits with a consolidated filter popover (`筛选`)
+  beside search (`/`) / sort / select-all, unified `prune_missing` refresh
+  semantics, and a 9:16 poster grid or list view. Both roots and subfolders
+  expose hover/focus-revealed action menus and right-click context menus; a
+  rail row swaps its count for the menu button on hover.
 - The library toolbar has two fixed rows above the results pane: location
   (breadcrumbs with the current folder as the heading, then item count, size,
   and duration, with folder actions on the right) and view (search, filter,

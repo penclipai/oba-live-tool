@@ -1,3 +1,5 @@
+import multiprocessing
+
 try:
     from .server import main
 except ImportError:
@@ -5,4 +7,5 @@ except ImportError:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())

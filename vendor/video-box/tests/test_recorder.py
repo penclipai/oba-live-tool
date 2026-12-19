@@ -266,8 +266,13 @@ class RecorderInvariantTests(unittest.TestCase):
             timeout=20,
         )
 
-        bad_ffmpeg = self._data_dir / "bad_ffmpeg.bat"
-        bad_ffmpeg.write_text("@echo remux boom 1>&2\r\n@exit /b 1\r\n", encoding="utf-8")
+        if os.name == "nt":
+            bad_ffmpeg = self._data_dir / "bad_ffmpeg.bat"
+            bad_ffmpeg.write_text("@echo remux boom 1>&2\r\n@exit /b 1\r\n", encoding="utf-8")
+        else:
+            bad_ffmpeg = self._data_dir / "bad_ffmpeg.sh"
+            bad_ffmpeg.write_text("#!/bin/sh\necho remux boom >&2\nexit 1\n", encoding="utf-8")
+            bad_ffmpeg.chmod(0o755)
 
         assets = AssetStore(self._data_dir, lambda: str(bad_ffmpeg), lambda: self.ffprobe)
         asset = assets.begin_writing_asset(

@@ -18,8 +18,17 @@ const SETTINGS_TIMEOUT_MS = 45000
 const CONTROL_TIMEOUT_MS = 15000
 const SHUTDOWN_TIMEOUT_MS = 5000
 const PREVIEW_TIMEOUT_MS = 8000
+const RELAY_SUPPORTED_PLATFORMS = new Set(['win32', 'darwin', 'linux'])
 
 type RelayErrorCode = NonNullable<RelayServiceStatus['errorCode']>
+
+export function isRelayPlatformSupported(platform: NodeJS.Platform = process.platform) {
+  return RELAY_SUPPORTED_PLATFORMS.has(platform)
+}
+
+export function sidecarExecutableName(platform: NodeJS.Platform = process.platform) {
+  return platform === 'win32' ? 'video-box.exe' : 'video-box'
+}
 
 class RelayRequestError extends Error {
   constructor(
@@ -39,7 +48,7 @@ export class VideoRelayService {
   private port: number | null = null
 
   get supported() {
-    return process.platform === 'win32'
+    return isRelayPlatformSupported()
   }
   get panelUrl() {
     return `http://127.0.0.1:${this.getPort()}/`
@@ -178,6 +187,7 @@ export class VideoRelayService {
       {
         cwd: dataDir,
         windowsHide: true,
+        detached: process.platform !== 'win32',
         stdio: 'ignore',
         env: { ...process.env, VIDEO_BOX_DATA_DIR: dataDir },
       },
@@ -567,7 +577,7 @@ export class VideoRelayService {
             windowsHide: true,
             stdio: 'ignore',
           })
-        else child.kill('SIGTERM')
+        else this.signalOwnedChild(child, 'SIGTERM')
       } catch {
         /* best effort for an owned pid only */
       }
@@ -576,7 +586,27 @@ export class VideoRelayService {
       this.clearChild(child, true)
       return true
     }
+    if (process.platform !== 'win32' && child.pid) {
+      try {
+        this.signalOwnedChild(child, 'SIGKILL')
+      } catch {
+        /* best effort for an owned pid only */
+      }
+      if (await this.waitForExit(child, 2000)) {
+        this.clearChild(child, true)
+        return true
+      }
+    }
     return false
+  }
+
+  private signalOwnedChild(child: ChildProcess, signal: NodeJS.Signals) {
+    if (!child.pid) return
+    try {
+      process.kill(-child.pid, signal)
+    } catch {
+      child.kill(signal)
+    }
   }
 
   private waitForExit(child: ChildProcess, timeoutMs: number) {
@@ -606,7 +636,7 @@ export class VideoRelayService {
   }
 
   private getExecutablePath() {
-    const executable = path.join(this.getResourceRoot(), 'video-box.exe')
+    const executable = path.join(this.getResourceRoot(), sidecarExecutableName())
     return fs.existsSync(executable) ? executable : null
   }
 
@@ -754,7 +784,7 @@ export class VideoRelayService {
       panelUrl: `http://127.0.0.1:${port}/`,
       port,
       state: 'stopped',
-      error: '转播功能当前仅支持 Windows。',
+      error: '当前系统暂不支持转播功能。',
       errorCode: 'unsupported',
     }
   }

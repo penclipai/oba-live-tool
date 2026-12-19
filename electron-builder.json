@@ -9,6 +9,13 @@
   "files": ["dist-electron", "dist"],
   "mac": {
     "artifactName": "${productName}_${version}_macos_${arch}.${ext}",
+    "extraResources": [
+      {
+        "from": "build/video-box-runtime-${arch}",
+        "to": "video-box",
+        "filter": ["video-box", "_internal/**", "LICENSE.txt", "NOTICE.txt", "README.txt"]
+      }
+    ],
     "target": [
       {
         "target": "dmg",

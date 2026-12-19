@@ -46,6 +46,11 @@ try:
 except ImportError:  # pragma: no cover - Windows distribution path uses msvcrt.
     msvcrt = None  # type: ignore[assignment]
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - POSIX distribution path uses fcntl.
+    fcntl = None  # type: ignore[assignment]
+
 
 if getattr(sys, "frozen", False):
     BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
@@ -93,8 +98,28 @@ OUTPUT_MODES = {"auto", "hls", "transcode", "flv"}
 HLS_CONTENT_TYPE = "application/vnd.apple.mpegurl; charset=utf-8"
 FLV_CONTENT_TYPE = "video/x-flv"
 TS_CONTENT_TYPE = "video/mp2t"
-VENDORED_FFMPEG = Path("vendor") / "ffmpeg" / "bin" / "ffmpeg.exe"
-VENDORED_FFPROBE = Path("vendor") / "ffmpeg" / "bin" / "ffprobe.exe"
+def executable_name(name: str) -> str:
+    return f"{name}.exe" if sys.platform.startswith("win") else name
+
+
+def ffmpeg_binary_name() -> str:
+    return executable_name("ffmpeg")
+
+
+def ffprobe_binary_name() -> str:
+    return executable_name("ffprobe")
+
+
+def vendored_ffmpeg_relpath() -> Path:
+    return Path("vendor") / "ffmpeg" / "bin" / ffmpeg_binary_name()
+
+
+def vendored_ffprobe_relpath() -> Path:
+    return Path("vendor") / "ffmpeg" / "bin" / ffprobe_binary_name()
+
+
+VENDORED_FFMPEG = vendored_ffmpeg_relpath()
+VENDORED_FFPROBE = vendored_ffprobe_relpath()
 LOCAL_CONTROL_HOST = "127.0.0.1"
 MEDIA_MIME_TYPES = {
     ".mp4": "video/mp4",
@@ -566,6 +591,14 @@ def acquire_instance_lock(port: int) -> bool:
         if msvcrt is not None:
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            leftover_dir = Path(str(INSTANCE_LOCK_FILE) + ".dir")
+            if leftover_dir.is_dir():
+                try:
+                    leftover_dir.rmdir()
+                except OSError:
+                    pass
         else:
             try:
                 os.mkdir(str(INSTANCE_LOCK_FILE) + ".dir")
@@ -591,6 +624,11 @@ def release_instance_lock() -> None:
         if msvcrt is not None:
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        else:
+            leftover_dir = Path(str(INSTANCE_LOCK_FILE) + ".dir")
+            leftover_dir.rmdir()
     except OSError:
         pass
     finally:
@@ -1623,16 +1661,18 @@ def capture_preview_frame(input_url: str, settings: ProxySettings) -> dict[str, 
 
 
 def find_ffmpeg() -> str:
+    vendored = vendored_ffmpeg_relpath()
+    binary_name = ffmpeg_binary_name()
     if getattr(sys, "frozen", False):
-        bundled_ffmpeg = BUNDLE_ROOT / VENDORED_FFMPEG
+        bundled_ffmpeg = BUNDLE_ROOT / vendored
         if bundled_ffmpeg.is_file():
             return str(bundled_ffmpeg)
-        raise RuntimeError("冻结版缺少已打包的 ffmpeg：_internal/vendor/ffmpeg/bin/ffmpeg.exe。")
+        raise RuntimeError(f"冻结版缺少已打包的 ffmpeg：_internal/vendor/ffmpeg/bin/{binary_name}。")
     candidates = [
-        PROJECT_ROOT / VENDORED_FFMPEG,
-        BUNDLE_ROOT / VENDORED_FFMPEG,
-        Path(__file__).resolve().parents[3] / "build" / "video-box-runtime" / "_internal" / VENDORED_FFMPEG,
-        RECORDER_ROOT / "ffmpeg" / "ffmpeg.exe",
+        PROJECT_ROOT / vendored,
+        BUNDLE_ROOT / vendored,
+        Path(__file__).resolve().parents[3] / "build" / "video-box-runtime" / "_internal" / vendored,
+        RECORDER_ROOT / "ffmpeg" / binary_name,
     ]
     for candidate in candidates:
         if candidate.exists():
@@ -1640,24 +1680,26 @@ def find_ffmpeg() -> str:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError(
-            "未找到 ffmpeg。请重新打包含 vendor/ffmpeg/bin/ffmpeg.exe 的发行版，"
+            f"未找到 ffmpeg。请重新打包含 vendor/ffmpeg/bin/{binary_name} 的发行版，"
             "或安装 ffmpeg 并加入 PATH。"
         )
     return ffmpeg
 
 
 def find_ffprobe() -> str:
+    vendored = vendored_ffprobe_relpath()
+    binary_name = ffprobe_binary_name()
     if getattr(sys, "frozen", False):
-        bundled = BUNDLE_ROOT / VENDORED_FFPROBE
+        bundled = BUNDLE_ROOT / vendored
         if bundled.is_file():
             return str(bundled)
-        raise RuntimeError("冻结版缺少已打包的 ffprobe：_internal/vendor/ffmpeg/bin/ffprobe.exe。")
+        raise RuntimeError(f"冻结版缺少已打包的 ffprobe：_internal/vendor/ffmpeg/bin/{binary_name}。")
     candidates = [
-        Path(find_ffmpeg()).with_name("ffprobe.exe"),
-        PROJECT_ROOT / VENDORED_FFPROBE,
-        BUNDLE_ROOT / VENDORED_FFPROBE,
-        Path(__file__).resolve().parents[3] / "build" / "video-box-runtime" / "_internal" / VENDORED_FFPROBE,
-        RECORDER_ROOT / "ffmpeg" / "ffprobe.exe",
+        Path(find_ffmpeg()).with_name(binary_name),
+        PROJECT_ROOT / vendored,
+        BUNDLE_ROOT / vendored,
+        Path(__file__).resolve().parents[3] / "build" / "video-box-runtime" / "_internal" / vendored,
+        RECORDER_ROOT / "ffmpeg" / binary_name,
     ]
     for candidate in candidates:
         if candidate.exists():

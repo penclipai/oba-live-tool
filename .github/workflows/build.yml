@@ -21,7 +21,7 @@ jobs:
     strategy:
       matrix:
         # macos-13 采用 intel 架构，见 https://docs.github.com/en/actions/using-github-hosted-runners/using-github-hosted-runners/about-github-hosted-runners#standard-github-hosted-runners-for-public-repositories
-        os: [macos-latest, windows-latest] # os: [macos-latest, windows-latest, macos-13] 
+        os: [macos-latest, windows-latest] # os: [macos-latest, windows-latest, macos-13]
 
     steps:
       - name: Checkout Code
@@ -35,10 +35,20 @@ jobs:
           node-version: lts/*
 
       - name: Setup Python for relay runtime
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' || runner.os == 'macOS'
         uses: actions/setup-python@v5
         with:
-          python-version: '3.14.3'
+          python-version: "3.14.3"
+
+      - name: Install Rosetta for the Intel macOS relay runtime
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: sudo softwareupdate --install-rosetta --agree-to-license
+
+      - name: Verify both macOS Python architectures
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          python -c "import platform; assert platform.machine() == 'arm64', platform.machine()"
+          arch -x86_64 python -c "import platform; assert platform.machine() == 'x86_64', platform.machine()"
 
       - name: install pnpm
         uses: pnpm/action-setup@v4
@@ -55,14 +65,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build macOS release files
-        run: pnpm build:app && pnpm exec electron-builder --publish never
+        run: pnpm build
         if: runner.os == 'macOS'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
-        with: 
+        with:
           name: release_on_${{ matrix. os }}
           path: |
             release/*/*.exe

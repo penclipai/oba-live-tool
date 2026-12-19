@@ -60,19 +60,31 @@ function harness({
   fetchImpl = async () => response(),
   shellImpl = async () => {},
   sourceText,
+  platform = 'win32',
 } = {}) {
   const children = []
   const timers = []
+  const spawnedExecutables = []
   let spawned = false
   const processMock = {
     ...process,
-    platform: 'win32',
+    platform,
     resourcesPath: 'resources',
     env: {},
     default: null,
+    kill(pid, signal) {
+      const owned = children.find(child => child.pid === Math.abs(pid))
+      if (owned) {
+        owned.killed = true
+        owned.signalCode = signal ?? 'SIGTERM'
+        owned.emit('exit')
+      }
+      return true
+    },
   }
   processMock.default = processMock
   const spawn = executable => {
+    spawnedExecutables.push(executable)
     if (executable === 'taskkill') {
       const owned = children.at(-1)
       if (owned) {
@@ -89,8 +101,10 @@ function harness({
       signalCode: null,
       killed: false,
       pid: children.length + 100,
-      kill() {
+      kill(signal) {
         child.killed = true
+        child.signalCode = signal ?? 'SIGTERM'
+        child.emit('exit')
       },
     })
     children.push(child)
@@ -98,7 +112,10 @@ function harness({
   }
   const files = {}
   const fsMock = {
-    existsSync: target => target in files || String(target).endsWith('video-box.exe'),
+    existsSync: target => {
+      const name = path.basename(String(target))
+      return target in files || name === 'video-box.exe' || name === 'video-box'
+    },
     mkdirSync() {},
     readFileSync: target => {
       if (!(target in files)) throw new Error('ENOENT')
@@ -149,9 +166,12 @@ function harness({
   vm.runInNewContext(source, context, { filename: serviceFile })
   return {
     Service: module.exports.VideoRelayService,
+    sidecarExecutableName: module.exports.sidecarExecutableName,
+    isRelayPlatformSupported: module.exports.isRelayPlatformSupported,
     children,
     timers,
     files,
+    spawnedExecutables,
     get spawned() {
       return spawned
     },
@@ -601,4 +621,47 @@ test('setPort restores monitor heartbeat after sidecar restart and reports pendi
   assert.equal(pendingRes.monitorRestored, false)
   assert.equal(pendingRes.monitorRestorePending, true)
   assert.match(pendingRes.monitorRestoreError ?? '', /恢复自动巡检/)
+})
+
+test('relay platform helpers accept Windows, macOS, and Linux executable names', () => {
+  const h = harness()
+  assert.equal(h.isRelayPlatformSupported('win32'), true)
+  assert.equal(h.isRelayPlatformSupported('darwin'), true)
+  assert.equal(h.isRelayPlatformSupported('linux'), true)
+  assert.equal(h.isRelayPlatformSupported('aix'), false)
+  assert.equal(h.sidecarExecutableName('win32'), 'video-box.exe')
+  assert.equal(h.sidecarExecutableName('darwin'), 'video-box')
+  assert.equal(h.sidecarExecutableName('linux'), 'video-box')
+})
+
+test('macOS and Linux hosts can start the sidecar when the platform runtime is present', async () => {
+  for (const platform of ['darwin', 'linux']) {
+    const h = harness({
+      platform,
+      fetchImpl: async (_url, _options, state) => (state.spawned ? response() : refused()),
+    })
+    const service = new h.Service()
+    service.sleep = async () => {}
+    const status = await service.status()
+    assert.equal(status.supported, true)
+    assert.notEqual(status.error, '转播功能当前仅支持 Windows。')
+    const started = await service.start()
+    assert.equal(started.state, 'running')
+    assert.equal(h.spawned, true)
+    assert.equal(path.basename(h.spawnedExecutables[0]), 'video-box')
+    await service.cleanup()
+    assert.equal(service.child, null)
+  }
+})
+
+test('Windows hosts still launch video-box.exe', async () => {
+  const h = harness({
+    platform: 'win32',
+    fetchImpl: async (_url, _options, state) => (state.spawned ? response() : refused()),
+  })
+  const service = new h.Service()
+  service.sleep = async () => {}
+  const started = await service.start()
+  assert.equal(started.state, 'running')
+  assert.equal(path.basename(h.spawnedExecutables[0]), 'video-box.exe')
 })

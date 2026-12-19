@@ -120,8 +120,15 @@ function loadServices({
   NotificationMock.isSupported = () => true
 
   const fsMock = {
-    existsSync: p =>
-      Object.hasOwn(files, p) || existingSet.has(p) || String(p).endsWith('video-box.exe'),
+    existsSync: p => {
+      const name = path.basename(String(p))
+      return (
+        Object.hasOwn(files, p) ||
+        existingSet.has(p) ||
+        name === 'video-box.exe' ||
+        name === 'video-box'
+      )
+    },
     mkdirSync() {},
     readFileSync: p => {
       if (Object.hasOwn(files, p)) return files[p]
@@ -537,9 +544,9 @@ test('deleteSubfolder respects busy dry-run 409, preserves index on OS trash err
 })
 
 test('openDirectory allows only registered roots or subfolders and rejects outside paths', async () => {
-  const rootDir = 'D:\\recordings'
-  const subDir = 'D:\\recordings\\Douyin'
-  const outsideDir = 'C:\\Windows\\System32'
+  const rootDir = path.resolve('recordings-lib')
+  const subDir = path.join(rootDir, 'Douyin')
+  const outsideDir = path.resolve('outside-system32')
   const h = loadServices({
     existsPaths: [rootDir, subDir, outsideDir],
     fetchImpl: async url => {

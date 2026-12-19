@@ -13,6 +13,29 @@ import { STORAGE_KEYS } from '@/utils/storage'
 
 const RECORDER_POLL_INTERVAL_MS = 2500
 
+// Narrowest 9:16 poster in the asset grid, in px. Matches ASSET_GRID_SIZE_* in recorderModel.
+const ASSET_GRID_SIZE_MIN = 88
+const ASSET_GRID_SIZE_MAX = 200
+const ASSET_GRID_SIZE_DEFAULT = 104
+// Until persist version 2 the same setting was the width of a 16:9 card.
+const LEGACY_ASSET_GRID_SIZE_DEFAULT = 230
+
+function clampAssetGridSize(size: number): number {
+  if (!Number.isFinite(size)) return ASSET_GRID_SIZE_DEFAULT
+  return Math.min(ASSET_GRID_SIZE_MAX, Math.max(ASSET_GRID_SIZE_MIN, Math.round(size)))
+}
+
+export function migrateRecorderUiState(persisted: unknown, version: number): unknown {
+  if (version !== 1 || typeof persisted !== 'object' || persisted === null) return {}
+  const state = { ...(persisted as Record<string, unknown>) }
+  if (typeof state.assetGridSize === 'number') {
+    state.assetGridSize = clampAssetGridSize(
+      (state.assetGridSize * ASSET_GRID_SIZE_DEFAULT) / LEGACY_ASSET_GRID_SIZE_DEFAULT,
+    )
+  }
+  return state
+}
+
 export type RecorderMainTab = 'monitor' | 'assets'
 export type MonitorFilterTab = 'all' | 'recording' | 'monitoring' | 'paused' | 'error'
 export type AssetViewMode = 'grid' | 'table'
@@ -147,7 +170,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
       monitorSearchQuery: '',
       addRoomQuality: null,
       assetViewMode: 'grid',
-      assetGridSize: 230,
+      assetGridSize: ASSET_GRID_SIZE_DEFAULT,
       collapsedDirs: {},
       playbackRate: 1,
       logExpanded: false,
@@ -212,12 +235,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
       setMonitorSearchQuery: monitorSearchQuery => set({ monitorSearchQuery }),
       setAddRoomQuality: addRoomQuality => set({ addRoomQuality }),
       setAssetViewMode: assetViewMode => set({ assetViewMode }),
-      setAssetGridSize: size =>
-        set({
-          assetGridSize: Number.isFinite(size)
-            ? Math.min(400, Math.max(160, Math.round(size)))
-            : 230,
-        }),
+      setAssetGridSize: size => set({ assetGridSize: clampAssetGridSize(size) }),
       toggleDirectoryCollapsed: dirId =>
         set(state => ({
           collapsedDirs: {
@@ -362,7 +380,9 @@ export const useRecorderStore = create<RecorderStoreState>()(
     }),
     {
       name: STORAGE_KEYS.RECORDER_UI,
-      version: 1,
+      version: 2,
+      migrate: (persisted, version) =>
+        migrateRecorderUiState(persisted, version) as RecorderStoreState,
       partialize: state => ({
         activeTab: state.activeTab,
         monitorFilterTab: state.monitorFilterTab,

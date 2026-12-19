@@ -54,15 +54,47 @@ accessible names for icon-only controls.
 - Reuse existing semantic tokens (`background`, `card`, `muted`, `border`,
   `destructive`) with zero side-stripe borders, gradient text, or decorative
   glassmorphism.
+- Quiet chrome, loud content. Surfaces have one level: flat `rounded-xl`
+  bordered panels (`panelClass`) with no shadow and no card inside a card. Only
+  layers that float over content (menus, dialogs, toasts, the selection dock)
+  cast a shadow. Shared pieces live in `src/pages/Recorder/recorderUi.tsx`.
+- Chrome is fixed and content scrolls inside it. Toolbars, sheet headers, and
+  sheet footers never scroll away; each pane scrolls on its own with
+  `overscroll-contain` and the thin `scrollbar-quiet` scrollbar.
+- Each view has one filled primary action (`添加房间`, `保存…`, `无损截取片段`).
+  Everything else is a ghost or outline control; icon-only controls carry an
+  accessible name and a tooltip.
+- Status is a `StatusDot` plus explicit text, never colour alone: emerald for
+  recording or healthy, sky for live or notify, amber for warnings, red for
+  errors and destructive actions, muted for paused. Status chips are soft tints
+  (`bg-*-500/10`), not saturated badges.
 - Room monitoring uses a single bordered list with `divide-y` operational rows
   (`tabular-nums` for timers, bitrates, and byte counters) rather than
-  repetitive stacked cards.
-- Media assets pair a compact left directory navigation rail (`w-56` to `w-64`,
+  repetitive stacked cards. Each row reads left to right as status dot, name
+  and platform, coloured status line, telemetry, mode select, record control,
+  note, then icon actions. Controls have fixed widths so they align down the
+  list; the list scrolls inside its panel.
+- Sheets share one anatomy: fixed header, one scrolling body of titled
+  `SheetSection`s separated by hairlines (no bordered boxes), fixed footer with
+  the primary action on the right and any destructive action on the left.
+- Confirmations open with a `ConfirmIcon` and finish on a red
+  `destructiveActionClass` button whenever the action deletes or discards
+  something. Empty results use the dashed `EmptyState` with one next step.
+- Media assets pair a compact left directory navigation rail (`w-56` to `w-60`,
   stacking cleanly below `md`) with a breadcrumb location bar, a consolidated
   filter popover (`筛选`) beside search (`/`) / sort / select-all, unified
   `prune_missing` refresh semantics, and a 9:16 poster grid or list view. Both
   roots and subfolders expose hover/focus-revealed action menus and right-click
-  context menus.
+  context menus; a rail row swaps its count for the menu button on hover.
+- The library toolbar has two fixed rows above the results pane: location
+  (breadcrumbs with the current folder as the heading, then item count, size,
+  and duration, with folder actions on the right) and view (search, filter,
+  poster size, sort, select-all, grid/list toggle). Active filters appear as
+  removable chips on a third row only while a filter is set.
+- A selection raises a dark floating dock at the bottom of the results pane
+  (`role="toolbar"`: star, tag, move, merge, delete, clear). It overlays the
+  pane instead of pushing the grid down, and the pane gains bottom padding so
+  the last row stays reachable.
 - The asset grid is a uniform wall of 9:16 posters, not a masonry or justified
   layout: recordings are almost all portrait, and a fixed reading order keeps
   Shift range selection, merge order, arrow-key navigation, and drag sources
@@ -87,6 +119,9 @@ accessible names for icon-only controls.
   the HTML5 player (with explicit high-contrast light controls on its
   `bg-zinc-950` toolbar), current-frame cover picker, lossless Quick Trim bar
   with live duration preview, `.srt` cue navigation, and disk location actions.
+  Portrait video sits in a full-height stage on the left with the details
+  scrolling beside it, so trimming never needs a scroll; landscape and audio
+  stack the stage above the details.
 - Always supply explicit single-line labels inside `<SelectValue>` whenever
   `<SelectItem>` includes multi-line descriptions.
 - Live-start PushPlus alerts live inside `/recorder`: background polling

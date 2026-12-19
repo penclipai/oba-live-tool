@@ -1,11 +1,14 @@
-import { Film, Loader2, Save, Trash2 } from 'lucide-react'
+import { AlertTriangle, Film, Loader2, Save, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { MediaAsset, RecorderRoomTask, RecorderUpdateTaskInput } from 'shared/electron-api'
-import { Badge } from '@/components/ui/badge'
+import type {
+  MediaAsset,
+  RecorderRoomState,
+  RecorderRoomTask,
+  RecorderUpdateTaskInput,
+} from 'shared/electron-api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   Select,
   SelectContent,
@@ -17,7 +20,6 @@ import {
   Sheet,
   SheetContent,
   SheetDescription,
-  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
@@ -33,6 +35,18 @@ import {
   roomModeToFlags,
   roomStateLabel,
 } from './recorderModel'
+import {
+  fieldHintClass,
+  fieldLabelClass,
+  SettingRow,
+  SheetSection,
+  StatusDot,
+  type StatusTone,
+  sheetBodyClass,
+  sheetContentClass,
+  sheetFooterClass,
+  sheetHeaderClass,
+} from './recorderUi'
 
 interface RoomInspectorSheetProps {
   task: RecorderRoomTask | null
@@ -69,6 +83,27 @@ const remuxChoices = [
   { value: 'yes', label: '结束后自动无损转 MP4' },
   { value: 'no', label: '保留原容器，不自动转换' },
 ]
+
+// `md:text-xs` is required because the shared Input sets `md:text-sm`, which a bare `text-xs` cannot override.
+const monoInputClass = 'font-mono text-xs tabular-nums md:text-xs'
+
+const quietDestructiveClass =
+  'text-red-600 hover:bg-red-500/10 hover:text-red-600 dark:text-red-400 dark:hover:text-red-400'
+
+const neutralPillClass = 'bg-muted text-muted-foreground'
+const transitionalPillClass = 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+
+const ROOM_STATE_PILL: Record<RecorderRoomState, { tone: StatusTone; className: string }> = {
+  recording: {
+    tone: 'recording',
+    className: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+  },
+  starting: { tone: 'warning', className: transitionalPillClass },
+  stopping: { tone: 'warning', className: transitionalPillClass },
+  error: { tone: 'error', className: 'bg-red-500/10 text-red-700 dark:text-red-300' },
+  monitoring: { tone: 'idle', className: neutralPillClass },
+  idle: { tone: 'off', className: neutralPillClass },
+}
 
 export function RoomInspectorSheet({
   task,
@@ -157,272 +192,281 @@ export function RoomInspectorSheet({
     }
   }
 
+  const statePill = task ? (ROOM_STATE_PILL[task.state] ?? ROOM_STATE_PILL.idle) : null
+
   return (
     <Sheet open={task !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full p-0 sm:max-w-lg">
-        {task && (
+      <SheetContent side="right" className={cn(sheetContentClass, 'sm:max-w-lg')}>
+        {task && statePill && (
           <>
-            <SheetHeader className="border-b px-5 py-4">
-              <div className="flex items-center gap-2 pr-8">
-                <SheetTitle className="truncate">{roomDisplayName(task)}</SheetTitle>
-                <Badge
-                  variant={task.state === 'error' ? 'destructive' : 'secondary'}
+            <SheetHeader className={sheetHeaderClass}>
+              <div className="flex min-w-0 items-center gap-2">
+                <SheetTitle className="truncate text-base">{roomDisplayName(task)}</SheetTitle>
+                <span
                   className={cn(
-                    task.state === 'recording' &&
-                      'border-transparent bg-emerald-600 text-white dark:bg-emerald-500 dark:text-emerald-950',
+                    'inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium',
+                    statePill.className,
                   )}
                 >
+                  <StatusDot tone={statePill.tone} pulse={task.state === 'recording'} />
                   {roomStateLabel(task.state)}
-                </Badge>
+                </span>
               </div>
-              <SheetDescription className="truncate font-mono text-xs">
-                {task.platform || '未知平台'} · {task.room_url}
+              <SheetDescription className="flex min-w-0 items-center gap-1.5 text-xs">
+                <span className="shrink-0">{task.platform || '未知平台'}</span>
+                <span aria-hidden="true">·</span>
+                <span className="truncate font-mono">{task.room_url}</span>
               </SheetDescription>
             </SheetHeader>
 
-            <ScrollArea className="flex-1 px-5 py-4">
-              <div className="space-y-5">
-                {task.error && (
-                  <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-                    {task.error}
-                  </div>
-                )}
+            <div className={sheetBodyClass}>
+              {task.error && (
+                <div className="mt-5 flex items-start gap-2 rounded-lg bg-red-500/10 px-3 py-2.5 text-xs leading-relaxed text-red-700 dark:text-red-300">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0 break-words">{task.error}</span>
+                </div>
+              )}
 
-                <div className="space-y-3">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="room-custom-name" className="text-xs">
-                        房间别名
-                      </Label>
-                      <Input
-                        id="room-custom-name"
-                        value={customName}
-                        onChange={e => setCustomName(e.target.value)}
-                        placeholder={task.anchor_name || '留空则显示主播名'}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">清晰度</Label>
-                      <Select value={quality} onValueChange={setQuality}>
-                        <SelectTrigger className="w-full">
-                          <SelectValue>
-                            {qualityChoices.find(q => q.value === quality)?.label}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {qualityChoices.map(choice => (
-                            <SelectItem key={choice.value} value={choice.value}>
-                              {choice.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">录制格式</Label>
-                      <Select value={format} onValueChange={setFormat}>
-                        <SelectTrigger className="w-full">
-                          <SelectValue>
-                            {formatChoices.find(f => f.value === format)?.label}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {formatChoices.map(choice => (
-                            <SelectItem key={choice.value} value={choice.value}>
-                              {choice.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">自动无损转 MP4</Label>
-                      <Select value={remuxMode} onValueChange={setRemuxMode}>
-                        <SelectTrigger className="w-full">
-                          <SelectValue>
-                            {remuxChoices.find(r => r.value === remuxMode)?.label}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {remuxChoices.map(choice => (
-                            <SelectItem key={choice.value} value={choice.value}>
-                              {choice.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="room-split-minutes" className="text-xs">
-                        单房分段时长（分钟，留空跟随全局）
-                      </Label>
-                      <Input
-                        id="room-split-minutes"
-                        type="number"
-                        min={1}
-                        max={1440}
-                        value={splitMinutes}
-                        onChange={e => setSplitMinutes(e.target.value)}
-                        placeholder="跟随全局设置"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="room-proxy-override" className="text-xs">
-                        单独代理地址（可选）
-                      </Label>
-                      <Input
-                        id="room-proxy-override"
-                        value={proxyOverride}
-                        onChange={e => setProxyOverride(e.target.value)}
-                        placeholder="如 127.0.0.1:7890"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">运行模式</Label>
-                      <Select value={roomMode} onValueChange={val => setRoomMode(val as RoomMode)}>
-                        <SelectTrigger className="w-full">
-                          <SelectValue>
-                            {ROOM_MODE_OPTIONS.find(opt => opt.value === roomMode)?.label}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {ROOM_MODE_OPTIONS.map(opt => (
-                            <SelectItem key={opt.value} value={opt.value}>
-                              <div className="flex flex-col">
-                                <span>{opt.label}</span>
-                                <span className="text-xs text-muted-foreground">
-                                  {opt.description}
-                                </span>
-                              </div>
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      {task.last_notified_at && (
-                        <p className="text-xs text-muted-foreground">
-                          最近推送：{new Date(task.last_notified_at * 1000).toLocaleString()}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
+              <SheetSection title="基本设置">
+                <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <Label htmlFor="room-cookie-override" className="text-xs">
-                        房间独立 Cookie（优先于平台共享池）
-                      </Label>
-                      {task.cookie_override === 'configured' && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-6 px-2 text-xs text-destructive"
-                          disabled={saving}
-                          onClick={() => void handleClearCookieOverride()}
-                        >
-                          <Trash2 className="mr-1 h-3 w-3" />
-                          清除独立 Cookie
-                        </Button>
-                      )}
-                    </div>
-                    <Textarea
-                      id="room-cookie-override"
-                      rows={2}
-                      value={cookieOverride}
-                      onChange={e => {
-                        setCookieOverride(e.target.value)
-                        setCookieTouched(true)
-                      }}
-                      placeholder={
-                        task.cookie_override === 'configured'
-                          ? '已配置独立 Cookie；留空保存不会覆盖'
-                          : '留空则自动读取该平台的共享 Cookie'
-                      }
+                    <Label htmlFor="room-custom-name" className={fieldLabelClass}>
+                      房间别名
+                    </Label>
+                    <Input
+                      id="room-custom-name"
+                      value={customName}
+                      onChange={e => setCustomName(e.target.value)}
+                      placeholder={task.anchor_name || '留空则显示主播名'}
                     />
                   </div>
-                </div>
-
-                <div className="space-y-2 border-t pt-4">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-sm font-medium">已录制素材（{roomAssets.length}）</h4>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="room-quality-select" className={fieldLabelClass}>
+                      清晰度
+                    </Label>
+                    <Select value={quality} onValueChange={setQuality}>
+                      <SelectTrigger id="room-quality-select" className="w-full">
+                        <SelectValue>
+                          {qualityChoices.find(q => q.value === quality)?.label}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {qualityChoices.map(choice => (
+                          <SelectItem key={choice.value} value={choice.value}>
+                            {choice.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                   </div>
-                  {roomAssets.length === 0 ? (
-                    <div className="rounded-md bg-muted/40 px-3 py-3 text-xs text-muted-foreground">
-                      该房间暂无已保存的视频素材。
-                    </div>
-                  ) : (
-                    <div className="divide-y rounded-md border">
-                      {roomAssets.slice(0, 6).map(asset => (
-                        <button
-                          key={asset.id}
-                          type="button"
-                          onClick={() => onOpenAsset(asset)}
-                          className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/50"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <Film className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                            <span className="truncate font-medium">
-                              {asset.title || asset.anchor_name}
-                            </span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2 font-mono tabular-nums text-muted-foreground">
-                            <span>{asset.container.toUpperCase()}</span>
-                            <span>{formatDurationSec(asset.duration_sec)}</span>
-                            <span>{formatBytes(asset.size_bytes)}</span>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
 
-                <div className="space-y-2 border-t pt-4">
-                  <h4 className="text-sm font-medium">房间事件记录</h4>
-                  {roomLogs.length === 0 ? (
-                    <div className="rounded-md bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
-                      暂无事件记录。
-                    </div>
-                  ) : (
-                    <div className="max-h-40 overflow-y-auto rounded-md border bg-muted/20 p-2 font-mono text-xs">
-                      {roomLogs.map(entry => (
-                        <div
-                          key={entry.seq}
-                          className={
-                            entry.level === 'error'
-                              ? 'py-0.5 text-destructive'
-                              : 'py-0.5 text-muted-foreground'
-                          }
-                        >
-                          [{new Date(entry.time * 1000).toLocaleTimeString()}] {entry.message}
-                        </div>
+                <SettingRow
+                  htmlFor="room-mode-select"
+                  label="运行模式"
+                  hint={
+                    task.last_notified_at ? (
+                      <>
+                        最近推送：
+                        <span className="font-mono tabular-nums">
+                          {new Date(task.last_notified_at * 1000).toLocaleString()}
+                        </span>
+                      </>
+                    ) : undefined
+                  }
+                >
+                  <Select value={roomMode} onValueChange={val => setRoomMode(val as RoomMode)}>
+                    <SelectTrigger id="room-mode-select" className="w-40">
+                      <SelectValue>
+                        {ROOM_MODE_OPTIONS.find(opt => opt.value === roomMode)?.label}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      {ROOM_MODE_OPTIONS.map(opt => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          <div className="flex flex-col">
+                            <span>{opt.label}</span>
+                            <span className="text-xs text-muted-foreground">{opt.description}</span>
+                          </div>
+                        </SelectItem>
                       ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </ScrollArea>
+                    </SelectContent>
+                  </Select>
+                </SettingRow>
+              </SheetSection>
 
-            <SheetFooter className="border-t px-5 py-3 sm:flex-row sm:justify-end">
+              <SheetSection title="录制参数">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="room-format-select" className={fieldLabelClass}>
+                      录制格式
+                    </Label>
+                    <Select value={format} onValueChange={setFormat}>
+                      <SelectTrigger id="room-format-select" className="w-full">
+                        <SelectValue>
+                          {formatChoices.find(f => f.value === format)?.label}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {formatChoices.map(choice => (
+                          <SelectItem key={choice.value} value={choice.value}>
+                            {choice.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="room-remux-select" className={fieldLabelClass}>
+                      自动无损转 MP4
+                    </Label>
+                    <Select value={remuxMode} onValueChange={setRemuxMode}>
+                      <SelectTrigger id="room-remux-select" className="w-full">
+                        <SelectValue>
+                          {remuxChoices.find(r => r.value === remuxMode)?.label}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {remuxChoices.map(choice => (
+                          <SelectItem key={choice.value} value={choice.value}>
+                            {choice.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                <SettingRow htmlFor="room-split-minutes" label="单房分段时长（分钟，留空跟随全局）">
+                  <Input
+                    id="room-split-minutes"
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={splitMinutes}
+                    onChange={e => setSplitMinutes(e.target.value)}
+                    placeholder="跟随全局设置"
+                    className={cn('h-8 w-32', monoInputClass)}
+                  />
+                </SettingRow>
+              </SheetSection>
+
+              <SheetSection title="网络与 Cookie">
+                <div className="space-y-1.5">
+                  <Label htmlFor="room-proxy-override" className={fieldLabelClass}>
+                    单独代理地址（可选）
+                  </Label>
+                  <Input
+                    id="room-proxy-override"
+                    value={proxyOverride}
+                    onChange={e => setProxyOverride(e.target.value)}
+                    placeholder="如 127.0.0.1:7890"
+                    className={monoInputClass}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex min-h-7 items-center justify-between gap-2">
+                    <Label htmlFor="room-cookie-override" className={fieldLabelClass}>
+                      房间独立 Cookie（优先于平台共享池）
+                    </Label>
+                    {task.cookie_override === 'configured' && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className={cn(
+                          'h-7 gap-1.5 px-2 text-xs [&_svg]:size-3.5',
+                          quietDestructiveClass,
+                        )}
+                        disabled={saving}
+                        onClick={() => void handleClearCookieOverride()}
+                      >
+                        <Trash2 />
+                        清除独立 Cookie
+                      </Button>
+                    )}
+                  </div>
+                  <Textarea
+                    id="room-cookie-override"
+                    rows={2}
+                    value={cookieOverride}
+                    onChange={e => {
+                      setCookieOverride(e.target.value)
+                      setCookieTouched(true)
+                    }}
+                    placeholder={
+                      task.cookie_override === 'configured'
+                        ? '已配置独立 Cookie；留空保存不会覆盖'
+                        : '留空则自动读取该平台的共享 Cookie'
+                    }
+                    className="font-mono text-xs leading-5 md:text-xs"
+                  />
+                </div>
+              </SheetSection>
+
+              <SheetSection title={<span>已录制素材（{roomAssets.length}）</span>}>
+                {roomAssets.length === 0 ? (
+                  <p className={fieldHintClass}>该房间暂无已保存的视频素材。</p>
+                ) : (
+                  <div className="-mx-2">
+                    {roomAssets.slice(0, 6).map(asset => (
+                      <button
+                        key={asset.id}
+                        type="button"
+                        onClick={() => onOpenAsset(asset)}
+                        className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-2 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Film className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          <span className="truncate font-medium">
+                            {asset.title || asset.anchor_name}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-3 font-mono text-muted-foreground tabular-nums">
+                          <span className="w-8">{asset.container.toUpperCase()}</span>
+                          <span className="w-16 text-right">
+                            {formatDurationSec(asset.duration_sec)}
+                          </span>
+                          <span className="w-16 text-right">{formatBytes(asset.size_bytes)}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </SheetSection>
+
+              <SheetSection title="房间事件记录">
+                {roomLogs.length === 0 ? (
+                  <p className={fieldHintClass}>暂无事件记录。</p>
+                ) : (
+                  <div className="max-h-40 overflow-y-auto overscroll-contain scrollbar-quiet rounded-md bg-muted/40 px-3 py-2 font-mono text-xs leading-5 tabular-nums">
+                    {roomLogs.map(entry => (
+                      <div
+                        key={entry.seq}
+                        className={cn(
+                          'break-words',
+                          entry.level === 'error'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-muted-foreground',
+                        )}
+                      >
+                        [{new Date(entry.time * 1000).toLocaleTimeString()}] {entry.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </SheetSection>
+            </div>
+
+            <div className={sheetFooterClass}>
               <Button variant="outline" onClick={() => onOpenChange(false)}>
                 关闭
               </Button>
               <Button disabled={saving || savingDisabled} onClick={() => void handleSave()}>
-                {saving || savingDisabled ? (
-                  <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-                ) : (
-                  <Save className="mr-1.5 h-4 w-4" />
-                )}
+                {saving || savingDisabled ? <Loader2 className="animate-spin" /> : <Save />}
                 保存房间设置
               </Button>
-            </SheetFooter>
+            </div>
           </>
         )}
       </SheetContent>

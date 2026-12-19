@@ -8,7 +8,7 @@
 [![GitHub Release][github release badge]](https://github.com/qiutongxue/oba-live-tool/releases/latest)
 ![GitHub][github license badge]
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/qiutongxue/oba-live-tool)
-
+ 
 </div>
 
 ---
@@ -55,13 +55,6 @@ pnpm build
 # 构建在项目根目录的 /release 文件夹下
 ```
 
-转播/录制后台运行时：
-
-```bash
-pnpm build:relay
-```
-
-Windows 继续使用 `scripts/build-video-box.ps1`，产物为 `build/video-box-runtime/video-box.exe`。macOS 与 Linux 使用 `scripts/build-video-box.mjs`，需要 Python 3.14，产物为 `build/video-box-runtime/video-box`。当前仓库没有 Linux 安装包目标；Linux 下可通过开发启动加载该运行时。
 
 ## 📖 使用方法
 
@@ -86,10 +79,10 @@ Windows 继续使用 `scripts/build-video-box.ps1`，产物为 `build/video-box-
 #### 快捷键
 
 自动弹窗可设置快捷键映射一个或多个商品，按下快捷键后将按照快捷键设置的商品进行弹窗
+  - 快捷键`当且仅当`在自动弹窗页面激活，切换其它页面后将无法使用快捷键（包括全局快捷键）
+  - 全局快捷键：开启全局快捷键后，即使软件最小化后台运行也能正常使用。
+    - 注意：请务必使用**组合快捷键**，且不要和系统或其它软件的常用快捷键相同，避免造成键位冲突。
 
-- 快捷键`当且仅当`在自动弹窗页面激活，切换其它页面后将无法使用快捷键（包括全局快捷键）
-- 全局快捷键：开启全局快捷键后，即使软件最小化后台运行也能正常使用。
-  - 注意：请务必使用**组合快捷键**，且不要和系统或其它软件的常用快捷键相同，避免造成键位冲突。
 
 ### 自动发言
 
@@ -105,6 +98,7 @@ Windows 继续使用 `scripts/build-video-box.ps1`，产物为 `build/video-box-
 > - 老铁可以看看我们的二号链接哦
 > - 宝宝可以看看我们的二号链接哦
 > - 家人们可以看看我们的二号链接哦
+
 
 #### 部分功能说明
 
@@ -127,7 +121,7 @@ Windows 继续使用 `scripts/build-video-box.ps1`，产物为 `build/video-box-
 
 #### 注意事项
 
-- 请预先在自动回复的**设置**里设置好要回复的内容
+- 请预先在自动回复的**设置**里设置好要回复的内容 
 - **关键词回复**和**AI回复**可以同时设置，在同时设置的情况下，若命中了关键词则优先使用关键词回复，未命中情况下才会执行AI回复
   - 若重复的**关键词**出现在多个规则中，优先使用序号靠前的规则
 - 入场、点赞等额外互动消息的自动回复等功能只有把入口设置为**罗盘大屏**时才生效
@@ -138,6 +132,7 @@ Windows 继续使用 `scripts/build-video-box.ps1`，产物为 `build/video-box-
 - 当配置了多条回复内容时，程序会随机选择一条发送
 - 先点击**开始监听**按钮准备开始监听评论消息，监听成功后**开始任务**才能正常执行自动回复。
 
+
 ##### 关键词回复
 
 关键词回复支持使用批量编辑，与自动发言的配置相同，可以在一个文本框中编辑多个关键词回复信息，每行对应一条规则。
@@ -145,14 +140,14 @@ Windows 继续使用 `scripts/build-video-box.ps1`，产物为 `build/video-box-
 在一条规则中，关键词使用 `/` 作为区分，如 `关键词A/关键词B/关键词C`,回复内容用 `|` 作为区分，如 `回复内容a|回复内容b|回复内容c`。关键词和回复内容之间使用 `|` 隔开，且关键词要放在规则首位。
 
 > 如一条规则的文本内容为 `音响/音箱/低音炮|宝宝，咱们的蓝牙音箱在142号连接，您可以划动小黄车去看看|@{用户名} 咱们142号链接就是蓝牙音响哦`
->
+> 
 > 其对应的规则为：关键词：[音响, 音箱, 低音炮]
->
+> 
 > 回复内容1：宝宝，咱们的蓝牙音箱在142号连接，您可以划动小黄车去看看
->
+> 
 > 回复内容2：@{用户名} 咱们142号链接就是蓝牙音响哦
->
-> _注_：`{用户名}`会被自动替换为实际的用户名
+> 
+> *注*：`{用户名}`会被自动替换为实际的用户名
 
 ##### AI回复
 
@@ -177,7 +172,7 @@ Windows 继续使用 `scripts/build-video-box.ps1`，产物为 `build/video-box-
 ## 要求
 
 - 回复格式为：@<nickname第一个字符>*** <你的回复> （注意！：三个星号是必须的）
-  ...
+...
 ```
 
 #### WebSocket 服务
@@ -186,12 +181,14 @@ WebSocket 功能负责将监听到的评论信息广播到所有连接的客户�
 
 发送格式为 JSON 字符串，[类型定义参照这里](https://github.com/qiutongxue/oba-live-tool/blob/3c482728ac94ab33c76e072ed0424f9507a9dc3f/shared/types.d.ts#L84-L171)
 
+
 ### 发红包
 
 ![发红包](./screenshot/HOGNBAO.png)
 目前仅限抖店/百应平台。
 
 > @zuowangyan: 因为红包涉及到金额以免填错，所以建议大家后台自己提前设置好红包，主播可以一键发红包，逻辑是先废除生效红包，然后根据表格内的时间自动选取去发1-6小时生效红包，且为了误触，设计了冷却时间  可以自行修改  比如一分钟内不能再发
+
 
 ### AI 助手
 
@@ -264,4 +261,7 @@ AI 助手只支持文本对话，在使用 AI 助手功能前，请先设置好�
 <!-- badage -->
 
 [github release badge]: https://img.shields.io/github/v/release/qiutongxue/oba-live-tool?style=flat&logo=github&labelColor=%2324292e&color=%231a7f37
+
+
 [github license badge]: https://img.shields.io/badge/license-MIT-5c6bc0?style=flat&labelColor=24292e
+

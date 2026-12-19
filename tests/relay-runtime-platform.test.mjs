@@ -3,7 +3,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { copyRuntimeTree, unixRuntimeTarget } from '../scripts/build-video-box.mjs'
+import {
+  archLaunchPrefix,
+  copyRuntimeTree,
+  macRuntimeBuildPlan,
+  unixRuntimeDirectory,
+  unixRuntimeTarget,
+} from '../scripts/build-video-box.mjs'
+import { macPackageArches, macRuntimeIsComplete } from '../scripts/package-app.mjs'
 
 test('unix runtime archives use platform-native FFmpeg, ffprobe, and Node names', () => {
   const linux = unixRuntimeTarget('linux', 'x64')
@@ -32,6 +39,58 @@ test('unix runtime archives use platform-native FFmpeg, ffprobe, and Node names'
 test('unix runtime builder rejects Windows and unknown architectures', () => {
   assert.throws(() => unixRuntimeTarget('win32', 'x64'), /darwin and linux/)
   assert.throws(() => unixRuntimeTarget('linux', 'ia32'), /architecture/)
+})
+
+test('Apple Silicon builds both macOS runtime architectures and CI requires both DMGs', () => {
+  assert.deepEqual(macRuntimeBuildPlan({ platform: 'darwin', hostArch: 'arm64', ci: true }), {
+    arches: ['arm64', 'x64'],
+    requireOtherArch: true,
+  })
+  assert.deepEqual(macRuntimeBuildPlan({ platform: 'darwin', hostArch: 'x64', ci: true }), {
+    arches: ['x64'],
+    requireOtherArch: false,
+  })
+  assert.deepEqual(archLaunchPrefix('x64', 'arm64', 'darwin'), ['arch', '-x86_64'])
+  assert.deepEqual(archLaunchPrefix('arm64', 'arm64', 'darwin'), [])
+  assert.throws(() => archLaunchPrefix('arm64', 'x64', 'darwin'), /matching machine/)
+  assert.match(unixRuntimeDirectory('x64', '/tmp/build'), /video-box-runtime-x64$/)
+  assert.match(unixRuntimeDirectory('arm64', '/tmp/build'), /video-box-runtime-arm64$/)
+
+  assert.deepEqual(
+    macPackageArches({ hostArch: 'arm64', runtimeArches: ['arm64', 'x64'], ci: true }),
+    ['x64', 'arm64'],
+  )
+  assert.deepEqual(macPackageArches({ hostArch: 'arm64', runtimeArches: ['arm64'], ci: false }), [
+    'arm64',
+  ])
+  assert.throws(
+    () => macPackageArches({ hostArch: 'arm64', runtimeArches: ['arm64'], ci: true }),
+    /both x64 and arm64/,
+  )
+  assert.throws(
+    () => macPackageArches({ hostArch: 'arm64', runtimeArches: ['x64'], ci: false }),
+    /Missing arm64/,
+  )
+})
+
+test('macOS packaging rejects a runtime whose architecture marker does not match', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'video-box-runtime-arch-'))
+  const runtimeDir = path.join(root, 'video-box-runtime-arm64')
+  fs.mkdirSync(path.join(runtimeDir, '_internal', 'vendor', 'ffmpeg', 'bin'), { recursive: true })
+  fs.mkdirSync(path.join(runtimeDir, '_internal', 'vendor', 'node'), { recursive: true })
+  for (const file of [
+    'video-box',
+    path.join('_internal', 'vendor', 'ffmpeg', 'bin', 'ffmpeg'),
+    path.join('_internal', 'vendor', 'ffmpeg', 'bin', 'ffprobe'),
+    path.join('_internal', 'vendor', 'node', 'node'),
+  ]) {
+    fs.writeFileSync(path.join(runtimeDir, file), 'bin')
+  }
+  fs.writeFileSync(path.join(runtimeDir, 'RUNTIME_ARCH'), 'x64\n')
+  assert.equal(macRuntimeIsComplete('arm64', root), false)
+  fs.writeFileSync(path.join(runtimeDir, 'RUNTIME_ARCH'), 'arm64\n')
+  assert.equal(macRuntimeIsComplete('arm64', root), true)
+  fs.rmSync(root, { recursive: true, force: true })
 })
 
 test('runtime copies keep relative symlink targets after the source tree is removed', () => {

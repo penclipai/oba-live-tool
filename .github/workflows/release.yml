@@ -30,6 +30,16 @@ jobs:
         with:
           python-version: "3.14.3"
 
+      - name: Install Rosetta for the Intel macOS relay runtime
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: sudo softwareupdate --install-rosetta --agree-to-license
+
+      - name: Verify both macOS Python architectures
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          python -c "import platform; assert platform.machine() == 'arm64', platform.machine()"
+          arch -x86_64 python -c "import platform; assert platform.machine() == 'x86_64', platform.machine()"
+
       - name: install pnpm
         uses: pnpm/action-setup@v4
         with:

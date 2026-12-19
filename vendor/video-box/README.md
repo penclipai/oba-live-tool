@@ -8,7 +8,11 @@ applies `patch_upstream_logger.py`, verifies the fixed FFmpeg 8.1.1 and Node.js
 On macOS and Linux, `scripts/build-video-box.mjs` performs the same clone, patch,
 and PyInstaller steps with platform-native FFmpeg and Node archives, and writes
 `video-box` without a Windows suffix. `pnpm build:relay` selects the matching
-script. Linux has no installer target; development startup still looks for
+script. Each Unix runtime is written to `build/video-box-runtime-<arch>`, and the
+host architecture is also copied to `build/video-box-runtime` for development
+startup. On Apple Silicon, the build also produces the Intel runtime under
+Rosetta so the x64 and arm64 DMGs can each ship a matching sidecar. Linux has no
+installer target; development startup still looks for
 `build/video-box-runtime/video-box`.
 
 The patch redirects the upstream Loguru files to `VIDEO_BOX_DATA_DIR`,

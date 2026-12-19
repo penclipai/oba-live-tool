@@ -65,9 +65,12 @@ pnpm build:relay
 Windows 继续使用 `scripts/build-video-box.ps1`，产物为
 `build/video-box-runtime/video-box.exe`。
 macOS 与 Linux 使用 `scripts/build-video-box.mjs`，需要 Python 3.14，
-产物为 `build/video-box-runtime/video-box`。
+开发启动加载 `build/video-box-runtime/video-box`。
 当前仓库没有 Linux 安装包目标；Linux 下可通过开发启动加载该运行时。
-macOS 安装包只包含与构建机器架构一致的 sidecar。
+在 Apple Silicon 上，构建会同时生成 x64 与 arm64 运行时，
+分别写入 `build/video-box-runtime-x64` 和 `build/video-box-runtime-arm64`。
+x64 运行时通过 Rosetta 构建和校验。每个 macOS DMG 只打包与自身架构一致的
+sidecar、Python、FFmpeg 和 Node。Intel Mac 只能构建并打包 x64 安装包。
 
 ## 📖 使用方法
 
@@ -161,7 +164,7 @@ macOS 安装包只包含与构建机器架构一致的 sidecar。
 >
 > 回复内容2：@{用户名} 咱们142号链接就是蓝牙音响哦
 >
-> *注*：`{用户名}`会被自动替换为实际的用户名
+> _注_：`{用户名}`会被自动替换为实际的用户名
 
 ##### AI回复
 
@@ -187,7 +190,7 @@ macOS 安装包只包含与构建机器架构一致的 sidecar。
 ## 要求
 
 - 回复格式为：@<nickname第一个字符>*** <你的回复> （注意！：三个星号是必须的）
-...
+  ...
 ```
 
 #### WebSocket 服务
@@ -282,5 +285,4 @@ AI 助手只支持文本对话，在使用 AI 助手功能前，请先设置好�
 <!-- badage -->
 
 [github release badge]: https://img.shields.io/github/v/release/qiutongxue/oba-live-tool?style=flat&logo=github&labelColor=%2324292e&color=%231a7f37
-
 [github license badge]: https://img.shields.io/badge/license-MIT-5c6bc0?style=flat&labelColor=24292e

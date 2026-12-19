@@ -8,9 +8,7 @@ import { fileURLToPath } from 'node:url'
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sourceRoot = path.join(repoRoot, 'vendor', 'video-box')
 const buildRoot = path.join(repoRoot, 'build')
-const workRoot = path.join(buildRoot, 'video-box-work')
-const runtimeRoot = path.join(buildRoot, 'video-box-runtime')
-const venvRoot = path.join(buildRoot, 'video-box-venv')
+const hostRuntimeRoot = path.join(buildRoot, 'video-box-runtime')
 const downloadRoot = path.join(buildRoot, 'downloads')
 const upstreamUrl = 'https://github.com/penclipai/DouyinLiveRecorder.git'
 const upstreamCommit = 'add187f8d8c7ff7d231fcbee45cbb4f1ed247d3a'
@@ -94,6 +92,46 @@ const FFMPEG_ARCHIVES = {
     ],
     notice: 'FFmpeg is Martin Riedl 8.1.1 for macOS Apple Silicon.',
   },
+}
+
+export function normalizeCpuArch(arch) {
+  if (arch === 'x64' || arch === 'x86_64' || arch === 'amd64') return 'x64'
+  if (arch === 'arm64' || arch === 'aarch64') return 'arm64'
+  return arch
+}
+
+export function unixRuntimeDirectory(arch, buildDirectory = buildRoot) {
+  const normalized = normalizeCpuArch(arch)
+  if (normalized !== 'x64' && normalized !== 'arm64') {
+    throw new Error(`Unsupported CPU architecture for the relay runtime: ${arch}`)
+  }
+  return path.join(buildDirectory, `video-box-runtime-${normalized}`)
+}
+
+export function macRuntimeBuildPlan({
+  platform = process.platform,
+  hostArch = process.arch,
+  requestedArch = null,
+  ci = process.env.CI === 'true',
+} = {}) {
+  const host = normalizeCpuArch(hostArch)
+  if (platform !== 'darwin') {
+    return { arches: [normalizeCpuArch(requestedArch || host)], requireOtherArch: false }
+  }
+  if (requestedArch) return { arches: [normalizeCpuArch(requestedArch)], requireOtherArch: false }
+  if (host === 'arm64') return { arches: ['arm64', 'x64'], requireOtherArch: ci }
+  if (host === 'x64') return { arches: ['x64'], requireOtherArch: false }
+  throw new Error(`Unsupported macOS architecture for the relay runtime: ${hostArch}`)
+}
+
+export function archLaunchPrefix(targetArch, hostArch = process.arch, platform = process.platform) {
+  const target = normalizeCpuArch(targetArch)
+  const host = normalizeCpuArch(hostArch)
+  if (platform !== 'darwin' || target === host) return []
+  if (host === 'arm64' && target === 'x64') return ['arch', '-x86_64']
+  throw new Error(
+    `Cannot build a ${target} relay runtime on ${host} ${platform}. Build that architecture on a matching machine.`,
+  )
 }
 
 export function unixRuntimeTarget(platform = process.platform, arch = process.arch) {
@@ -228,26 +266,43 @@ function extractArchive(archivePath, destination) {
   run('tar', ['-xf', archivePath, '-C', destination])
 }
 
-function resolvePython() {
+function launch(prefix, command, args, options = {}) {
+  if (prefix.length === 0) return spawnSync(command, args, options)
+  return spawnSync(prefix[0], [...prefix.slice(1), command, ...args], options)
+}
+
+function resolvePython(prefix, targetArch) {
   const candidates = [process.env.VIDEO_BOX_PYTHON, 'python3.14', 'python3', 'python'].filter(
     Boolean,
   )
   const uvFind = spawnSync('uv', ['python', 'find', '3.14'], { encoding: 'utf8' })
   if (uvFind.status === 0 && uvFind.stdout.trim()) candidates.unshift(uvFind.stdout.trim())
   for (const candidate of candidates) {
-    const result = spawnSync(candidate, ['--version'], { encoding: 'utf8' })
-    if (result.status === 0) {
-      const version = (result.stdout || result.stderr || '').trim()
-      if (/^Python 3\.14\./.test(version)) return { command: candidate, version }
-    }
+    const versionResult = launch(prefix, candidate, ['--version'], { encoding: 'utf8' })
+    if (versionResult.status !== 0) continue
+    const version = (versionResult.stdout || versionResult.stderr || '').trim()
+    if (!/^Python 3\.14\./.test(version)) continue
+    const machineResult = launch(
+      prefix,
+      candidate,
+      ['-c', 'import platform; print(platform.machine())'],
+      { encoding: 'utf8' },
+    )
+    if (machineResult.status !== 0) continue
+    const machine = normalizeCpuArch((machineResult.stdout || '').trim())
+    if (machine !== targetArch) continue
+    return { command: candidate, version, machine }
   }
-  fail('Python 3.14 is required to build the relay runtime.')
+  fail(
+    `Python 3.14 for ${targetArch} is required to build the relay runtime.` +
+      (prefix.length ? ` Launch it with ${prefix.join(' ')}.` : ''),
+  )
 }
 
-function copyRuntimeNotices(ffmpegNotice, nodeUrl, nodeSha256) {
-  fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(runtimeRoot, 'LICENSE.txt'))
+function copyRuntimeNotices(runtimeDir, ffmpegNotice, nodeUrl, nodeSha256) {
+  fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(runtimeDir, 'LICENSE.txt'))
   fs.writeFileSync(
-    path.join(runtimeRoot, 'NOTICE.txt'),
+    path.join(runtimeDir, 'NOTICE.txt'),
     [
       `video-box contains a pinned copy of DouyinLiveRecorder (${upstreamCommit}).`,
       `${ffmpegNotice} FFmpeg is distributed under its own licenses in _internal/vendor/ffmpeg.`,
@@ -256,16 +311,29 @@ function copyRuntimeNotices(ffmpegNotice, nodeUrl, nodeSha256) {
     ].join('\n'),
   )
   fs.writeFileSync(
-    path.join(runtimeRoot, 'README.txt'),
+    path.join(runtimeDir, 'README.txt'),
     'This backend is launched by OBA Live Tool. Runtime settings, logs, locks, and instance metadata are stored in the app data directory passed with --data-dir.\n',
   )
 }
 
-async function buildUnixRuntime({ clean = false } = {}) {
-  const target = unixRuntimeTarget()
+function publishHostRuntime(runtimeDir, arch) {
+  if (normalizeCpuArch(process.arch) !== arch) return
+  removeBuildDirectory(hostRuntimeRoot)
+  copyRuntimeTree(runtimeDir, hostRuntimeRoot)
+  assertRuntimeSymlinksStayInside(hostRuntimeRoot)
+}
+
+async function buildUnixRuntime({ clean = false, arch = process.arch } = {}) {
+  const target = unixRuntimeTarget(process.platform, normalizeCpuArch(arch))
+  const prefix = archLaunchPrefix(target.arch)
+  const runtimeRoot = unixRuntimeDirectory(target.arch)
+  const workRoot = path.join(buildRoot, `video-box-work-${target.arch}`)
+  const venvRoot = path.join(buildRoot, `video-box-venv-${target.arch}`)
   if (!fs.existsSync(sourceRoot)) fail(`Missing tracked video-box source: ${sourceRoot}`)
   if (clean) {
-    for (const directory of [workRoot, runtimeRoot, venvRoot]) removeBuildDirectory(directory)
+    for (const directory of [workRoot, runtimeRoot, venvRoot, hostRuntimeRoot]) {
+      removeBuildDirectory(directory)
+    }
   }
   fs.mkdirSync(buildRoot, { recursive: true })
   fs.mkdirSync(downloadRoot, { recursive: true })
@@ -294,13 +362,20 @@ async function buildUnixRuntime({ clean = false } = {}) {
   })
   if (actualCommit !== upstreamCommit) fail('Upstream commit verification failed')
 
-  const python = resolvePython()
+  const python = resolvePython(prefix, target.arch)
   if (!/^Python 3\.14\./.test(python.version)) {
     fail(`Python 3.14 is required; found '${python.version}'`)
   }
-  run(python.command, ['-m', 'venv', venvRoot])
+  const runTarget = (command, args, options = {}) => {
+    const result = launch(prefix, command, args, { stdio: 'inherit', ...options })
+    if (result.status !== 0) {
+      fail(`${command} ${args.join(' ')} failed with exit code ${result.status ?? 'null'}`)
+    }
+    return result
+  }
+  runTarget(python.command, ['-m', 'venv', venvRoot])
   const venvPython = path.join(venvRoot, 'bin', 'python')
-  run(venvPython, [
+  runTarget(venvPython, [
     '-m',
     'pip',
     'install',
@@ -308,7 +383,7 @@ async function buildUnixRuntime({ clean = false } = {}) {
     '-r',
     path.join(workRoot, 'requirements.lock'),
   ])
-  run(venvPython, [
+  runTarget(venvPython, [
     path.join(workRoot, 'patch_upstream_logger.py'),
     path.join(workRoot, 'DouyinLiveRecorder'),
   ])
@@ -356,7 +431,7 @@ async function buildUnixRuntime({ clean = false } = {}) {
   if (!nodeLicense) fail('Node archive does not contain LICENSE')
   fs.copyFileSync(nodeLicense, path.join(nodeVendor, 'LICENSE'))
 
-  run(
+  runTarget(
     venvPython,
     [
       '-m',
@@ -385,15 +460,17 @@ async function buildUnixRuntime({ clean = false } = {}) {
   chmodIfNeeded(path.join(builtRuntime, 'video-box'))
   removeBuildDirectory(runtimeRoot)
   copyRuntimeTree(builtRuntime, runtimeRoot)
-  copyRuntimeNotices(target.ffmpeg.notice, target.node.url, target.node.sha256)
+  copyRuntimeNotices(runtimeRoot, target.ffmpeg.notice, target.node.url, target.node.sha256)
   fs.writeFileSync(path.join(runtimeRoot, 'RUNTIME_ARCH'), `${target.arch}\n`)
   chmodIfNeeded(path.join(runtimeRoot, 'video-box'))
   assertRuntimeSymlinksStayInside(runtimeRoot)
+  publishHostRuntime(runtimeRoot, target.arch)
 
-  const verificationDataDir = path.join(buildRoot, 'video-box-verification')
+  const verificationDataDir = path.join(buildRoot, `video-box-verification-${target.arch}`)
   removeBuildDirectory(verificationDataDir)
   fs.mkdirSync(verificationDataDir, { recursive: true })
-  const verification = spawnSync(
+  const verification = launch(
+    prefix,
     path.join(runtimeRoot, 'video-box'),
     ['--verify-runtime', '--data-dir', verificationDataDir],
     {
@@ -410,7 +487,12 @@ async function buildUnixRuntime({ clean = false } = {}) {
     fail(`Bundled runtime verification failed: ${fs.readFileSync(reportPath, 'utf8')}`)
   }
   removeBuildDirectory(verificationDataDir)
-  console.log(`Built verified relay runtime: ${runtimeRoot}`)
+  console.log(`Built verified ${target.arch} relay runtime: ${runtimeRoot}`)
+}
+
+function requestedArch(argv = process.argv) {
+  const flag = argv.find(argument => argument.startsWith('--arch='))
+  return flag ? flag.slice('--arch='.length) : null
 }
 
 const invokedDirectly =
@@ -421,9 +503,22 @@ if (invokedDirectly) {
       'scripts/build-video-box.mjs builds the macOS and Linux relay runtime. Use scripts/build-video-box.ps1 on Windows.',
     )
   }
-  buildUnixRuntime({
-    clean: process.argv.includes('--clean') || process.argv.includes('-Clean'),
-  }).catch(error => {
+  const clean = process.argv.includes('--clean') || process.argv.includes('-Clean')
+  const plan = macRuntimeBuildPlan({ requestedArch: requestedArch() })
+  ;(async () => {
+    for (const [index, arch] of plan.arches.entries()) {
+      try {
+        await buildUnixRuntime({ clean: clean && index === 0, arch })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (index > 0 && !plan.requireOtherArch) {
+          console.warn(`Skipping ${arch} relay runtime: ${message}`)
+          continue
+        }
+        throw error
+      }
+    }
+  })().catch(error => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

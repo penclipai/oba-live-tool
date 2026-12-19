@@ -13,7 +13,8 @@ export const panelClass = 'rounded-xl border bg-card text-card-foreground'
 
 export const sheetContentClass = 'flex w-full flex-col gap-0 p-0'
 export const sheetHeaderClass = 'shrink-0 space-y-1 border-b px-5 py-4 pr-12 text-left'
-export const sheetBodyClass = 'min-h-0 flex-1 overflow-y-auto overscroll-contain px-5'
+export const sheetBodyClass =
+  'min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-quiet px-5'
 export const sheetFooterClass =
   'flex shrink-0 flex-wrap items-center justify-end gap-2 border-t bg-muted/30 px-5 py-3'
 

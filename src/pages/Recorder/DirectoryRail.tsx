@@ -248,7 +248,7 @@ export function DirectoryRail({
         </div>
 
         <div
-          className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain"
+          className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain scrollbar-quiet"
           data-directory-scroll=""
           data-testid="asset-directory-scroll"
         >

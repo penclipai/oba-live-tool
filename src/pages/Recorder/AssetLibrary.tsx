@@ -1955,7 +1955,7 @@ export function AssetLibrary({
 
         <div
           className={cn(
-            '-mx-1.5 min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pt-1.5',
+            '-mx-1.5 min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-quiet px-1.5 pt-1.5',
             selectedIds.length > 0 ? 'pb-20' : 'pb-1.5',
           )}
           data-testid="asset-results-pane"

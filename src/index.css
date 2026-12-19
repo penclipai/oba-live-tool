@@ -171,3 +171,9 @@
   --color-background: var(--background);
   --color-foreground: var(--foreground);
 }
+
+/* Thin, token-coloured scrollbars for panes that scroll inside a fixed frame. */
+@utility scrollbar-quiet {
+  scrollbar-width: thin;
+  scrollbar-color: hsl(var(--muted-foreground) / 0.35) transparent;
+}

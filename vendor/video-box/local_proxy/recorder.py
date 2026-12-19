@@ -26,6 +26,7 @@ from local_proxy.notifier import PushPlusNotifier
 
 SUPPORTED_FORMATS = {"ts", "mp4", "flv", "mkv", "mp3", "m4a"}
 MAX_CONCURRENT_TASKS = 64
+MAX_ROOM_NOTE_LENGTH = 4000
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 ONLY_FLV_PLATFORMS = {"Shopee直播", "花椒直播"}
 ONLY_AUDIO_PLATFORMS = {"猫耳FM直播", "Look直播"}
@@ -144,6 +145,7 @@ class RecorderRoomTask:
     platform: str = ""
     anchor_name: str = ""
     custom_name: str = ""
+    room_note: str = ""
     title: str = ""
     monitor_enabled: bool = True
     notify_enabled: bool = False
@@ -324,6 +326,9 @@ class RecorderManager:
                             platform=str(item.get("platform", "")),
                             anchor_name=str(item.get("anchor_name", "")),
                             custom_name=str(item.get("custom_name", "")),
+                            room_note=str(item.get("room_note", ""))
+                            .replace("\r\n", "\n")
+                            .replace("\r", "\n")[:MAX_ROOM_NOTE_LENGTH],
                             title=str(item.get("title", "")),
                             monitor_enabled=bool(item.get("monitor_enabled", True)),
                             notify_enabled=bool(item.get("notify_enabled", False)),
@@ -402,6 +407,7 @@ class RecorderManager:
                 "platform": item.platform,
                 "anchor_name": item.anchor_name,
                 "custom_name": item.custom_name,
+                "room_note": item.room_note,
                 "title": item.title,
                 "monitor_enabled": item.monitor_enabled,
                 "notify_enabled": item.notify_enabled,
@@ -654,6 +660,36 @@ class RecorderManager:
         wake_monitor = False
         stop_active_capture = False
         pausing_monitor = False
+        room_note: str | None = None
+        if "room_note" in data:
+            raw_room_note = data["room_note"]
+            if not isinstance(raw_room_note, str):
+                raise ValueError("房间备注必须是文本。")
+            room_note = raw_room_note.replace("\r\n", "\n").replace("\r", "\n")
+            if len(room_note) > MAX_ROOM_NOTE_LENGTH:
+                raise ValueError(f"房间备注不能超过 {MAX_ROOM_NOTE_LENGTH} 个字符。")
+        # Editing notes must not reset backoff or wake the recording monitor.
+        if room_note is not None and data.keys() <= {"id", "room_note"}:
+            with self._lock:
+                task = self.tasks.get(task_id)
+                if task is None:
+                    raise KeyError(f"找不到房间任务：{task_id}")
+                previous_note = task.room_note
+                if room_note != previous_note:
+                    task.room_note = room_note
+                    save_err = self._try_save_tasks_locked()
+                    if save_err:
+                        task.room_note = previous_note
+                else:
+                    save_err = None
+                stopped = task_id not in self._active_captures and task_id not in self._starting_rooms
+            snap = self.snapshot()
+            snap["stopped"] = stopped
+            snap["settings_saved"] = save_err is None
+            snap["config_save_error"] = save_err or ""
+            snap["warning"] = ""
+            snap["stop_requested"] = False
+            return snap
         with self._lock:
             task = self.tasks.get(task_id)
             if task is None:
@@ -666,6 +702,8 @@ class RecorderManager:
                     task.platform = detected
             if "custom_name" in data:
                 task.custom_name = str(data["custom_name"] or "").strip()
+            if room_note is not None:
+                task.room_note = room_note
             if "monitor_enabled" in data:
                 was_mon = task.monitor_enabled
                 task.monitor_enabled = bool(data["monitor_enabled"])

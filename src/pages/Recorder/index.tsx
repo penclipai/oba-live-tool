@@ -296,12 +296,12 @@ export default function Recorder() {
     return { ok: true, added: res.added, skipped: res.skipped }
   }
 
-  const runRoomAction = useCallback(async (taskId: string, fn: () => Promise<void>) => {
+  const runRoomAction = useCallback(async <T,>(taskId: string, fn: () => Promise<T>) => {
     if (busyRoomIdsRef.current[taskId]) return
     busyRoomIdsRef.current[taskId] = true
     setBusyRoomIds(prev => ({ ...prev, [taskId]: true }))
     try {
-      await fn()
+      return await fn()
     } finally {
       delete busyRoomIdsRef.current[taskId]
       setBusyRoomIds(prev => {
@@ -377,22 +377,49 @@ export default function Recorder() {
     })
   }
 
-  const handleSaveRoomOverrides = async (id: string, patch: RecorderUpdateTaskInput) => {
-    await runRoomAction(id, async () => {
+  const saveRoomPatch = async (id: string, patch: RecorderUpdateTaskInput) => {
+    return runRoomAction(id, async () => {
       const res = await runMutation(() =>
         window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateTask, id, patch),
       )
-      if (!res || res.ok === false || !res.serviceRunning || res.error) {
-        toast.error(res?.error || '更新房间配置失败')
-        return
+      if (
+        !res ||
+        res.ok === false ||
+        !res.serviceRunning ||
+        res.error ||
+        res.settingsSaved === false ||
+        res.warning
+      ) {
+        toast.error(res?.error || res?.configSaveError || res?.warning || '更新房间配置失败')
+        return false
       }
-      if (res.warning) {
-        toast.error(res.warning)
-        return
+      if (
+        patch.room_note !== undefined &&
+        res.data?.tasks.find(task => task.id === id)?.room_note !== patch.room_note
+      ) {
+        toast.error('录制服务未确认备注，请更新录制服务后重试')
+        return false
       }
+      return true
+    })
+  }
+
+  const handleSaveRoomOverrides = async (id: string, patch: RecorderUpdateTaskInput) => {
+    if (await saveRoomPatch(id, patch)) {
       toast.success('房间配置已更新')
       setInspectedRoomId(null)
-    })
+    }
+  }
+
+  const handleSaveRoomNote = async (id: string, note: string) => {
+    try {
+      if (!(await saveRoomPatch(id, { room_note: note }))) return false
+      toast.success(note ? '房间备注已保存' : '房间备注已清空')
+      return true
+    } catch {
+      toast.error('无法连接录制服务，请稍后重试')
+      return false
+    }
   }
 
   const handleStopAll = async (pauseMonitors: boolean) => {
@@ -540,6 +567,7 @@ export default function Recorder() {
               onControlTask={handleControlTask}
               onDeleteTask={handleDeleteTask}
               onInspectTask={task => setInspectedRoomId(task.id)}
+              onSaveNote={handleSaveRoomNote}
               onStopAll={handleStopAll}
               onOpenNotifySettings={handleOpenNotifySettings}
               onOpenAssets={() => setActiveTab('assets')}

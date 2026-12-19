@@ -6,6 +6,7 @@ import {
   Film,
   ListPlus,
   Loader2,
+  NotebookPen,
   Play,
   Plus,
   Settings2,
@@ -45,6 +46,7 @@ import { type MonitorFilterTab, useRecorderStore } from '@/hooks/useRecorderStor
 import { useRelayStore } from '@/hooks/useRelayStore'
 import { cn } from '@/lib/utils'
 import { detectRelayPlatform } from '../Relay/platformMatcher'
+import { RoomNoteSheet } from './RoomNoteSheet'
 import {
   deriveRoomMode,
   formatBitrate,
@@ -56,6 +58,7 @@ import {
   roomDisplayName,
   roomWriteHealthLabel,
 } from './recorderModel'
+import { matchMonitorRoom, type NoteMatch, roomSearchTerms } from './roomSearch'
 
 interface MonitorPanelProps {
   tasks: RecorderRoomTask[]
@@ -73,6 +76,7 @@ interface MonitorPanelProps {
   onControlTask: (task: RecorderRoomTask, action: 'start' | 'stop') => Promise<void>
   onDeleteTask: (task: RecorderRoomTask) => Promise<void>
   onInspectTask: (task: RecorderRoomTask) => void
+  onSaveNote: (id: string, note: string) => Promise<boolean>
   onStopAll: (pauseMonitors: boolean) => Promise<void>
   onOpenNotifySettings: () => void
   onOpenAssets?: () => void
@@ -86,6 +90,54 @@ const qualityOptions = [
   { value: 'SD', label: '标清' },
   { value: 'LD', label: '流畅' },
 ]
+
+function NoteMatches({ matches, terms }: { matches: NoteMatch[]; terms: string[] }) {
+  const [expanded, setExpanded] = useState(false)
+  const visible = expanded ? matches : matches.slice(0, 2)
+  return (
+    <div
+      className="ml-5 min-w-0 flex-1 basis-full border-l-2 border-sky-500/40 pl-3 text-sm leading-6"
+      data-testid="room-note-matches"
+    >
+      <div className="text-xs text-muted-foreground">备注匹配 · {matches.length} 条</div>
+      {visible.map(({ line, text, normalized }) => {
+        const pieces = []
+        let start = 0
+        for (let i = 0; i < text.length; ) {
+          const word = terms.find(term => normalized.startsWith(term, i))
+          if (!word) {
+            i++
+            continue
+          }
+          pieces.push(
+            text.slice(start, i),
+            <mark key={i} className="rounded-sm bg-amber-200 text-zinc-950">
+              {text.slice(i, i + word.length)}
+            </mark>,
+          )
+          i += word.length
+          start = i
+        }
+        return (
+          <div key={line} className="break-words">
+            {pieces}
+            {text.slice(start)}
+          </div>
+        )
+      })}
+      {matches.length > 2 && (
+        <button
+          type="button"
+          className="text-xs text-sky-700 hover:underline dark:text-sky-300"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? '收起' : `展开其余 ${matches.length - 2} 条`}
+        </button>
+      )}
+    </div>
+  )
+}
 
 export function MonitorPanel({
   tasks,
@@ -101,6 +153,7 @@ export function MonitorPanel({
   onControlTask,
   onDeleteTask,
   onInspectTask,
+  onSaveNote,
   onStopAll,
   onOpenNotifySettings,
   onOpenAssets,
@@ -117,6 +170,7 @@ export function MonitorPanel({
   const quality = addRoomQuality ?? (defaultQuality || 'OD')
 
   const [roomInput, setRoomInput] = useState('')
+  const [noteTask, setNoteTask] = useState<RecorderRoomTask | null>(null)
   const [adding, setAdding] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchText, setBatchText] = useState('')
@@ -171,23 +225,21 @@ export function MonitorPanel({
     return summary
   }, [tasks])
 
+  const terms = useMemo(() => roomSearchTerms(searchQuery), [searchQuery])
   const filteredTasks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase()
-    return tasks.filter(task => {
+    return tasks.flatMap(task => {
       const isRec = ['recording', 'starting', 'stopping'].includes(task.state)
       const isErr = task.state === 'error'
       const isWatching = !isRec && !isErr && (task.monitor_enabled || task.notify_enabled)
       const isPaused = !isRec && !isErr && !task.monitor_enabled && !task.notify_enabled
-      if (filterTab === 'recording' && !isRec) return false
-      if (filterTab === 'monitoring' && !isWatching) return false
-      if (filterTab === 'paused' && !isPaused) return false
-      if (filterTab === 'error' && !isErr) return false
-      if (!q) return true
-      const haystack =
-        `${task.anchor_name} ${task.custom_name} ${task.platform} ${task.title} ${task.room_url}`.toLowerCase()
-      return haystack.includes(q)
+      if (filterTab === 'recording' && !isRec) return []
+      if (filterTab === 'monitoring' && !isWatching) return []
+      if (filterTab === 'paused' && !isPaused) return []
+      if (filterTab === 'error' && !isErr) return []
+      const matches = matchMonitorRoom(task, terms)
+      return matches === null ? [] : [{ task, matches }]
     })
-  }, [tasks, filterTab, searchQuery])
+  }, [tasks, filterTab, terms])
 
   const handleAddSingle = async () => {
     const trimmed = roomInput.trim()
@@ -331,8 +383,7 @@ export function MonitorPanel({
               <div className="space-y-1">
                 <div className="text-sm font-medium">批量粘贴直播间链接</div>
                 <div className="text-xs text-muted-foreground">
-                  每行一个链接，支持使用 <code className="font-mono">链接,备注名</code>{' '}
-                  设置自定义名称。
+                  每行一个链接，支持使用 <code className="font-mono">链接,房间别名</code> 设置别名。
                 </div>
               </div>
               <Textarea
@@ -394,7 +445,7 @@ export function MonitorPanel({
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {notifySummary && notifySummary.pending_count > 0 && (
               <Badge
                 variant="outline"
@@ -409,8 +460,10 @@ export function MonitorPanel({
               <Input
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                placeholder="筛选主播或标题..."
-                className={cn('h-8 w-44 text-xs', searchQuery && 'pr-7')}
+                placeholder="搜索主播、标题、链接或备注"
+                aria-label="搜索主播、标题、链接或备注"
+                data-testid="monitor-search"
+                className={cn('h-8 w-56 text-xs', searchQuery && 'pr-7')}
               />
               {searchQuery && (
                 <button
@@ -605,7 +658,7 @@ export function MonitorPanel({
         ) : (
           <TooltipProvider delayDuration={300}>
             <div className="divide-y" data-testid="recorder-room-list">
-              {filteredTasks.map(task => {
+              {filteredTasks.map(({ task, matches }) => {
                 const isRecording =
                   task.state === 'recording' ||
                   task.state === 'starting' ||
@@ -618,7 +671,7 @@ export function MonitorPanel({
                     data-testid={`recorder-room-${task.id}`}
                     className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-muted/30"
                   >
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <div className="flex min-w-0 flex-1 basis-48 items-center gap-3">
                       <span
                         className={cn(
                           'h-2.5 w-2.5 shrink-0 rounded-full',
@@ -785,6 +838,32 @@ export function MonitorPanel({
                         <TooltipTrigger asChild>
                           <Button
                             variant="ghost"
+                            size="sm"
+                            className={cn(
+                              'h-8 gap-1.5 px-2 text-xs',
+                              task.room_note
+                                ? 'bg-sky-500/10 text-sky-700 hover:bg-sky-500/15 hover:text-sky-800 dark:text-sky-300 dark:hover:text-sky-200'
+                                : 'text-muted-foreground',
+                            )}
+                            data-testid={`room-note-btn-${task.id}`}
+                            aria-label={`${task.room_note ? '查看或编辑' : '添加'}房间备注 ${roomDisplayName(task)}`}
+                            disabled={disabled || isRowBusy}
+                            onClick={() => setNoteTask(task)}
+                          >
+                            {task.room_note ? <NotebookPen /> : <Plus />}
+                            {task.room_note ? '备注' : '添加备注'}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent className="max-w-80">
+                          <div className="line-clamp-8 whitespace-pre-wrap break-words">
+                            {task.room_note || '记录商品、价格与佣金'}
+                          </div>
+                        </TooltipContent>
+                      </Tooltip>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
                             size="icon"
                             className="h-8 w-8"
                             aria-label={`发送 ${roomDisplayName(task)} 到转播`}
@@ -830,6 +909,9 @@ export function MonitorPanel({
                         <TooltipContent>移除房间</TooltipContent>
                       </Tooltip>
                     </div>
+                    {matches.length > 0 && (
+                      <NoteMatches key={searchQuery} matches={matches} terms={terms} />
+                    )}
                   </div>
                 )
               })}
@@ -837,6 +919,14 @@ export function MonitorPanel({
           </TooltipProvider>
         )}
       </Card>
+
+      <RoomNoteSheet
+        task={noteTask}
+        onSave={onSaveNote}
+        onOpenChange={open => {
+          if (!open) setNoteTask(null)
+        }}
+      />
 
       <AlertDialog
         open={pendingDelete !== null}
@@ -853,6 +943,7 @@ export function MonitorPanel({
               {stopsRecording
                 ? `「${roomDisplayName(pendingDelete)}」当前正在录制中，删除前将安全关闭录制并保留已完成片段。`
                 : `将移除「${pendingDelete ? roomDisplayName(pendingDelete) : ''}」的巡检配置与单房覆盖参数，已录制的本地素材文件不会被删除。`}
+              {pendingDelete?.room_note && ' 该房间的备注也会一并删除。'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

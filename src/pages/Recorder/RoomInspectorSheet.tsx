@@ -192,7 +192,7 @@ export function RoomInspectorSheet({
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
                       <Label htmlFor="room-custom-name" className="text-xs">
-                        自定义备注名
+                        房间别名
                       </Label>
                       <Input
                         id="room-custom-name"

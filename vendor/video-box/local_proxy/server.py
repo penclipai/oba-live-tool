@@ -2225,6 +2225,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json(payload)
         except KeyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
     def handle_recorder_tasks_delete(self) -> None:
         data = self._parse_json_post()

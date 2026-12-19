@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1193,6 +1194,76 @@ class PushPlusNotifierTests(unittest.TestCase):
 
 
 class RecorderAuditRegressionTests(unittest.TestCase):
+    def test_room_note_persists_without_affecting_room_identity_or_monitor_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = AssetStore(root, lambda: "", lambda: "")
+            cookies = PlatformCookieStore(root / "config")
+            manager = RecorderManager(
+                root,
+                assets,
+                cookies,
+                lambda _u, _q, _c, _p: None,
+                lambda: "",
+                lambda _u: "抖音直播",
+            )
+            with patch.object(manager, "_sync_auto_monitor"):
+                added = manager.add_tasks([{
+                    "room_url": "https://live.douyin.com/room-note",
+                    "custom_name": "生鲜直播间",
+                    "monitor_enabled": True,
+                }])
+            task_id = added["snapshot"]["tasks"][0]["id"]
+            state_before_note = added["snapshot"]["tasks"][0]["state"]
+            manager._room_fail_counts[task_id] = 2
+            manager._room_next_check_at[task_id] = time.monotonic() + 60
+            note = "视频号有链接：\r\n卤肥肠：69.9/6斤\r\n佣金7.5-8/单"
+
+            with patch.object(manager, "_sync_auto_monitor") as sync:
+                updated = manager.update_task(task_id, {"id": task_id, "room_note": note})
+                sync.assert_not_called()
+            task = updated["tasks"][0]
+            self.assertEqual("视频号有链接：\n卤肥肠：69.9/6斤\n佣金7.5-8/单", task["room_note"])
+            self.assertEqual("生鲜直播间", task["custom_name"])
+            self.assertTrue(task["monitor_enabled"])
+            self.assertEqual(state_before_note, task["state"])
+            self.assertEqual(2, manager._room_fail_counts[task_id])
+            self.assertIn(task_id, manager._room_next_check_at)
+
+            reloaded = RecorderManager(
+                root,
+                AssetStore(root, lambda: "", lambda: ""),
+                cookies,
+                lambda _u, _q, _c, _p: None,
+                lambda: "",
+                lambda _u: "抖音直播",
+            )
+            self.assertEqual(task["room_note"], reloaded.snapshot()["tasks"][0]["room_note"])
+
+            with self.assertRaisesRegex(ValueError, "4000"):
+                manager.update_task(task_id, {"room_note": "x" * 4001})
+            self.assertEqual(task["room_note"], manager.snapshot()["tasks"][0]["room_note"])
+
+    def test_room_note_save_failure_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = RecorderManager(
+                root,
+                AssetStore(root, lambda: "", lambda: ""),
+                PlatformCookieStore(root / "config"),
+                lambda _u, _q, _c, _p: None,
+                lambda: "",
+                lambda _u: "抖音直播",
+            )
+            task_id = manager.add_tasks(
+                [{"room_url": "https://live.douyin.com/note-save", "monitor_enabled": False}]
+            )["snapshot"]["tasks"][0]["id"]
+            with patch.object(manager, "_save_tasks_locked", side_effect=OSError("disk full")):
+                updated = manager.update_task(task_id, {"room_note": "临时备注"})
+            self.assertFalse(updated["settings_saved"])
+            self.assertIn("disk full", updated["config_save_error"])
+            self.assertEqual("", manager.snapshot()["tasks"][0]["room_note"])
+
     def setUp(self) -> None:
         self._temp = tempfile.TemporaryDirectory()
         self._data_dir = Path(self._temp.name)

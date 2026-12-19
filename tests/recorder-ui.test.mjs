@@ -30,8 +30,45 @@ import {
   toggleAssetColumnSort,
   updateAssetSelection,
 } from '../src/pages/Recorder/recorderModel.ts'
+import { matchMonitorRoom, roomSearchTerms } from '../src/pages/Recorder/roomSearch.ts'
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
+
+test('room search pairs a product with its own commission and preserves regular room matches', () => {
+  const room = {
+    anchor_name: '小王',
+    custom_name: '食品供应商',
+    platform: '抖音直播',
+    title: '夜场',
+    room_url: 'https://example.com/Room123',
+    room_note:
+      '视频号有链接：\r\n生猪舌头：59.9/5斤\r\n佣金12.5-13/单\n卤肥肠：69.9/6斤\n佣金7.5-8/单\n卤猪舌：59.9/3斤\n佣金：13/单',
+  }
+  const search = query => matchMonitorRoom(room, roomSearchTerms(query))
+  for (const q of ['', '小王', '食品供应商', '夜场', 'room123', '抖音']) {
+    assert.deepEqual(search(q), [])
+  }
+  assert.equal(search('视频号有链接').length, 1)
+  assert.equal(search('59.9').length, 2)
+  assert.equal(search('佣金').length, 3)
+  assert.equal(search('猪舌 6斤'), null)
+  assert.equal(search('.*'), null)
+  for (const q of ['卤肥肠', '小王 7.5', '７.５～８', '肥肠 6斤']) {
+    assert.deepEqual(
+      search(q).map(hit => hit.text),
+      ['卤肥肠：69.9/6斤 · 佣金7.5-8/单'],
+    )
+  }
+  assert.deepEqual(
+    search('猪舌 3斤').map(hit => hit.text),
+    ['卤猪舌：59.9/3斤 · 佣金：13/单'],
+  )
+  assert.equal(matchMonitorRoom({ ...room, room_note: undefined }, roomSearchTerms('佣金')), null)
+  assert.equal(
+    matchMonitorRoom({ ...room, room_note: '牛肉\n\n佣金10' }, roomSearchTerms('牛肉 佣金10')),
+    null,
+  )
+})
 
 function deferred() {
   let resolve

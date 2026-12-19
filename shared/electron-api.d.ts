@@ -567,6 +567,7 @@ export interface RecorderRoomTask {
   platform: string
   anchor_name: string
   custom_name: string
+  room_note: string
   title: string
   monitor_enabled: boolean
   notify_enabled: boolean
@@ -609,6 +610,7 @@ export interface RecorderAddTaskInput {
 export interface RecorderUpdateTaskInput {
   room_url?: string
   custom_name?: string
+  room_note?: string
   monitor_enabled?: boolean
   notify_enabled?: boolean
   quality?: string

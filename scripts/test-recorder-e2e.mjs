@@ -377,6 +377,63 @@ try {
     },
   )
 
+  await step(
+    'room notes stay searchable during recording and preserve product/commission pairs',
+    async () => {
+      const note = [
+        '视频号有链接：',
+        '生猪舌头：59.9/5斤',
+        '佣金12.5-13/单',
+        '卤肥肠：69.9/6斤',
+        '佣金7.5-8/单',
+        '卤猪舌：59.9/3斤',
+        '佣金：13/单',
+      ].join('\n')
+      const openNote = page.locator('[data-testid^="room-note-btn-"]').first()
+      const editor = page.getByTestId('room-note-input')
+      const search = page.getByTestId('monitor-search')
+      const matches = page.getByTestId('room-note-matches')
+      await openNote.click()
+      await page.getByTestId('room-note-insert-template').click()
+      assert.match(await editor.inputValue(), /佣金/)
+      await editor.fill(note)
+      await page.waitForTimeout(2800)
+      assert.equal(await editor.inputValue(), note)
+      await page.screenshot({ path: path.join(reportDir, 'room-note-editor.png') })
+      await editor.press('Control+Enter')
+      await editor.waitFor({ state: 'detached' })
+      await page.getByTestId('room-note-sheet').waitFor({ state: 'detached' })
+      const snap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+      assert.equal(snap.tasks[0].room_note, note)
+      assert.equal(snap.tasks[0].active_asset_id, activeAssetId)
+      assert.ok(!JSON.stringify([snap.logs, snap.events]).includes('卤肥肠'))
+      await search.fill('卤肥肠')
+      await matches.waitFor()
+      assert.equal(await matches.locator('mark').textContent(), '卤肥肠')
+      assert.match(await matches.innerText(), /佣金7\.5-8\/单/)
+      await page.screenshot({ path: path.join(reportDir, 'room-note-search.png') })
+      await search.fill('猪舌 3斤')
+      await matches.getByText(/佣金：13\/单/).waitFor()
+      assert.doesNotMatch(await matches.innerText(), /生猪舌头/)
+      await search.fill('佣金')
+      await matches.getByRole('button', { name: /展开其余/ }).click()
+      assert.equal(await matches.locator('mark').count(), 3)
+      await search.fill('')
+      await openNote.click()
+      await editor.fill('未保存的改动')
+      await editor.press('Escape')
+      await page.getByTestId('room-note-discard').click()
+      await editor.waitFor({ state: 'detached' })
+      await openNote.click()
+      await eventually(
+        async () => (await editor.inputValue()) === note,
+        'Discard lost the saved note',
+      )
+      await editor.press('Escape')
+      await editor.waitFor({ state: 'detached' })
+    },
+  )
+
   let readyAsset
   await step(
     'stop recording triggers lossless TS->MP4 remux and publishes to Asset Library',
@@ -712,6 +769,48 @@ try {
         await page.getByTestId('monitor-filter-all').getAttribute('aria-pressed'),
         'true',
       )
+    },
+  )
+
+  await step(
+    'room notes survive reload, copy in full and clear only after confirmation',
+    async () => {
+      const button = page.locator('[data-testid^="room-note-btn-"]').first()
+      await button.hover()
+      await page.getByRole('tooltip').filter({ hasText: '卤肥肠' }).waitFor()
+      await button.click()
+      const editor = page.getByTestId('room-note-input')
+      const note = await editor.inputValue()
+      assert.match(note, /卤肥肠：69.9\/6斤\n佣金7.5-8\/单/)
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: async text => {
+              window.copiedNote = text
+            },
+          },
+        })
+      })
+      try {
+        await page.getByTestId('room-note-copy').click()
+        assert.equal(await page.evaluate(() => window.copiedNote), note)
+      } finally {
+        await page.evaluate(() => {
+          delete navigator.clipboard
+          delete window.copiedNote
+        })
+      }
+      await page.getByTestId('room-note-clear').click()
+      await page.getByTestId('room-note-clear-dialog').getByRole('button', { name: '取消' }).click()
+      assert.equal(await editor.inputValue(), note)
+      await editor.fill('')
+      await page.getByTestId('room-note-save').click()
+      await page.getByTestId('room-note-confirm-clear').click()
+      await page.getByTestId('room-note-sheet').waitFor({ state: 'detached' })
+      assert.match(await button.innerText(), /添加备注/)
+      const snap = await (await fetch('http://127.0.0.1:5000/api/recorder/status')).json()
+      assert.equal(snap.tasks[0].room_note, '')
     },
   )
 

@@ -332,17 +332,13 @@ export const ASSET_DATE_RANGE_OPTIONS: ReadonlyArray<{
   { value: '30d', label: '近 30 天' },
 ]
 
-export const ASSET_GRID_SIZE_MIN = 160
-export const ASSET_GRID_SIZE_MAX = 400
-export const ASSET_GRID_SIZE_DEFAULT = 230
+// Grid tiles are 9:16 posters. The size is the narrowest a poster may get, in px;
+// columns then stretch to fill the row. useRecorderStore repeats these bounds.
+export const ASSET_GRID_SIZE_MIN = 88
+export const ASSET_GRID_SIZE_MAX = 200
+export const ASSET_GRID_SIZE_DEFAULT = 104
+export const ASSET_GRID_SIZE_STEP = 16
 export type AssetGridTier = 'compact' | 'normal' | 'large'
-
-export const ASSET_GRID_SIZE_PRESETS: ReadonlyArray<{ size: number; label: string }> = [
-  { size: 165, label: '极简' },
-  { size: 200, label: '小' },
-  { size: 230, label: '标准' },
-  { size: 330, label: '大' },
-]
 
 export function clampAssetGridSize(raw: number): number {
   if (!Number.isFinite(raw)) return ASSET_GRID_SIZE_DEFAULT
@@ -350,17 +346,33 @@ export function clampAssetGridSize(raw: number): number {
 }
 
 export function assetGridTier(size: number): AssetGridTier {
-  if (size <= 190) return 'compact'
-  if (size >= 320) return 'large'
+  if (size <= 92) return 'compact'
+  if (size >= 160) return 'large'
   return 'normal'
 }
 
 export function formatAssetGridSizeLabel(size: number): string {
   const tier = assetGridTier(size)
   if (tier === 'compact') return '极简'
-  if (size <= 215) return '小'
+  if (size < ASSET_GRID_SIZE_DEFAULT) return '小'
   if (tier === 'large') return '大'
   return '标准'
+}
+
+export const ASSET_POSTER_RATIO = 9 / 16
+export type AssetPosterFit = 'cover' | 'contain'
+
+/**
+ * A poster fills its 9:16 frame while that crops at most about a fifth of the
+ * picture (9:16 through 2:3 and tall phone screens). Anything further from
+ * 9:16, such as 3:4, square or landscape, is shown whole instead.
+ */
+export function assetPosterFit(width: number, height: number): AssetPosterFit {
+  if (!(width > 0) || !(height > 0)) return 'cover'
+  const ratio = width / height
+  const visible =
+    ratio > ASSET_POSTER_RATIO ? ASSET_POSTER_RATIO / ratio : ratio / ASSET_POSTER_RATIO
+  return visible >= 0.78 ? 'cover' : 'contain'
 }
 
 export type AssetSortableColumn = 'title' | 'container' | 'duration' | 'size' | 'created'
@@ -572,14 +584,30 @@ export function summarizeAssets(assets: MediaAsset[]) {
   }
 }
 
+function assetPlatformLabel(asset: Pick<MediaAsset, 'platform' | 'source'>): string {
+  return asset.platform || (asset.source === 'imported' ? '本地导入' : '直播')
+}
+
 export function formatAssetSubtitle(
   asset: Pick<MediaAsset, 'platform' | 'anchor_name' | 'source'>,
 ): string {
-  const platformLabel = asset.platform || (asset.source === 'imported' ? '本地导入' : '直播')
+  const platformLabel = assetPlatformLabel(asset)
   const anchor = asset.anchor_name?.trim()
   if (!anchor) return platformLabel
   if (anchor === platformLabel || anchor.startsWith(platformLabel)) {
     return anchor
   }
   return `${platformLabel} · ${anchor}`
+}
+
+/**
+ * One-word subtitle for grid tiles too narrow for "platform · anchor": the
+ * anchor, or the platform when the anchor would only repeat the title above it.
+ */
+export function formatAssetSubtitleShort(
+  asset: Pick<MediaAsset, 'platform' | 'anchor_name' | 'source' | 'title'>,
+): string {
+  const anchor = asset.anchor_name?.trim()
+  if (!anchor || anchor === asset.title?.trim()) return assetPlatformLabel(asset)
+  return anchor
 }

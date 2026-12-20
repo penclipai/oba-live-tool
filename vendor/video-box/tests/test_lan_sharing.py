@@ -853,6 +853,124 @@ class LanSharingApiTests(unittest.TestCase):
         part = self.recordings / f".oba-push-{session_id}.oba.part"
         self.assertEqual(payload, part.read_bytes())
 
+    def test_keep_alive_delete_with_json_body_does_not_poison_next_request(self) -> None:
+        media = _write_mp4(self.recordings / "delete-keepalive.mp4")
+        imported = server_module.ASSET_STORE.import_files([str(media)])
+        asset_id = imported["imported"][0]["id"]
+        self._enable_sharing()
+        token = self._pair()
+        self._grant_manage(token)
+        parsed = self.base.replace("http://", "").split(":")
+        conn = HTTPConnection(parsed[0], int(parsed[1]), timeout=10)
+        try:
+            conn.request(
+                "POST",
+                f"/api/lan/assets/{asset_id}/delete",
+                body=b"{}",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                },
+            )
+            deleted = conn.getresponse()
+            self.assertEqual(HTTPStatus.OK, deleted.status)
+            self.assertEqual(11, deleted.version)
+            self.assertNotEqual("close", str(deleted.getheader("Connection") or "").lower())
+            payload = json.loads(deleted.read().decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            conn.request(
+                "GET",
+                "/api/lan/assets",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            listed = conn.getresponse()
+            self.assertEqual(HTTPStatus.OK, listed.status)
+            body = json.loads(listed.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+            self.assertFalse(any(item.get("id") == asset_id for item in body.get("assets") or []))
+        finally:
+            conn.close()
+
+    def test_blocked_chunk_read_does_not_stall_another_push_session(self) -> None:
+        store = LanPushStore(self.root)
+        store.rebind(self.root, library_dirs=[self.recordings])
+        first = store.init_session(
+            client_id="client-a",
+            filename="slow.mp4",
+            total_bytes=8,
+            target_dir=self.recordings,
+            directory_id="default",
+        )
+        second = store.init_session(
+            client_id="client-b",
+            filename="fast.mp4",
+            total_bytes=8,
+            target_dir=self.recordings,
+            directory_id="default",
+        )
+        started = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        class BlockingReader:
+            def __init__(self) -> None:
+                self._payload = b"abcdefgh"
+                self._offset = 0
+                self._blocked = False
+
+            def read(self, size: int) -> bytes:
+                if not self._blocked:
+                    self._blocked = True
+                    started.set()
+                    if not release.wait(5):
+                        raise TimeoutError("slow reader was not released")
+                if self._offset >= len(self._payload):
+                    return b""
+                end = min(len(self._payload), self._offset + max(1, size))
+                chunk = self._payload[self._offset : end]
+                self._offset = end
+                return chunk
+
+        def slow_upload() -> None:
+            try:
+                store.append_chunk_from_reader(
+                    str(first["session_id"]),
+                    client_id="client-a",
+                    offset=0,
+                    content_length=8,
+                    reader=BlockingReader(),
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=slow_upload)
+        worker.start()
+        self.assertTrue(started.wait(2), "slow reader did not start")
+        began = time.monotonic()
+        third = store.init_session(
+            client_id="client-c",
+            filename="other.mp4",
+            total_bytes=4,
+            target_dir=self.recordings,
+            directory_id="default",
+        )
+        uploaded = store.append_chunk(
+            str(second["session_id"]),
+            client_id="client-b",
+            offset=0,
+            data=b"12345678",
+        )
+        elapsed = time.monotonic() - began
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(8, uploaded["uploaded_bytes"])
+        self.assertTrue(third["session_id"])
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([], errors)
+        store.cleanup_all()
+
 
 if __name__ == "__main__":
     unittest.main()

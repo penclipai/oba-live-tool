@@ -66,6 +66,7 @@ class LanPushStore:
 
     def __init__(self, data_dir: Path | None = None) -> None:
         self._lock = threading.RLock()
+        self._session_locks: dict[str, threading.Lock] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._data_dir = Path(data_dir) if data_dir else None
         self._library_dirs: list[Path] = []
@@ -85,6 +86,7 @@ class LanPushStore:
             if list_library_dirs is not None:
                 self._list_library_dirs = list_library_dirs
             self._sessions = {}
+            self._session_locks = {}
         self.sweep_orphaned_parts()
 
     def cleanup_expired(self, now: float | None = None) -> int:
@@ -96,19 +98,36 @@ class LanPushStore:
                 for session_id, session in self._sessions.items()
                 if stamp - float(session.get("updated_at") or 0.0) >= PUSH_SESSION_TTL_SEC
             ]
-            for session_id in expired:
-                self._drop_session_locked(session_id)
-                removed += 1
-            if expired:
-                self._persist_locked()
+        for session_id in expired:
+            session_lock = self._session_lock_for(session_id)
+            if not session_lock.acquire(blocking=False):
+                continue
+            try:
+                with self._lock:
+                    session = self._sessions.get(session_id)
+                    if session is None:
+                        continue
+                    if stamp - float(session.get("updated_at") or 0.0) < PUSH_SESSION_TTL_SEC:
+                        continue
+                    self._drop_session_locked(session_id)
+                    removed += 1
+                    self._persist_locked()
+            finally:
+                session_lock.release()
         self.sweep_orphaned_parts()
         return removed
 
     def cleanup_all(self) -> None:
         with self._lock:
-            for session_id in list(self._sessions):
-                self._drop_session_locked(session_id)
+            session_ids = list(self._sessions)
+        for session_id in session_ids:
+            session_lock = self._session_lock_for(session_id)
+            with session_lock:
+                with self._lock:
+                    self._drop_session_locked(session_id)
+        with self._lock:
             self._persist_locked()
+            self._session_locks = {}
         self.sweep_orphaned_parts()
 
     def sweep_orphaned_parts(self) -> int:
@@ -222,56 +241,74 @@ class LanPushStore:
         length = int(content_length)
         if length < 0 or length > MAX_PUSH_CHUNK_BYTES:
             raise LanPushError("单个分片过大。")
-        with self._lock:
-            session = self._require_session_locked(session_id, client_id)
-            part_path = Path(str(session["part_path"]))
-            current = part_path.stat().st_size if part_path.is_file() else 0
-            if int(offset) != current:
-                raise LanPushConflict("上传偏移与已接收大小不一致，请按当前进度续传。", current)
-            total = int(session["total_bytes"])
-            if current + length > total:
-                raise LanPushError("分片超出声明的文件大小。")
+        session_lock = self._session_lock_for(session_id)
+        with session_lock:
+            with self._lock:
+                session = self._require_session_locked(session_id, client_id)
+                part_path = Path(str(session["part_path"]))
+                current = part_path.stat().st_size if part_path.is_file() else 0
+                if int(offset) != current:
+                    raise LanPushConflict("上传偏移与已接收大小不一致，请按当前进度续传。", current)
+                total = int(session["total_bytes"])
+                if current + length > total:
+                    raise LanPushError("分片超出声明的文件大小。")
             remaining = length
-            with part_path.open("ab") as handle:
-                while remaining > 0:
-                    chunk = reader.read(min(PUSH_RECV_BUFFER_BYTES, remaining))
-                    if not chunk:
-                        raise LanPushError("分片读取不完整。")
-                    handle.write(chunk)
-                    remaining -= len(chunk)
-            uploaded = current + length
-            session["updated_at"] = time.time()
-            self._persist_locked()
-            return {"ok": True, "uploaded_bytes": uploaded}
+            try:
+                with part_path.open("ab") as handle:
+                    while remaining > 0:
+                        chunk = reader.read(min(PUSH_RECV_BUFFER_BYTES, remaining))
+                        if not chunk:
+                            raise LanPushError("分片读取不完整。")
+                        handle.write(chunk)
+                        remaining -= len(chunk)
+            except Exception:
+                with self._lock:
+                    if str(session_id) not in self._sessions:
+                        self._unlink_part_file(part_path)
+                        raise LanPushNotFound("推送会话不存在或已过期。") from None
+                raise
+            with self._lock:
+                session = self._sessions.get(str(session_id or "").strip())
+                if session is None or str(session.get("client_id") or "") != str(client_id or ""):
+                    self._unlink_part_file(part_path)
+                    raise LanPushNotFound("推送会话不存在或已过期。")
+                uploaded = part_path.stat().st_size if part_path.is_file() else current + length
+                session["updated_at"] = time.time()
+                self._persist_locked()
+                return {"ok": True, "uploaded_bytes": uploaded}
 
     def commit_session(self, session_id: str, *, client_id: str) -> dict[str, Any]:
         self.cleanup_expired()
-        with self._lock:
-            session = self._require_session_locked(session_id, client_id)
-            part_path = Path(str(session["part_path"]))
-            uploaded = part_path.stat().st_size if part_path.is_file() else 0
-            total = int(session["total_bytes"])
-            if uploaded != total:
-                raise LanPushConflict("文件尚未传完，无法提交。", uploaded)
-            target_dir = Path(str(session["target_dir"]))
-            final_path = unique_destination_path(target_dir, str(session["filename"]))
-            os.replace(part_path, final_path)
-            payload = {
-                "file_path": str(final_path),
-                "directory_id": str(session["directory_id"]),
-                "metadata": dict(session.get("metadata") or {}),
-                "filename": str(session["filename"]),
-            }
-            self._sessions.pop(session_id, None)
-            self._persist_locked()
-            return payload
+        session_lock = self._session_lock_for(session_id)
+        with session_lock:
+            with self._lock:
+                session = self._require_session_locked(session_id, client_id)
+                part_path = Path(str(session["part_path"]))
+                uploaded = part_path.stat().st_size if part_path.is_file() else 0
+                total = int(session["total_bytes"])
+                if uploaded != total:
+                    raise LanPushConflict("文件尚未传完，无法提交。", uploaded)
+                target_dir = Path(str(session["target_dir"]))
+                final_path = unique_destination_path(target_dir, str(session["filename"]))
+                os.replace(part_path, final_path)
+                payload = {
+                    "file_path": str(final_path),
+                    "directory_id": str(session["directory_id"]),
+                    "metadata": dict(session.get("metadata") or {}),
+                    "filename": str(session["filename"]),
+                }
+                self._sessions.pop(session_id, None)
+                self._persist_locked()
+                return payload
 
     def cancel_session(self, session_id: str, *, client_id: str) -> dict[str, Any]:
         self.cleanup_expired()
-        with self._lock:
-            self._require_session_locked(session_id, client_id)
-            self._drop_session_locked(session_id)
-            self._persist_locked()
+        session_lock = self._session_lock_for(session_id)
+        with session_lock:
+            with self._lock:
+                self._require_session_locked(session_id, client_id)
+                self._drop_session_locked(session_id)
+                self._persist_locked()
         return {"ok": True, "session_id": session_id}
 
     def uploaded_bytes(self, session_id: str, *, client_id: str) -> int:
@@ -279,6 +316,22 @@ class LanPushStore:
             session = self._require_session_locked(session_id, client_id)
             part_path = Path(str(session["part_path"]))
             return part_path.stat().st_size if part_path.is_file() else 0
+
+    def _session_lock_for(self, session_id: str) -> threading.Lock:
+        key = str(session_id or "").strip()
+        with self._lock:
+            lock = self._session_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[key] = lock
+            return lock
+
+    def _unlink_part_file(self, part_path: Path) -> None:
+        try:
+            if part_path.is_file():
+                part_path.unlink()
+        except OSError:
+            pass
 
     def _require_session_locked(self, session_id: str, client_id: str) -> dict[str, Any]:
         session = self._sessions.get(str(session_id or "").strip())

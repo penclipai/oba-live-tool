@@ -56,6 +56,7 @@ import {
   formatDurationSec,
   formatTimecode,
   isHevcCodec,
+  isWritingPreviewSeekKey,
   parseTimecode,
   shouldCommitWritingPreviewSeek,
   shouldResumeWritingPreviewAfterRestart,
@@ -153,7 +154,9 @@ export function AssetInspectorSheet({
   const resumeAfterRestartRef = useRef(false)
   const ignorePauseRef = useRef(false)
   const resumedNonceRef = useRef(-1)
+  const appliedPrefsNonceRef = useRef(-1)
   const mediaPrefsRef = useRef({ rate: 1, muted: false, volume: 1 })
+  const pendingKeyboardSeekRef = useRef(false)
   const seekDraggingRef = useRef(false)
   const lastCommittedSeekRef = useRef<number | null>(null)
   const lastCommittedSeekAtRef = useRef(0)
@@ -196,6 +199,8 @@ export function AssetInspectorSheet({
     resumeAfterRestartRef.current = false
     ignorePauseRef.current = false
     resumedNonceRef.current = -1
+    appliedPrefsNonceRef.current = -1
+    pendingKeyboardSeekRef.current = false
     seekDraggingRef.current = false
     lastCommittedSeekRef.current = null
     lastCommittedSeekAtRef.current = 0
@@ -282,13 +287,26 @@ export function AssetInspectorSheet({
     }
   }, [])
 
+  const syncPreviewMediaPrefs = useCallback((el: HTMLMediaElement | null) => {
+    if (!el) return
+    mediaPrefsRef.current = {
+      rate: el.playbackRate || 1,
+      muted: el.muted,
+      volume: el.volume,
+    }
+  }, [])
+
   const applyPreviewMediaPrefs = useCallback(
     (el: HTMLMediaElement | null) => {
       if (!el) return
-      const prefs = mediaPrefsRef.current
-      el.playbackRate = prefs.rate || rate
-      el.muted = prefs.muted
-      el.volume = prefs.volume
+      const nonce = previewNonceRef.current
+      if (appliedPrefsNonceRef.current !== nonce) {
+        appliedPrefsNonceRef.current = nonce
+        const prefs = mediaPrefsRef.current
+        el.playbackRate = prefs.rate || rate
+        el.muted = prefs.muted
+        el.volume = prefs.volume
+      }
       if (Number.isFinite(el.duration)) {
         setPreviewDuration(previewStartSec + el.duration)
       }
@@ -787,6 +805,8 @@ export function AssetInspectorSheet({
                               onLoadedMetadata={() => applyPreviewMediaPrefs(audioRef.current)}
                               onLoadedData={() => applyPreviewMediaReady(audioRef.current)}
                               onCanPlay={() => applyPreviewMediaReady(audioRef.current)}
+                              onVolumeChange={() => syncPreviewMediaPrefs(audioRef.current)}
+                              onRateChange={() => syncPreviewMediaPrefs(audioRef.current)}
                               onPlay={() => {
                                 resumeAfterRestartRef.current = true
                                 ignorePauseRef.current = false
@@ -825,6 +845,8 @@ export function AssetInspectorSheet({
                             onLoadedMetadata={() => applyPreviewMediaPrefs(videoRef.current)}
                             onLoadedData={() => applyPreviewMediaReady(videoRef.current)}
                             onCanPlay={() => applyPreviewMediaReady(videoRef.current)}
+                            onVolumeChange={() => syncPreviewMediaPrefs(videoRef.current)}
+                            onRateChange={() => syncPreviewMediaPrefs(videoRef.current)}
                             onPlay={() => {
                               resumeAfterRestartRef.current = true
                               ignorePauseRef.current = false
@@ -983,11 +1005,16 @@ export function AssetInspectorSheet({
                             onChange={e => {
                               const next = Number.parseFloat(e.target.value)
                               if (!Number.isFinite(next)) return
-                              if (seekDraggingRef.current) {
+                              if (seekDraggingRef.current || pendingKeyboardSeekRef.current) {
                                 setSeekDragSec(next)
                                 return
                               }
                               commitWritingPreviewSeek(next)
+                            }}
+                            onKeyDown={e => {
+                              if (isWritingPreviewSeekKey(e.key)) {
+                                pendingKeyboardSeekRef.current = true
+                              }
                             }}
                             onPointerUp={e => {
                               const next = Number.parseFloat(e.currentTarget.value)
@@ -1003,6 +1030,14 @@ export function AssetInspectorSheet({
                               if (Number.isFinite(next)) commitWritingPreviewSeek(next)
                             }}
                             onKeyUp={e => {
+                              if (
+                                !isWritingPreviewSeekKey(e.key) ||
+                                !pendingKeyboardSeekRef.current
+                              ) {
+                                return
+                              }
+                              pendingKeyboardSeekRef.current = false
+                              if (seekDragSec === null) return
                               const next = Number.parseFloat(e.currentTarget.value)
                               if (Number.isFinite(next)) commitWritingPreviewSeek(next)
                             }}

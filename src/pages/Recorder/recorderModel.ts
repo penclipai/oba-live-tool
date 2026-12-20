@@ -698,3 +698,18 @@ export function shouldResumeWritingPreviewAfterRestart(
   if (reason === 'jump') return true
   return Boolean(wasPlaying)
 }
+
+const WRITING_PREVIEW_SEEK_KEYS = new Set([
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+])
+
+export function isWritingPreviewSeekKey(key: string): boolean {
+  return WRITING_PREVIEW_SEEK_KEYS.has(key)
+}

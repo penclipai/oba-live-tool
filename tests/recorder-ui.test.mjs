@@ -30,6 +30,7 @@ import {
   formatScanSummaryToast,
   formatTimecode,
   isHevcCodec,
+  isWritingPreviewSeekKey,
   parseBatchRoomLines,
   parseTimecode,
   roomModeToFlags,
@@ -1155,6 +1156,15 @@ test('writing preview seek resumes playback after remount and commits the slider
   assert.equal(shouldCommitWritingPreviewSeek(8, 5, 1000, 1100), true)
   assert.equal(shouldCommitWritingPreviewSeek(Number.NaN, null, 0, 10), false)
 
+  assert.equal(isWritingPreviewSeekKey('ArrowLeft'), true)
+  assert.equal(isWritingPreviewSeekKey('ArrowRight'), true)
+  assert.equal(isWritingPreviewSeekKey('Home'), true)
+  assert.equal(isWritingPreviewSeekKey('End'), true)
+  assert.equal(isWritingPreviewSeekKey('PageUp'), true)
+  assert.equal(isWritingPreviewSeekKey('Tab'), false)
+  assert.equal(isWritingPreviewSeekKey('Shift'), false)
+  assert.equal(isWritingPreviewSeekKey(' '), false)
+
   const inspectorSrc = fs.readFileSync(
     path.join(repoRoot, 'src/pages/Recorder/AssetInspectorSheet.tsx'),
     'utf8',
@@ -1170,6 +1180,9 @@ test('writing preview seek resumes playback after remount and commits the slider
   assert.ok(inspectorSrc.includes('onPointerUp={e => {'))
   assert.ok(inspectorSrc.includes('onPointerCancel={e => {'))
   assert.ok(inspectorSrc.includes('onKeyUp={e => {'))
+  assert.ok(inspectorSrc.includes('isWritingPreviewSeekKey(e.key)'))
+  assert.ok(inspectorSrc.includes('pendingKeyboardSeekRef.current'))
+  assert.ok(inspectorSrc.includes('if (seekDragSec === null) return'))
   assert.equal(
     inspectorSrc.includes('onChange={e => handleSeek(Number.parseFloat(e.target.value))}'),
     false,
@@ -1179,5 +1192,11 @@ test('writing preview seek resumes playback after remount and commits the slider
     inspectorSrc.includes("restartWritingPreview(writingPreviewLatestOffset(duration), 'jump')"),
   )
   assert.ok(inspectorSrc.includes('mediaPrefsRef'))
+  assert.ok(inspectorSrc.includes('appliedPrefsNonceRef'))
+  assert.ok(inspectorSrc.includes('appliedPrefsNonceRef.current !== nonce'))
+  assert.ok(inspectorSrc.includes('onVolumeChange={() => syncPreviewMediaPrefs(videoRef.current)}'))
+  assert.ok(inspectorSrc.includes('onRateChange={() => syncPreviewMediaPrefs(videoRef.current)}'))
+  assert.ok(inspectorSrc.includes('onVolumeChange={() => syncPreviewMediaPrefs(audioRef.current)}'))
+  assert.ok(inspectorSrc.includes('onRateChange={() => syncPreviewMediaPrefs(audioRef.current)}'))
   assert.ok(inspectorSrc.includes('inspector-preview-seek-time'))
 })

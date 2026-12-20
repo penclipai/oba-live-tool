@@ -204,6 +204,22 @@ export function SettingsSheet({
     return true
   }
 
+  const applyRecordingSwitchByPath = async (saveDir: string) => {
+    const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.updateSettings, {
+      save_dir: saveDir,
+    })
+    if (!res || res.ok === false || !res.serviceRunning || res.error) {
+      toast.error(res?.error || '切换录制目录失败')
+      return false
+    }
+    const nextPath = res.data?.settings.save_dir || saveDir
+    setDraft(prev => (prev ? { ...prev, save_dir: nextPath } : prev))
+    await refreshDirectories()
+    toast.success(formatRecordingDirectorySwitchToast(nextPath, res.data?.preserved_directory))
+    await onSaved()
+    return true
+  }
+
   const handleSetRecordingDirectory = async (dir: AssetDirectoryInfo) => {
     if (dir.is_default || libraryBusy) return
     setLibraryBusy(true)
@@ -248,6 +264,13 @@ export function SettingsSheet({
         setPendingLibraryPath(null)
         return
       }
+      if (asRecording) {
+        // Nested child/parent paths are valid recording targets even though
+        // addDirectory rejects overlapping library roots.
+        const switched = await applyRecordingSwitchByPath(pendingLibraryPath)
+        if (switched) setPendingLibraryPath(null)
+        return
+      }
       const added = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.addDirectory, {
         path: pendingLibraryPath,
         auto_scan: true,
@@ -256,13 +279,9 @@ export function SettingsSheet({
         toast.error(added.error || '添加素材库路径失败')
         return
       }
-      if (asRecording) {
-        await applyRecordingSwitch(added.directory.id, added.directory.path)
-      } else {
-        toast.success(`已添加素材库路径「${added.directory.name}」`)
-        await refreshDirectories()
-        await onSaved()
-      }
+      toast.success(`已添加素材库路径「${added.directory.name}」`)
+      await refreshDirectories()
+      await onSaved()
       setPendingLibraryPath(null)
     } finally {
       setLibraryBusy(false)

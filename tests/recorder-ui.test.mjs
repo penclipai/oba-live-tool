@@ -969,6 +969,10 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   assert.ok(settingsSrc.includes('添加并设为录制目录'))
   assert.ok(settingsSrc.includes('仅添加到素材库'))
   assert.ok(settingsSrc.includes('切换录制目录后，原路径会自动保留在素材库中'))
+  assert.ok(settingsSrc.includes('applyRecordingSwitchByPath'))
+  assert.ok(settingsSrc.includes('save_dir: saveDir'))
+  assert.ok(settingsSrc.includes('addDirectory'))
+  assert.ok(settingsSrc.includes('仅添加到素材库'))
 
   const inspectorSrc = fs.readFileSync(path.join(recorderDir, 'AssetInspectorSheet.tsx'), 'utf8')
   assert.ok(inspectorSrc.includes('bg-white font-medium text-zinc-950'))

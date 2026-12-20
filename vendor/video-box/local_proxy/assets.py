@@ -3879,29 +3879,39 @@ class AssetStore:
             drive_key = parent.drive or parent.anchor or str(parent)
             grouped.setdefault(drive_key, []).append(parent)
 
+        def overlaps_registered_root(candidate: Path) -> bool:
+            for root in roots:
+                root_path = Path(root.path)
+                if _is_within_dir(candidate, root_path) or _is_within_dir(root_path, candidate):
+                    return True
+            return False
+
+        def accept_candidate(candidate: Path, suggested: list[str], seen: set[str]) -> None:
+            if _is_unsafe_library_root(candidate) or overlaps_registered_root(candidate):
+                return
+            key = _norm_key(candidate)
+            if key in seen:
+                return
+            seen.add(key)
+            suggested.append(str(candidate))
+
         suggested: list[str] = []
         seen: set[str] = set()
         for parents in grouped.values():
-            candidate: Path | None = None
+            common: Path | None = None
             try:
                 common = Path(os.path.commonpath([str(item) for item in parents]))
             except ValueError:
                 common = None
-            if common is not None and not _is_unsafe_library_root(common):
-                candidate = common
-            if candidate is None:
-                for parent in parents:
-                    if _is_unsafe_library_root(parent):
-                        continue
-                    key = _norm_key(parent)
-                    if key not in seen:
-                        seen.add(key)
-                        suggested.append(str(parent))
+            if (
+                common is not None
+                and not _is_unsafe_library_root(common)
+                and not overlaps_registered_root(common)
+            ):
+                accept_candidate(common, suggested, seen)
                 continue
-            key = _norm_key(candidate)
-            if key not in seen:
-                seen.add(key)
-                suggested.append(str(candidate))
+            for parent in parents:
+                accept_candidate(parent, suggested, seen)
 
         return {"count": len(unmanaged_paths), "suggested_paths": suggested}
 

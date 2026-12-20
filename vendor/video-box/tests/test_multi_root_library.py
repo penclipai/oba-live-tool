@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
-from local_proxy.assets import AssetStore, MediaAsset, _norm_key
+from local_proxy.assets import AssetStore, MediaAsset, _is_within_dir, _norm_key
 from local_proxy.cookies import PlatformCookieStore
 from local_proxy.recorder import RecorderManager
 
@@ -220,6 +220,64 @@ class MultiRootLibraryTests(unittest.TestCase):
 
         if created_root_clip:
             root_clip.unlink(missing_ok=True)
+
+    def test_unmanaged_suggestions_skip_ancestors_that_overlap_managed_roots(self) -> None:
+        archive = self._data_dir / "archive"
+        managed = archive / "managed"
+        one = archive / "one"
+        two = archive / "two"
+        managed.mkdir(parents=True)
+        self.store.add_directory(str(managed), name="已纳管归档", auto_scan=False)
+        _insert_ready_asset(self.store, _write_dummy_media(one / "one.mp4"), "one")
+        _insert_ready_asset(self.store, _write_dummy_media(two / "two.mp4"), "two")
+
+        summary = self.store.unmanaged_assets_summary()
+        self.assertEqual(2, summary["count"])
+        suggested_keys = {_norm_key(path) for path in summary["suggested_paths"]}
+        self.assertNotIn(_norm_key(archive), suggested_keys)
+        self.assertIn(_norm_key(one), suggested_keys)
+        self.assertIn(_norm_key(two), suggested_keys)
+
+        registered = [Path(item["path"]) for item in self.store.list_directories()]
+        for suggested in summary["suggested_paths"]:
+            candidate = Path(suggested)
+            for root in registered:
+                self.assertFalse(_is_within_dir(candidate, root))
+                self.assertFalse(_is_within_dir(root, candidate))
+            added = self.store.add_directory(suggested, auto_scan=False)
+            self.assertTrue(added["ok"])
+
+    def test_update_settings_can_switch_recording_to_nested_child_or_parent(self) -> None:
+        old_default = Path(self.store._default_dir.path)
+        child = old_default / "nested_child"
+        child.mkdir()
+        cookies = PlatformCookieStore(self._data_dir / "config")
+        manager = RecorderManager(
+            self._data_dir,
+            self.store,
+            cookies,
+            lambda _u, _q, _c, _p: None,
+            lambda: "ffmpeg",
+            lambda _u: "抖音直播",
+        )
+        try:
+            child_snap = manager.update_settings({"save_dir": str(child)})
+            self.assertEqual(_norm_key(child), _norm_key(child_snap["settings"]["save_dir"]))
+            self.assertIsNotNone(child_snap.get("preserved_directory"))
+            self.assertEqual(
+                _norm_key(old_default),
+                _norm_key(child_snap["preserved_directory"]["path"]),
+            )
+
+            parent_snap = manager.update_settings({"save_dir": str(old_default)})
+            self.assertEqual(_norm_key(old_default), _norm_key(parent_snap["settings"]["save_dir"]))
+            dirs = self.store.list_directories()
+            self.assertEqual(
+                _norm_key(old_default),
+                _norm_key(next(item["path"] for item in dirs if item["is_default"])),
+            )
+        finally:
+            manager.stop_all(wait=True, timeout=1.0, shutdown=True)
 
     def test_list_directories_includes_disk_usage_fields(self) -> None:
         dirs = self.store.list_directories()

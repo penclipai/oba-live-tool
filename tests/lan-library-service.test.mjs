@@ -220,3 +220,109 @@ test('transfer queue tracks cancel retry and clear finished states', async () =>
     tmp.cleanup()
   }
 })
+
+test('pullAssets reuses an active job for the same peer asset and directory', async () => {
+  const tmp = tmpStore()
+  let releaseMedia
+  const mediaGate = new Promise(resolve => {
+    releaseMedia = resolve
+  })
+  const payload = Buffer.from('abcdefghij')
+  const service = new LanLibraryService({
+    storePath: tmp.storePath,
+    getLocalBaseUrl: () => null,
+    listLocalDirectories: async () => [{ id: 'default', path: tmp.dir }],
+    registerPulled: async () => ({ ok: true }),
+    createBonjour: () => null,
+    fetchFn: async url => {
+      const href = String(url)
+      if (href.includes('/api/lan/ping')) {
+        return new Response(
+          JSON.stringify({ ok: true, device_id: 'peer-1', device_name: '书房' }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )
+      }
+      if (href.includes('/api/lan/pair')) {
+        return new Response(
+          JSON.stringify({ ok: true, token: 'tok', device_id: 'peer-1', device_name: '书房' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (href.includes('/api/lan/assets')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            assets: [
+              {
+                id: 'asset1',
+                title: '片段',
+                anchor_name: '主播',
+                platform: '抖音直播',
+                status: 'ready',
+                size_bytes: payload.length,
+                duration_sec: 1,
+                created_at: 1,
+                updated_at: 1,
+                starred: false,
+                tags: [],
+                note: '',
+                directory_id: 'default',
+                directory_name: '默认',
+                media_ext: 'mp4',
+                has_thumb: false,
+                width: 0,
+                height: 0,
+                container: 'mp4',
+                codec: '',
+                lan_thumb_url: '',
+                lan_media_url: '/api/lan/media/asset1',
+                lan_preview_url: '',
+              },
+            ],
+            directories: [],
+            assets_revision: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (href.includes('/api/lan/media/')) {
+        await mediaGate
+        return new Response(payload, {
+          status: 200,
+          headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(payload.length) },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+  try {
+    const peer = await service.addManualPeer('192.168.1.8', 5000)
+    await service.pairPeer(peer.id, '123456')
+    const first = await service.pullAssets({
+      peerId: peer.id,
+      assetIds: ['asset1'],
+      targetDirectoryId: 'default',
+    })
+    const second = await service.pullAssets({
+      peerId: peer.id,
+      assetIds: ['asset1'],
+      targetDirectoryId: 'default',
+    })
+    assert.equal(first.length, 1)
+    assert.equal(second.length, 1)
+    assert.equal(second[0].jobId, first[0].jobId)
+    assert.equal(service.listTransfers().length, 1)
+    releaseMedia()
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline && service.listTransfers()[0]?.status !== 'completed') {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(service.listTransfers()[0]?.status, 'completed')
+  } finally {
+    releaseMedia?.()
+    tmp.cleanup()
+  }
+})

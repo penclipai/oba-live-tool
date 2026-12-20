@@ -503,6 +503,14 @@ HLS_REQUESTS = threading.BoundedSemaphore(MAX_HLS_REQUESTS)
 PREVIEW_SEMAPHORE = threading.BoundedSemaphore(1)
 
 
+def content_disposition_inline(filename: str) -> str:
+    """Build a Latin-1-safe Content-Disposition value for Unicode filenames."""
+    cleaned = (filename or "download").replace('"', "").replace("\r", "").replace("\n", "")
+    ascii_fallback = cleaned.encode("ascii", "ignore").decode("ascii").strip() or "download"
+    encoded = quote(cleaned, safe="")
+    return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
 def get_lan_base_urls(port: int) -> list[str]:
     urls: list[str] = []
     for live_url in get_lan_urls(port):
@@ -3434,13 +3442,12 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             status = HTTPStatus.PARTIAL_CONTENT
 
         length = (end - start + 1) if size > 0 else 0
-        filename = path.name.replace('"', "")
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Disposition", f"inline; filename=\"{filename}\"")
+        self.send_header("Content-Disposition", content_disposition_inline(path.name))
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()

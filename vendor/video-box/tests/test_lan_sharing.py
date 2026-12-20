@@ -259,6 +259,25 @@ class LanSharingApiTests(unittest.TestCase):
                 self.assertEqual(HTTPStatus.OK, resp.status)
                 self.assertEqual("image/jpeg", resp.headers.get("Content-Type"))
 
+    def test_lan_media_encodes_non_ascii_filename(self) -> None:
+        media = _write_mp4(self.recordings / "主播_夜场标题.mp4")
+        imported = server_module.ASSET_STORE.import_files([str(media)])
+        asset = imported["imported"][0]
+        self._enable_sharing()
+        token = self._pair()
+        req = Request(
+            f"{self.base}/api/lan/media/{asset['id']}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urlopen(req, timeout=10) as resp:
+            self.assertEqual(HTTPStatus.OK, resp.status)
+            disposition = str(resp.headers.get("Content-Disposition", ""))
+            disposition.encode("latin-1")
+            self.assertIn("filename=", disposition)
+            self.assertIn("filename*=UTF-8''", disposition)
+            self.assertIn("%E4%B8%BB%E6%92%AD", disposition)
+            self.assertGreater(len(resp.read()), 0)
+
     def test_writing_asset_media_returns_conflict(self) -> None:
         writing_path = self.recordings / "live.ts"
         writing_path.write_bytes(b"\x00" * 2048)

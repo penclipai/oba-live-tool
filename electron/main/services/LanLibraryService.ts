@@ -480,6 +480,11 @@ export class LanLibraryService {
     const created: LanTransferJob[] = []
     for (const asset of remote.assets) {
       if (!wanted.has(asset.id)) continue
+      const active = this.findActiveTransfer(peer.id, asset.id, payload.targetDirectoryId)
+      if (active) {
+        created.push(publicJob(active))
+        continue
+      }
       if (asset.status === 'writing') {
         const job = this.createJob(peer, asset, payload.targetDirectoryId)
         job.status = 'failed'
@@ -520,6 +525,8 @@ export class LanLibraryService {
     const job = this.jobs.get(jobId)
     if (!job) return null
     if (job.status !== 'failed' && job.status !== 'cancelled') return publicJob(job)
+    const active = this.findActiveTransfer(job.peerId, job.assetId, job.targetDirectoryId)
+    if (active) return publicJob(active)
     job.status = 'queued'
     job.error = undefined
     job.speedBps = 0
@@ -573,6 +580,20 @@ export class LanLibraryService {
 
   private jobStatus(job: InternalJob): LanTransferStatus {
     return job.status
+  }
+
+  private findActiveTransfer(
+    peerId: string,
+    assetId: string,
+    targetDirectoryId: string,
+  ): InternalJob | undefined {
+    return [...this.jobs.values()].find(
+      job =>
+        job.peerId === peerId &&
+        job.assetId === assetId &&
+        job.targetDirectoryId === targetDirectoryId &&
+        (job.status === 'queued' || job.status === 'running'),
+    )
   }
 
   private createJob(

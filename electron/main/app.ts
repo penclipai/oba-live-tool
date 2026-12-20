@@ -6,6 +6,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { emitter } from './event/eventBus'
 import { updateManager } from './managers/UpdateManager'
+import { lanLibraryService } from './services/lanLibraryRuntime'
 import { providerService } from './services/ProviderService'
 import { videoRecorderService } from './services/VideoRecorderService'
 import { videoRelayService } from './services/VideoRelayService'
@@ -144,6 +145,7 @@ app
   .then(createWindow)
   .then(() => {
     void videoRecorderService.autoStartIfConfigured()
+    void lanLibraryService.start()
   })
 
 app.on('window-all-closed', async () => {
@@ -155,9 +157,14 @@ app.on('window-all-closed', async () => {
 app.on('before-quit', event => {
   if (quitAfterCleanup) return
   event.preventDefault()
-  quitCleanupPromise ??= videoRelayService.cleanup().catch(error => {
-    createLogger('relay').error('转播服务退出清理失败', error)
-  })
+  quitCleanupPromise ??= Promise.all([
+    lanLibraryService.stop().catch(error => {
+      createLogger('lan').error('局域网素材库发现服务退出清理失败', error)
+    }),
+    videoRelayService.cleanup().catch(error => {
+      createLogger('relay').error('转播服务退出清理失败', error)
+    }),
+  ]).then(() => undefined)
   void quitCleanupPromise.finally(() => {
     quitAfterCleanup = true
     app.quit()

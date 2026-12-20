@@ -5305,6 +5305,124 @@ class AssetStore:
             "directories": self.list_directories(),
         }
 
+    def register_pulled_asset(
+        self,
+        file_path: str,
+        *,
+        directory_id: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Index a file already moved into a managed library directory without copying it."""
+        dest_path = _canonical_path(file_path)
+        if not dest_path.is_file():
+            raise ValueError("拉取完成的素材文件不存在。")
+        if dest_path.suffix.lower() not in SCAN_MEDIA_EXTENSIONS:
+            raise ValueError("不支持的媒体格式。")
+
+        wanted_dir = (directory_id or "").strip()
+        with self._lock:
+            owner: AssetDirectory | None = None
+            if wanted_dir:
+                for entry in self._all_roots_locked():
+                    if entry.id == wanted_dir:
+                        owner = entry
+                        break
+                if owner is None:
+                    raise AssetNotFoundError(f"找不到素材目录：{wanted_dir}")
+                if not _is_within_dir(dest_path, Path(owner.path)):
+                    raise ValueError("拉取文件不在指定的本机素材目录内。")
+            else:
+                owner, _rel = self._resolve_owner_directory_locked(dest_path.parent)
+                if owner is None:
+                    raise ValueError("拉取文件不在已管理的本机素材目录内。")
+
+            existing_keys = {
+                _norm_key(asset.file_path): asset
+                for asset in self._assets.values()
+                if asset.file_path
+            }
+            already = existing_keys.get(_norm_key(dest_path))
+            if already is not None:
+                return {
+                    "ok": True,
+                    "asset": self._serialize_asset_locked(already),
+                    "already_registered": True,
+                    "directories": self.list_directories(),
+                }
+
+        asset_id = uuid.uuid4().hex[:12]
+        try:
+            meta = self.probe_media(dest_path)
+            thumb = self.extract_thumbnail(dest_path, asset_id) if meta["has_video"] else None
+            status = "ready"
+        except Exception:
+            try:
+                size_bytes = dest_path.stat().st_size
+            except OSError:
+                size_bytes = 0
+            meta = {
+                "duration_sec": 0.0,
+                "width": 0,
+                "height": 0,
+                "codec": "",
+                "has_video": dest_path.suffix.lower() not in {".mp3", ".m4a"},
+                "size_bytes": size_bytes,
+            }
+            thumb = None
+            status = "corrupted"
+
+        try:
+            mtime_ns = dest_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        now = time.time()
+        platform, anchor, title = self._infer_asset_metadata(dest_path, owner)
+        extra = metadata if isinstance(metadata, dict) else {}
+        if str(extra.get("title") or "").strip():
+            title = str(extra.get("title")).strip()
+        if str(extra.get("anchor_name") or "").strip():
+            anchor = str(extra.get("anchor_name")).strip()
+        if str(extra.get("platform") or "").strip():
+            platform = str(extra.get("platform")).strip()
+        tags_raw = extra.get("tags")
+        tags = [str(tag).strip() for tag in tags_raw if str(tag).strip()] if isinstance(tags_raw, list) else []
+        asset = MediaAsset(
+            id=asset_id,
+            room_id="",
+            platform=platform,
+            anchor_name=anchor,
+            title=title,
+            file_path=str(dest_path),
+            thumb_path=str(thumb) if thumb else "",
+            has_thumb=thumb is not None,
+            container=dest_path.suffix.lstrip(".").lower() or "mp4",
+            codec=meta["codec"],
+            width=meta["width"],
+            height=meta["height"],
+            duration_sec=meta["duration_sec"],
+            size_bytes=meta["size_bytes"],
+            status=status,
+            starred=bool(extra.get("starred", False)),
+            tags=tags,
+            note=str(extra.get("note") or ""),
+            file_mtime_ns=mtime_ns,
+            source="pulled",
+            created_at=now,
+            updated_at=now,
+        )
+        with self._lock:
+            self._assets[asset.id] = asset
+            self._missing_ids.discard(asset.id)
+            self._save_locked()
+            self._assets_revision += 1
+            serialized = self._serialize_asset_locked(asset)
+        return {
+            "ok": True,
+            "asset": serialized,
+            "already_registered": False,
+            "directories": self.list_directories(),
+        }
+
     def regenerate_thumbnail(
         self,
         asset_id: str,

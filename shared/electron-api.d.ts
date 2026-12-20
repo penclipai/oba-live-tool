@@ -417,6 +417,55 @@ export interface IpcChannels {
     error?: string
   }>
 
+  [IPC_CHANNELS.tasks.lanLibrary.listPeers]: () => Promise<LanPeerPublic[]>
+  [IPC_CHANNELS.tasks.lanLibrary.refreshPeers]: () => Promise<LanPeerPublic[]>
+  [IPC_CHANNELS.tasks.lanLibrary.addManualPeer]: (
+    host: string,
+    port: number,
+  ) => Promise<{ ok: boolean; peer?: LanPeerPublic; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.pairPeer]: (
+    peerId: string,
+    pairingCode: string,
+  ) => Promise<{ ok: boolean; peer?: LanPeerPublic; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.unpairPeer]: (peerId: string) => Promise<LanPeerPublic[]>
+  [IPC_CHANNELS.tasks.lanLibrary.removePeer]: (peerId: string) => Promise<LanPeerPublic[]>
+  [IPC_CHANNELS.tasks.lanLibrary.getPeerAssets]: (peerId: string) => Promise<{
+    ok: boolean
+    assets: LanRemoteAsset[]
+    directories: LanRemoteDirectory[]
+    assets_revision?: number
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.lanLibrary.pullAssets]: (payload: {
+    peerId: string
+    assetIds: string[]
+    targetDirectoryId: string
+  }) => Promise<{ ok: boolean; jobs?: LanTransferJob[]; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.listTransfers]: () => Promise<LanTransferJob[]>
+  [IPC_CHANNELS.tasks.lanLibrary.cancelTransfer]: (jobId: string) => Promise<LanTransferJob | null>
+  [IPC_CHANNELS.tasks.lanLibrary.retryTransfer]: (jobId: string) => Promise<LanTransferJob | null>
+  [IPC_CHANNELS.tasks.lanLibrary.clearFinishedTransfers]: () => Promise<LanTransferJob[]>
+  [IPC_CHANNELS.tasks.lanLibrary.getSharingConfig]: () => Promise<{
+    ok: boolean
+    config?: LanSharingConfigPublic
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.lanLibrary.updateSharingConfig]: (patch: {
+    enabled?: boolean
+    device_name?: string
+  }) => Promise<{ ok: boolean; config?: LanSharingConfigPublic; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.rotatePairingCode]: () => Promise<{
+    ok: boolean
+    config?: LanSharingConfigPublic
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.lanLibrary.revokeClients]: (payload: {
+    client_id?: string
+    all?: boolean
+  }) => Promise<{ ok: boolean; config?: LanSharingConfigPublic; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.peersUpdated]: (peers: LanPeerPublic[]) => void
+  [IPC_CHANNELS.tasks.lanLibrary.transferProgress]: (job: LanTransferJob) => void
+
   // Updater
   [IPC_CHANNELS.updater.checkUpdate]: () => Promise<
     { latestVersion: string; currentVersion: string; releaseNote?: string } | undefined
@@ -927,6 +976,82 @@ export interface SubtitleCue {
   start_sec: number
   end_sec: number
   text: string
+}
+
+export interface LanPeerPublic {
+  id: string
+  host: string
+  port: number
+  deviceId: string
+  deviceName: string
+  online: boolean
+  paired: boolean
+  source: 'mdns' | 'manual'
+  lastSeenAt: number
+}
+
+export interface LanRemoteAsset {
+  id: string
+  title: string
+  anchor_name: string
+  platform: string
+  status: string
+  size_bytes: number
+  duration_sec: number
+  created_at: number
+  updated_at: number
+  starred: boolean
+  tags: string[]
+  note: string
+  directory_id: string
+  directory_name: string
+  media_ext: string
+  has_thumb: boolean
+  width: number
+  height: number
+  container: string
+  codec: string
+  lan_thumb_url: string
+  lan_media_url: string
+  lan_preview_url: string
+  thumb_url: string
+  media_url: string
+  preview_url: string
+}
+
+export interface LanRemoteDirectory {
+  id: string
+  name: string
+  is_recording_target: boolean
+}
+
+export interface LanTransferJob {
+  jobId: string
+  peerId: string
+  peerName: string
+  assetId: string
+  title: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  bytesDownloaded: number
+  totalBytes: number
+  speedBps: number
+  error?: string
+}
+
+export interface LanSharingConfigPublic {
+  ok?: boolean
+  enabled: boolean
+  device_id: string
+  device_name: string
+  pairing_code: string
+  port: number
+  lan_urls: string[]
+  paired_clients: Array<{
+    client_id: string
+    client_name: string
+    created_at: number
+    last_seen_at: number
+  }>
 }
 
 export interface RelayPreviewResult {

@@ -57,6 +57,7 @@ interface DirectoryRailProps {
   filter: RecorderAssetFilter
   scanning: boolean
   draggingCount?: number
+  draggingRemoteCount?: number
   onSelectFilter: (next: RecorderAssetFilter) => void
   onAddDirectory: () => void
   onScan: (payload?: {
@@ -73,6 +74,8 @@ interface DirectoryRailProps {
   onDeleteSubfolder: (folder: AssetSubfolderNode) => void
   onPruneMissing: () => void
   onDropAssets?: (targetPath: string) => void
+  onDropRemoteAssets?: (directoryId: string) => void
+  onDropLocalAssetsToPeer?: (peer: LanPeerPublic) => void
   lanPeers?: LanPeerPublic[]
   selectedLanPeerId?: string | null
   onRefreshLanPeers?: () => void
@@ -86,6 +89,7 @@ export function DirectoryRail({
   filter,
   scanning,
   draggingCount = 0,
+  draggingRemoteCount = 0,
   onSelectFilter,
   onAddDirectory,
   onScan,
@@ -98,6 +102,8 @@ export function DirectoryRail({
   onDeleteSubfolder,
   onPruneMissing,
   onDropAssets,
+  onDropRemoteAssets,
+  onDropLocalAssetsToPeer,
   lanPeers = [],
   selectedLanPeerId = null,
   onRefreshLanPeers,
@@ -108,20 +114,36 @@ export function DirectoryRail({
   const toggleExpand = useRecorderStore(state => state.toggleDirectoryCollapsed)
   const [menuKey, setMenuKey] = useState<string | null>(null)
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null)
+  const [dropTargetPeerId, setDropTargetPeerId] = useState<string | null>(null)
+  const draggingAny = draggingCount + draggingRemoteCount
 
   useEffect(() => {
-    if (draggingCount === 0 && dropTargetPath !== null) {
+    if (draggingAny === 0 && dropTargetPath !== null) {
       setDropTargetPath(null)
     }
-  }, [draggingCount, dropTargetPath])
+    if (draggingCount === 0 && dropTargetPeerId !== null) {
+      setDropTargetPeerId(null)
+    }
+  }, [draggingAny, draggingCount, dropTargetPath, dropTargetPeerId])
 
-  const buildDropHandlers = (targetPath: string, accessible: boolean) => {
-    if (!accessible || !onDropAssets) return {}
+  const isRemoteDrag = (e: DragEvent<HTMLElement>) =>
+    draggingRemoteCount > 0 || e.dataTransfer.types.includes('application/x-oba-remote-asset-ids')
+  const isLocalDrag = (e: DragEvent<HTMLElement>) =>
+    draggingCount > 0 || e.dataTransfer.types.includes('application/x-oba-asset-ids')
+
+  const buildDropHandlers = (targetPath: string, accessible: boolean, directoryId?: string) => {
+    if (!accessible) return {}
     return {
       onDragOver: (e: DragEvent<HTMLDivElement>) => {
-        if (draggingCount <= 0 && !e.dataTransfer.types.includes('application/x-oba-asset-ids')) {
+        const remote = isRemoteDrag(e)
+        const local = isLocalDrag(e)
+        if (remote && onDropRemoteAssets && directoryId) {
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'copy'
+          if (dropTargetPath !== targetPath) setDropTargetPath(targetPath)
           return
         }
+        if (!local || !onDropAssets) return
         e.preventDefault()
         e.dataTransfer.dropEffect = 'move'
         if (dropTargetPath !== targetPath) {
@@ -134,9 +156,15 @@ export function DirectoryRail({
         }
       },
       onDrop: (e: DragEvent<HTMLDivElement>) => {
-        if (draggingCount <= 0 && !e.dataTransfer.types.includes('application/x-oba-asset-ids')) {
+        const remote = isRemoteDrag(e)
+        const local = isLocalDrag(e)
+        if (remote && onDropRemoteAssets && directoryId) {
+          e.preventDefault()
+          setDropTargetPath(null)
+          onDropRemoteAssets(directoryId)
           return
         }
+        if (!local || !onDropAssets) return
         e.preventDefault()
         setDropTargetPath(null)
         onDropAssets(targetPath)
@@ -288,7 +316,7 @@ export function DirectoryRail({
                   <ContextMenuTrigger asChild>
                     <div
                       data-testid={`directory-item-${dir.id}`}
-                      {...buildDropHandlers(dir.path, dir.accessible)}
+                      {...buildDropHandlers(dir.path, dir.accessible, dir.id)}
                       className={cn(
                         railItemClass,
                         'group h-auto min-h-8 gap-1 py-1 pr-1 pl-1',
@@ -370,7 +398,8 @@ export function DirectoryRail({
 
                       {dropTargetPath === dir.path ? (
                         <Badge variant="default" className="h-5 shrink-0 px-1.5 text-xs">
-                          移入{draggingCount > 0 ? ` ${draggingCount}` : ''}
+                          {draggingRemoteCount > 0 ? '拉取' : '移入'}
+                          {draggingAny > 0 ? ` ${draggingAny}` : ''}
                         </Badge>
                       ) : (
                         <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground group-focus-within:hidden group-hover:hidden group-has-[[data-state=open]]:hidden">
@@ -539,7 +568,7 @@ export function DirectoryRail({
                           <div
                             style={{ paddingLeft: `${16 + sub.depth * 14}px` }}
                             data-testid={`subfolder-item-${sub.name}`}
-                            {...buildDropHandlers(sub.path, dir.accessible)}
+                            {...buildDropHandlers(sub.path, dir.accessible, dir.id)}
                             className={cn(
                               railItemClass,
                               'group gap-1 pr-1',
@@ -570,7 +599,8 @@ export function DirectoryRail({
 
                             {dropTargetPath === sub.path ? (
                               <Badge variant="default" className="h-5 shrink-0 px-1.5 text-xs">
-                                移入{draggingCount > 0 ? ` ${draggingCount}` : ''}
+                                {draggingRemoteCount > 0 ? '拉取' : '移入'}
+                                {draggingAny > 0 ? ` ${draggingAny}` : ''}
                               </Badge>
                             ) : (
                               <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground group-focus-within:hidden group-hover:hidden group-has-[[data-state=open]]:hidden">
@@ -724,10 +754,31 @@ export function DirectoryRail({
                   type="button"
                   onClick={() => onSelectLanPeer?.(peer)}
                   data-testid={`lan-peer-${peer.id}`}
+                  onDragOver={event => {
+                    if (!isLocalDrag(event) || !onDropLocalAssetsToPeer) return
+                    event.preventDefault()
+                    event.dataTransfer.dropEffect = peer.online && peer.paired ? 'copy' : 'none'
+                    if (dropTargetPeerId !== peer.id) setDropTargetPeerId(peer.id)
+                  }}
+                  onDragLeave={event => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      setDropTargetPeerId(prev => (prev === peer.id ? null : prev))
+                    }
+                  }}
+                  onDrop={event => {
+                    if (!isLocalDrag(event) || !onDropLocalAssetsToPeer) return
+                    event.preventDefault()
+                    setDropTargetPeerId(null)
+                    onDropLocalAssetsToPeer(peer)
+                  }}
                   className={cn(
                     railItemClass,
                     'justify-between px-2',
-                    active ? railItemActiveClass : railItemIdleClass,
+                    dropTargetPeerId === peer.id
+                      ? railItemDropClass
+                      : active
+                        ? railItemActiveClass
+                        : railItemIdleClass,
                   )}
                 >
                   <span className="flex min-w-0 items-center gap-2">

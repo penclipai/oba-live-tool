@@ -21,6 +21,25 @@ export const lanLibraryService = new LanLibraryService({
     const listed = await videoRecorderService.listDirectories()
     return (listed.directories ?? []).map(item => ({ id: item.id, path: item.path }))
   },
+  getLocalAsset: async assetId => {
+    const listed = await videoRecorderService.listAssets()
+    const asset = (listed.assets ?? []).find(item => item.id === assetId)
+    if (!asset) return null
+    return {
+      id: asset.id,
+      title: asset.title,
+      anchor_name: asset.anchor_name,
+      platform: asset.platform,
+      file_path: asset.file_path,
+      file_name: asset.file_name,
+      status: asset.status,
+      size_bytes: asset.size_bytes,
+      starred: asset.starred,
+      tags: asset.tags ?? [],
+      note: asset.note,
+      file_exists: asset.file_exists,
+    }
+  },
   registerPulled: async payload => {
     try {
       await videoRelayService.requestSidecarJson('api/recorder/assets/register-pulled', {

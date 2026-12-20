@@ -15,6 +15,7 @@ import {
   Save,
   Scissors,
   SearchCheck,
+  Send,
   Sparkles,
   Star,
   StickyNote,
@@ -86,6 +87,7 @@ interface AssetInspectorSheetProps {
   onSelectAsset: (asset: MediaAsset) => void
   onChanged: (nextAsset?: MediaAsset | null) => Promise<void>
   onRefresh?: () => Promise<void>
+  onSendToLan?: (asset: MediaAsset) => void
 }
 
 const playbackRates: readonly PlaybackRate[] = [0.5, 1, 1.5, 2]
@@ -110,6 +112,7 @@ export function AssetInspectorSheet({
   onSelectAsset,
   onChanged,
   onRefresh,
+  onSendToLan,
 }: AssetInspectorSheetProps) {
   const { toast } = useToast()
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -1497,6 +1500,16 @@ export function AssetInspectorSheet({
                     移至回收站
                   </Button>
                   <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="shadow-none"
+                      disabled={isBusyAsset || !asset.file_exists}
+                      onClick={() => onSendToLan?.(asset)}
+                    >
+                      <Send className="mr-1.5 h-3.5 w-3.5" />
+                      发送到局域网设备
+                    </Button>
                     <Button
                       variant="outline"
                       size="sm"

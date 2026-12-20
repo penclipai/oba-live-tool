@@ -18,6 +18,8 @@ TOKEN_BYTES = 32
 PAIR_FAIL_LIMIT = 5
 PAIR_FAIL_WINDOW_SEC = 60.0
 PROTOCOL_VERSION = 1
+CLIENT_PERMISSIONS = {"read", "manage"}
+DEFAULT_CLIENT_PERMISSION = "read"
 
 
 def _default_device_name() -> str:
@@ -67,6 +69,7 @@ class LanSharingStore:
             "device_id": str(uuid.uuid4()),
             "device_name": _default_device_name(),
             "pairing_code": _new_pairing_code(),
+            "allow_remote_manage": False,
             "paired_clients": [],
         }
 
@@ -82,6 +85,7 @@ class LanSharingStore:
         pairing_code = str(raw.get("pairing_code") or "").strip()
         if pairing_code.isdigit() and len(pairing_code) == PAIRING_CODE_DIGITS:
             state["pairing_code"] = pairing_code
+        state["allow_remote_manage"] = bool(raw.get("allow_remote_manage", False))
         clients: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         for item in raw.get("paired_clients") or []:
@@ -92,10 +96,14 @@ class LanSharingStore:
             if not client_id or not token_hash or client_id in seen_ids:
                 continue
             seen_ids.add(client_id)
+            permission = str(item.get("permission") or DEFAULT_CLIENT_PERMISSION).strip().lower()
+            if permission not in CLIENT_PERMISSIONS:
+                permission = DEFAULT_CLIENT_PERMISSION
             clients.append({
                 "client_id": client_id,
                 "client_name": str(item.get("client_name") or "").strip()[:64] or client_id,
                 "token_hash": token_hash,
+                "permission": permission,
                 "created_at": float(item.get("created_at") or 0.0),
                 "last_seen_at": float(item.get("last_seen_at") or 0.0),
             })
@@ -129,6 +137,10 @@ class LanSharingStore:
         with self._lock:
             return bool(self._state.get("enabled"))
 
+    def allow_remote_manage(self) -> bool:
+        with self._lock:
+            return bool(self._state.get("allow_remote_manage"))
+
     def device_id(self) -> str:
         with self._lock:
             return str(self._state.get("device_id") or "")
@@ -143,6 +155,7 @@ class LanSharingStore:
                 {
                     "client_id": item["client_id"],
                     "client_name": item["client_name"],
+                    "permission": str(item.get("permission") or DEFAULT_CLIENT_PERMISSION),
                     "created_at": item["created_at"],
                     "last_seen_at": item["last_seen_at"],
                 }
@@ -153,12 +166,19 @@ class LanSharingStore:
                 "device_id": str(self._state.get("device_id") or ""),
                 "device_name": str(self._state.get("device_name") or ""),
                 "pairing_code": str(self._state.get("pairing_code") or ""),
+                "allow_remote_manage": bool(self._state.get("allow_remote_manage")),
                 "port": int(port),
                 "lan_urls": list(lan_urls),
                 "paired_clients": clients,
             }
 
-    def update_config(self, *, enabled: bool | None = None, device_name: str | None = None) -> dict[str, Any]:
+    def update_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        device_name: str | None = None,
+        allow_remote_manage: bool | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if enabled is not None:
                 self._state["enabled"] = bool(enabled)
@@ -167,8 +187,39 @@ class LanSharingStore:
                 if not cleaned:
                     raise ValueError("本机名称不能为空。")
                 self._state["device_name"] = cleaned
+            if allow_remote_manage is not None:
+                self._state["allow_remote_manage"] = bool(allow_remote_manage)
             self._save_locked()
             return dict(self._state)
+
+    def set_client_permission(self, client_id: str, permission: str) -> dict[str, Any]:
+        cid = str(client_id or "").strip()
+        perm = str(permission or "").strip().lower()
+        if not cid:
+            raise ValueError("缺少客户端 ID。")
+        if perm not in CLIENT_PERMISSIONS:
+            raise ValueError("权限只能是只读或可管理。")
+        with self._lock:
+            for item in self._state.get("paired_clients") or []:
+                if item.get("client_id") == cid:
+                    item["permission"] = perm
+                    self._save_locked()
+                    return {
+                        "client_id": item["client_id"],
+                        "client_name": item["client_name"],
+                        "permission": perm,
+                    }
+            raise ValueError("找不到要更新权限的配对设备。")
+
+    def client_can_manage(self, client: dict[str, Any] | None) -> bool:
+        if not client:
+            return False
+        with self._lock:
+            if not bool(self._state.get("enabled")):
+                return False
+            if not bool(self._state.get("allow_remote_manage")):
+                return False
+            return str(client.get("permission") or DEFAULT_CLIENT_PERMISSION) == "manage"
 
     def rotate_pairing_code(self) -> str:
         with self._lock:
@@ -231,6 +282,8 @@ class LanSharingStore:
                     item["client_name"] = cname
                     item["token_hash"] = hash_token(token)
                     item["last_seen_at"] = now
+                    if str(item.get("permission") or "") not in CLIENT_PERMISSIONS:
+                        item["permission"] = DEFAULT_CLIENT_PERMISSION
                     replaced = True
                     break
             if not replaced:
@@ -238,6 +291,7 @@ class LanSharingStore:
                     "client_id": cid,
                     "client_name": cname,
                     "token_hash": hash_token(token),
+                    "permission": DEFAULT_CLIENT_PERMISSION,
                     "created_at": now,
                     "last_seen_at": now,
                 })
@@ -267,9 +321,13 @@ class LanSharingStore:
             matched["last_seen_at"] = now
             if now - previous_seen >= 15.0:
                 self._save_locked()
+            permission = str(matched.get("permission") or DEFAULT_CLIENT_PERMISSION)
+            if permission not in CLIENT_PERMISSIONS:
+                permission = DEFAULT_CLIENT_PERMISSION
             return {
                 "client_id": matched["client_id"],
                 "client_name": matched["client_name"],
+                "permission": permission,
             }
 
     def revoke_clients(self, client_id: str | None = None, *, revoke_all: bool = False) -> int:

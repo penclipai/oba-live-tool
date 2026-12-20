@@ -95,6 +95,7 @@ class LanSharingApiTests(unittest.TestCase):
         self.server.server_close()
         server_module.LAN_PREVIEW.stop_all()
         server_module.PREVIEW.stop_all()
+        server_module.LAN_PUSH.cleanup_all()
         self._tmp.cleanup()
 
     def _enable_sharing(self) -> dict[str, object]:
@@ -378,6 +379,313 @@ class LanSharingApiTests(unittest.TestCase):
         LocalProxyHandler.do_GET(lan_request)
         self.assertEqual(HTTPStatus.OK, lan_captured.get("status"))
         self.assertTrue(lan_captured.get("data", {}).get("ok"))  # type: ignore[union-attr]
+
+    def _grant_manage(self, token: str) -> None:
+        status, body = _json(
+            f"{self.base}/api/recorder/lan/config",
+            method="POST",
+            payload={"allow_remote_manage": True},
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertTrue(body["allow_remote_manage"])
+        status, body = _json(
+            f"{self.base}/api/recorder/lan/clients/permission",
+            method="POST",
+            payload={"client_id": "client-a", "permission": "manage"},
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        client = body["paired_clients"][0]
+        self.assertEqual("manage", client["permission"])
+        self.assertTrue(token)
+
+    def _assert_no_local_paths(self, payload: object) -> None:
+        dumped = json.dumps(payload)
+        for leak in (
+            str(self.root),
+            "file_path",
+            "raw_path",
+            "thumb_path",
+            "subtitle_path",
+            "folder_path",
+        ):
+            self.assertNotIn(leak, dumped)
+
+    def test_remote_manage_defaults_and_permission_gate(self) -> None:
+        media = _write_mp4(self.recordings / "clip.mp4")
+        imported = server_module.ASSET_STORE.import_files([str(media)])
+        asset_id = imported["imported"][0]["id"]
+        self._enable_sharing()
+        token = self._pair()
+        status, cfg = _json(f"{self.base}/api/recorder/lan/config")
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertFalse(cfg["allow_remote_manage"])
+        self.assertEqual("read", cfg["paired_clients"][0]["permission"])
+
+        status, assets = _json(
+            f"{self.base}/api/lan/assets",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertFalse(assets["can_manage"])
+
+        headers = {"Authorization": f"Bearer {token}"}
+        status, body = _json(
+            f"{self.base}/api/lan/assets/{asset_id}/metadata",
+            method="POST",
+            payload={"starred": True},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertIn("未授权", str(body.get("error")))
+
+        status, _ = _json(
+            f"{self.base}/api/lan/assets/{asset_id}/delete",
+            method="POST",
+            payload={},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+
+        status, _ = _json(
+            f"{self.base}/api/lan/push/init",
+            method="POST",
+            payload={"filename": "clip.mp4", "total_bytes": 12},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+
+        self._grant_manage(token)
+        status, assets = _json(
+            f"{self.base}/api/lan/assets",
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertTrue(assets["can_manage"])
+
+        status, _ = _json(
+            f"{self.base}/api/recorder/lan/config",
+            method="POST",
+            payload={"allow_remote_manage": False},
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        status, body = _json(
+            f"{self.base}/api/lan/assets/{asset_id}/metadata",
+            method="POST",
+            payload={"starred": True},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertIn("未授权", str(body.get("error")))
+
+    def test_remote_metadata_and_delete_without_path_leak(self) -> None:
+        media = _write_mp4(self.recordings / "edit-me.mp4")
+        imported = server_module.ASSET_STORE.import_files([str(media)])
+        asset_id = imported["imported"][0]["id"]
+        self._enable_sharing()
+        token = self._pair()
+        self._grant_manage(token)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        status, body = _json(
+            f"{self.base}/api/lan/assets/{asset_id}/metadata",
+            method="POST",
+            payload={
+                "title": "远程改标题",
+                "starred": True,
+                "tags": ["精选", "LAN"],
+                "note": "来自书房",
+            },
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self._assert_no_local_paths(body)
+        asset = body["asset"]
+        self.assertEqual("远程改标题", asset["title"])
+        self.assertTrue(asset["starred"])
+        self.assertEqual(["精选", "LAN"], asset["tags"])
+        self.assertEqual("来自书房", asset["note"])
+
+        status, missing = _json(
+            f"{self.base}/api/lan/assets/missing-id/delete",
+            method="POST",
+            payload={},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.NOT_FOUND, status)
+        self.assertIn("找不到", str(missing.get("error")))
+
+        writing_path = self.recordings / "live.ts"
+        writing_path.write_bytes(b"\x00" * 2048)
+        writing = MediaAsset(
+            id="writing02",
+            room_id="room",
+            platform="抖音直播",
+            anchor_name="主播",
+            title="直播中",
+            file_path=str(writing_path),
+            status="writing",
+            container="ts",
+            created_at=time.time(),
+            updated_at=time.time(),
+        )
+        server_module.ASSET_STORE._assets[writing.id] = writing
+        status, busy = _json(
+            f"{self.base}/api/lan/assets/{writing.id}/delete",
+            method="POST",
+            payload={},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.CONFLICT, status)
+        self.assertIn("录制", str(busy.get("error")))
+
+        status, deleted = _json(
+            f"{self.base}/api/lan/assets/{asset_id}/delete",
+            method="POST",
+            payload={},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertTrue(deleted["ok"])
+        self._assert_no_local_paths(deleted)
+        status, listed = _json(f"{self.base}/api/lan/assets", headers=headers)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertFalse(any(item["id"] == asset_id for item in listed["assets"]))
+
+    def test_chunked_push_resume_commit_and_cancel(self) -> None:
+        source = _write_mp4(self.recordings / "source.mp4")
+        payload = source.read_bytes()
+        self.assertGreater(len(payload), 32)
+        self._enable_sharing()
+        token = self._pair()
+        self._grant_manage(token)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        status, denied = _json(
+            f"{self.base}/api/lan/push/init",
+            method="POST",
+            payload={"filename": "../escape.mp4", "total_bytes": len(payload)},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        traversal_session = str(denied["session_id"])
+        part = self.recordings / f".oba-push-{traversal_session}.oba.part"
+        self.assertTrue(part.is_file())
+        self.assertFalse((self.root / "escape.mp4").exists())
+        status, _ = _json(
+            f"{self.base}/api/lan/push/{traversal_session}",
+            method="DELETE",
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertFalse(part.exists())
+
+        status, init = _json(
+            f"{self.base}/api/lan/push/init",
+            method="POST",
+            payload={
+                "filename": "夜场_推送成片.mp4",
+                "total_bytes": len(payload),
+                "metadata": {
+                    "title": "推送标题",
+                    "anchor_name": "远程主播",
+                    "platform": "快手直播",
+                    "starred": True,
+                    "tags": ["推送", "LAN"],
+                    "note": "来自书房电脑",
+                },
+            },
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertTrue(init["ok"])
+        session_id = str(init["session_id"])
+        self.assertEqual(0, init["uploaded_bytes"])
+        self.assertGreater(int(init["chunk_size"]), 0)
+
+        first = payload[:16]
+        rest = payload[16:]
+        put_headers = {
+            **headers,
+            "Content-Type": "application/octet-stream",
+            "X-Upload-Offset": "0",
+        }
+        req = Request(
+            f"{self.base}/api/lan/push/{session_id}/chunk",
+            data=first,
+            method="PUT",
+            headers=put_headers,
+        )
+        with urlopen(req, timeout=10) as resp:
+            chunk_body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(HTTPStatus.OK, resp.status)
+            self.assertEqual(16, chunk_body["uploaded_bytes"])
+
+        mismatch = Request(
+            f"{self.base}/api/lan/push/{session_id}/chunk",
+            data=rest[:8],
+            method="PUT",
+            headers={**headers, "Content-Type": "application/octet-stream", "X-Upload-Offset": "0"},
+        )
+        try:
+            urlopen(mismatch, timeout=10)
+            self.fail("expected offset mismatch")
+        except HTTPError as exc:
+            self.assertEqual(HTTPStatus.CONFLICT, exc.code)
+            body = json.loads(exc.read().decode("utf-8"))
+            self.assertEqual(16, body["uploaded_bytes"])
+
+        resume = Request(
+            f"{self.base}/api/lan/push/{session_id}/chunk",
+            data=rest,
+            method="PUT",
+            headers={
+                **headers,
+                "Content-Type": "application/octet-stream",
+                "X-Upload-Offset": "16",
+            },
+        )
+        with urlopen(resume, timeout=10) as resp:
+            chunk_body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(payload), chunk_body["uploaded_bytes"])
+
+        status, committed = _json(
+            f"{self.base}/api/lan/push/{session_id}/commit",
+            method="POST",
+            payload={},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self._assert_no_local_paths(committed)
+        asset = committed["asset"]
+        self.assertEqual("推送标题", asset["title"])
+        self.assertEqual("远程主播", asset["anchor_name"])
+        self.assertEqual("快手直播", asset["platform"])
+        self.assertTrue(asset["starred"])
+        self.assertEqual(["推送", "LAN"], asset["tags"])
+        self.assertEqual("来自书房电脑", asset["note"])
+        stored = server_module.ASSET_STORE.get_asset(asset["id"])
+        self.assertTrue(str(stored["file_path"]).endswith("夜场_推送成片.mp4"))
+        self.assertEqual(payload, Path(stored["file_path"]).read_bytes())
+        self.assertEqual("pushed", stored["source"])
+
+        status, cancel_init = _json(
+            f"{self.base}/api/lan/push/init",
+            method="POST",
+            payload={"filename": "cancel-me.mp4", "total_bytes": 8},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        cancel_id = str(cancel_init["session_id"])
+        cancel_part = self.recordings / f".oba-push-{cancel_id}.oba.part"
+        self.assertTrue(cancel_part.is_file())
+        status, cancelled = _json(
+            f"{self.base}/api/lan/push/{cancel_id}",
+            method="DELETE",
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertTrue(cancelled["ok"])
+        self.assertFalse(cancel_part.exists())
 
 
 if __name__ == "__main__":

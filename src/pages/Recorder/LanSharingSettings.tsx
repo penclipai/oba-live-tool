@@ -4,6 +4,13 @@ import type { LanSharingConfigPublic } from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { useToast } from '@/hooks/useToast'
 import { fieldHintClass, SettingRow, SheetSection } from './recorderUi'
@@ -81,6 +88,32 @@ export function LanSharingSettings({ active }: LanSharingSettingsProps) {
             }}
           />
         </SettingRow>
+        <SettingRow htmlFor="lan-remote-manage-enabled" label="允许已配对设备远端管理与推送">
+          <Switch
+            id="lan-remote-manage-enabled"
+            checked={Boolean(config.allow_remote_manage)}
+            disabled={busy || !config.enabled}
+            onCheckedChange={async checked => {
+              setBusy(true)
+              try {
+                const result = await window.ipcRenderer.invoke(
+                  IPC_CHANNELS.tasks.lanLibrary.updateSharingConfig,
+                  { allow_remote_manage: checked },
+                )
+                if (!result.ok || !result.config) {
+                  toast.error(result.error || '更新远端管理开关失败。')
+                  return
+                }
+                setConfig(result.config)
+              } finally {
+                setBusy(false)
+              }
+            }}
+          />
+        </SettingRow>
+        <p className={fieldHintClass}>
+          默认关闭。开启后，仍需把对应设备设为「可管理」，对方才能编辑、删除本机素材，或向本机推送文件。
+        </p>
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-muted-foreground">本机名称</div>
           <div className="flex gap-2">
@@ -147,7 +180,10 @@ export function LanSharingSettings({ active }: LanSharingSettingsProps) {
         </div>
       </SheetSection>
 
-      <SheetSection title="已配对设备" description="移除信任后，对方需要重新输入配对码才能访问。">
+      <SheetSection
+        title="已配对设备"
+        description="只读设备只能浏览和复制；可管理设备在开启远端管理后才能编辑、删除和推送。移除信任后，对方需要重新输入配对码才能访问。"
+      >
         {config.paired_clients.length === 0 ? (
           <div className="text-sm text-muted-foreground">暂无已配对设备</div>
         ) : (
@@ -161,6 +197,34 @@ export function LanSharingSettings({ active }: LanSharingSettingsProps) {
                   <div className="truncate text-sm font-medium">{client.client_name}</div>
                   <div className="truncate text-xs text-muted-foreground">{client.client_id}</div>
                 </div>
+                <Select
+                  value={client.permission === 'manage' ? 'manage' : 'read'}
+                  onValueChange={async value => {
+                    const result = await window.ipcRenderer.invoke(
+                      IPC_CHANNELS.tasks.lanLibrary.setClientPermission,
+                      {
+                        client_id: client.client_id,
+                        permission: value === 'manage' ? 'manage' : 'read',
+                      },
+                    )
+                    if (!result.ok || !result.config) {
+                      toast.error(result.error || '更新设备权限失败。')
+                      return
+                    }
+                    setConfig(result.config)
+                  }}
+                >
+                  <SelectTrigger
+                    className="h-8 w-[104px]"
+                    aria-label={`${client.client_name} 权限`}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="read">只读</SelectItem>
+                    <SelectItem value="manage">可管理</SelectItem>
+                  </SelectContent>
+                </Select>
                 <Button
                   variant="outline"
                   size="sm"

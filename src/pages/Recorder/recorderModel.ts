@@ -658,3 +658,43 @@ export function writingPreviewDisplayDuration(
     Number.isFinite(assetDurationSec) ? assetDurationSec : 0,
   )
 }
+
+export const WRITING_PREVIEW_SEEK_EPSILON = 0.05
+export const WRITING_PREVIEW_SEEK_DEDUP_MS = 400
+
+export function writingPreviewSeekDisplayTime(
+  previewStartSec: number,
+  previewCurrentTime: number,
+  dragSec: number | null,
+): number {
+  if (dragSec !== null && Number.isFinite(dragSec)) return Math.max(0, dragSec)
+  const start = Number.isFinite(previewStartSec) ? previewStartSec : 0
+  const current = Number.isFinite(previewCurrentTime) ? previewCurrentTime : 0
+  return Math.max(0, start + current)
+}
+
+export function shouldCommitWritingPreviewSeek(
+  nextSec: number,
+  lastCommittedSec: number | null,
+  lastCommittedAtMs: number,
+  nowMs: number,
+  epsilon = WRITING_PREVIEW_SEEK_EPSILON,
+  windowMs = WRITING_PREVIEW_SEEK_DEDUP_MS,
+): boolean {
+  if (!Number.isFinite(nextSec) || nextSec < 0) return false
+  if (lastCommittedSec === null || !Number.isFinite(lastCommittedSec)) return true
+  if (Math.abs(nextSec - lastCommittedSec) > epsilon) return true
+  return nowMs - lastCommittedAtMs > windowMs
+}
+
+export type WritingPreviewRestartReason =
+  'seek' | 'refresh' | 'jump' | 'retry' | 'segment' | 'initial'
+
+export function shouldResumeWritingPreviewAfterRestart(
+  wasPlaying: boolean,
+  reason: WritingPreviewRestartReason,
+): boolean {
+  if (reason === 'initial') return false
+  if (reason === 'jump') return true
+  return Boolean(wasPlaying)
+}

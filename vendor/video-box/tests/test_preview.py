@@ -52,7 +52,7 @@ def _write_mp3(ffmpeg: str, target: Path, duration_sec: int = 6) -> Path:
     return target
 
 
-def _write_ts(ffmpeg: str, target: Path, duration_sec: int = 4) -> Path:
+def _write_ts(ffmpeg: str, target: Path, duration_sec: int = 4, gop: int = 15) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -76,7 +76,7 @@ def _write_ts(ffmpeg: str, target: Path, duration_sec: int = 4) -> Path:
             "-pix_fmt",
             "yuv420p",
             "-g",
-            "15",
+            str(gop),
             "-c:a",
             "aac",
             "-f",
@@ -88,6 +88,119 @@ def _write_ts(ffmpeg: str, target: Path, duration_sec: int = 4) -> Path:
         timeout=20,
     )
     return target
+
+
+def _write_container(
+    ffmpeg: str,
+    target: Path,
+    container: str,
+    duration_sec: int = 12,
+    gop: int = 30,
+) -> Path:
+    fmt = {"ts": "mpegts", "flv": "flv", "mkv": "matroska", "mp4": "mp4"}[container]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size=320x180:rate=15:duration={duration_sec}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={duration_sec}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            str(gop),
+            "-c:a",
+            "aac",
+            "-f",
+            fmt,
+            str(target),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+    return target
+
+
+def _probe_stream_times(ffprobe: str, media_path: Path, stream: str) -> list[float]:
+    probe = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            stream,
+            "-show_entries",
+            "frame=pts_time",
+            "-of",
+            "csv=p=0",
+            str(media_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    times: list[float] = []
+    for line in (probe.stdout or "").splitlines():
+        raw = line.split(",")[0].strip()
+        if not raw:
+            continue
+        try:
+            times.append(float(raw))
+        except ValueError:
+            continue
+    return times
+
+
+def _probe_format_start(ffprobe: str, media_path: Path) -> float:
+    probe = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=start_time",
+            "-of",
+            "csv=p=0",
+            str(media_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    try:
+        return float((probe.stdout or "0").strip() or 0)
+    except ValueError:
+        return 0.0
+
+
+def _read_preview_stream(resp, min_bytes: int, timeout_sec: float) -> bytes:
+    deadline = time.monotonic() + timeout_sec
+    data = b""
+    while time.monotonic() < deadline and len(data) < min_bytes:
+        try:
+            chunk = resp.read(4096)
+        except TimeoutError:
+            if data:
+                break
+            continue
+        if not chunk:
+            break
+        data += chunk
+    return data
 
 
 class PreviewPlaybackTests(unittest.TestCase):
@@ -315,6 +428,150 @@ class PreviewPlaybackTests(unittest.TestCase):
                 timeout=8,
             )
             self.assertEqual(0, probe.returncode, probe.stderr)
+        finally:
+            server_module.PREVIEW.stop_all()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+
+    def test_preview_seek_keeps_first_frames_continuous_and_tails_growth(self) -> None:
+        complete = _write_ts(self.ffmpeg, self._data_dir / "seek-complete.ts", duration_sec=20, gop=30)
+        payload = complete.read_bytes()
+        raw = self._data_dir / "seek-growing.ts"
+        initial = max(48 * 1024, len(payload) // 3)
+        raw.write_bytes(payload[:initial])
+
+        store = server_module.ASSET_STORE
+        asset = store.begin_writing_asset(
+            room_id="room-seek-gap",
+            platform="自定义直播源",
+            anchor_name="定位主播",
+            title="定位时间戳",
+            file_path=raw,
+            container="ts",
+        )
+        proxy_srv, proxy_base = _start_server()
+        writer_stop = threading.Event()
+
+        def grow() -> None:
+            offset = raw.stat().st_size
+            with raw.open("ab") as fp:
+                while offset < len(payload) and not writer_stop.is_set():
+                    nxt = min(len(payload), offset + 2048)
+                    fp.write(payload[offset:nxt])
+                    fp.flush()
+                    offset = nxt
+                    time.sleep(0.05)
+
+        writer = threading.Thread(target=grow, daemon=True)
+        writer.start()
+        try:
+            command = server_module.PREVIEW._build_remux_command(self.ffmpeg, "ts", 5.0)
+            self.assertIn("-avoid_negative_ts", command)
+            self.assertEqual("disabled", command[command.index("-avoid_negative_ts") + 1])
+
+            parsed = urlparse(proxy_base)
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                with urlopen(f"{proxy_base}/api/recorder/preview/{asset.id}/status", timeout=5) as status_resp:
+                    status = json.loads(status_resp.read().decode("utf-8"))
+                if float(status.get("duration_sec") or 0) >= 6.0:
+                    break
+                time.sleep(0.1)
+
+            conn = HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+            conn.request("GET", f"/api/recorder/preview/{asset.id}?t=5")
+            resp = conn.getresponse()
+            self.assertEqual(200, resp.status)
+            first = _read_preview_stream(resp, 24 * 1024, 8.0)
+            self.assertGreater(len(first), 8 * 1024)
+            grown = first + _read_preview_stream(resp, 12 * 1024, 8.0)
+            conn.close()
+            server_module.PREVIEW.stop_all()
+            self.assertGreater(
+                len(grown),
+                len(first),
+                "preview stream should keep emitting newly appended recording data",
+            )
+
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                with urlopen(f"{proxy_base}/api/recorder/preview/{asset.id}/status", timeout=5) as status_resp:
+                    status = json.loads(status_resp.read().decode("utf-8"))
+                if float(status.get("duration_sec") or 0) >= 11.0:
+                    break
+                time.sleep(0.1)
+
+            for start in (5, 10):
+                conn = HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+                conn.request("GET", f"/api/recorder/preview/{asset.id}?t={start}")
+                resp = conn.getresponse()
+                self.assertEqual(200, resp.status)
+                data = _read_preview_stream(resp, 48 * 1024, 10.0)
+                conn.close()
+                server_module.PREVIEW.stop_all()
+                self.assertGreater(len(data), 8 * 1024)
+                out = self._data_dir / f"seek-preview-t{start}.mp4"
+                out.write_bytes(data)
+                video_times = _probe_stream_times(self.ffprobe, out, "v:0")
+                audio_times = _probe_stream_times(self.ffprobe, out, "a:0")
+                self.assertGreaterEqual(len(video_times), 2, f"?t={start} did not emit two video frames")
+                gap = video_times[1] - video_times[0]
+                self.assertLess(
+                    gap,
+                    0.25,
+                    f"?t={start} first video frame gap {gap:.3f}s should stay under 0.25s",
+                )
+                start_time = _probe_format_start(self.ffprobe, out)
+                self.assertLess(abs(start_time), 0.25, f"?t={start} start_time {start_time} should be near 0")
+                self.assertGreaterEqual(len(audio_times), 1, f"?t={start} missing audio frames")
+                self.assertLess(
+                    abs(audio_times[0] - video_times[0]),
+                    0.35,
+                    f"?t={start} audio/video start times drifted apart",
+                )
+        finally:
+            writer_stop.set()
+            writer.join(timeout=2)
+            server_module.PREVIEW.stop_all()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+
+    def test_preview_seek_gap_stays_small_for_flv_and_mkv(self) -> None:
+        proxy_srv, proxy_base = _start_server()
+        parsed = urlparse(proxy_base)
+        try:
+            for container in ("flv", "mkv"):
+                raw = _write_container(
+                    self.ffmpeg,
+                    self._data_dir / f"seek.{container}",
+                    container,
+                    duration_sec=20,
+                    gop=30,
+                )
+                store = server_module.ASSET_STORE
+                asset = store.begin_writing_asset(
+                    room_id=f"room-seek-{container}",
+                    platform="自定义直播源",
+                    anchor_name="封装主播",
+                    title=f"{container}定位",
+                    file_path=raw,
+                    container=container,
+                )
+                for start in (5, 10):
+                    conn = HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+                    conn.request("GET", f"/api/recorder/preview/{asset.id}?t={start}")
+                    resp = conn.getresponse()
+                    self.assertEqual(200, resp.status, container)
+                    data = _read_preview_stream(resp, 40 * 1024, 10.0)
+                    conn.close()
+                    server_module.PREVIEW.stop_all()
+                    out = self._data_dir / f"seek-{container}-t{start}.mp4"
+                    out.write_bytes(data)
+                    video_times = _probe_stream_times(self.ffprobe, out, "v:0")
+                    self.assertGreaterEqual(len(video_times), 2, f"{container} ?t={start}")
+                    gap = video_times[1] - video_times[0]
+                    self.assertLess(gap, 0.25, f"{container} ?t={start} gap {gap:.3f}s")
+                store.finish_writing_asset(asset.id, [raw])
         finally:
             server_module.PREVIEW.stop_all()
             proxy_srv.shutdown()

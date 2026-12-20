@@ -34,11 +34,14 @@ import {
   parseTimecode,
   roomModeToFlags,
   roomWriteHealthLabel,
+  shouldCommitWritingPreviewSeek,
+  shouldResumeWritingPreviewAfterRestart,
   summarizeAssets,
   toggleAssetColumnSort,
   updateAssetSelection,
   writingPreviewDisplayDuration,
   writingPreviewLatestOffset,
+  writingPreviewSeekDisplayTime,
   writingPreviewStatusLabel,
 } from '../src/pages/Recorder/recorderModel.ts'
 import { matchMonitorRoom, roomSearchTerms } from '../src/pages/Recorder/roomSearch.ts'
@@ -1132,4 +1135,49 @@ test('writing preview helpers build cache-busted stream URLs and status labels',
   assert.equal(writingPreviewLatestOffset(0.8), 0)
   assert.equal(writingPreviewDisplayDuration(18.2, 4.1, 0), 18.2)
   assert.equal(writingPreviewDisplayDuration(0, 4.1, 0), 4.1)
+})
+
+test('writing preview seek resumes playback after remount and commits the slider on release', () => {
+  assert.equal(shouldResumeWritingPreviewAfterRestart(true, 'seek'), true)
+  assert.equal(shouldResumeWritingPreviewAfterRestart(false, 'seek'), false)
+  assert.equal(shouldResumeWritingPreviewAfterRestart(true, 'refresh'), true)
+  assert.equal(shouldResumeWritingPreviewAfterRestart(false, 'refresh'), false)
+  assert.equal(shouldResumeWritingPreviewAfterRestart(false, 'jump'), true)
+  assert.equal(shouldResumeWritingPreviewAfterRestart(true, 'retry'), true)
+  assert.equal(shouldResumeWritingPreviewAfterRestart(false, 'initial'), false)
+
+  assert.equal(writingPreviewSeekDisplayTime(5, 1.2, null), 6.2)
+  assert.equal(writingPreviewSeekDisplayTime(5, 1.2, 8.5), 8.5)
+
+  assert.equal(shouldCommitWritingPreviewSeek(5, null, 0, 10), true)
+  assert.equal(shouldCommitWritingPreviewSeek(5.02, 5, 1000, 1100), false)
+  assert.equal(shouldCommitWritingPreviewSeek(5.02, 5, 1000, 1500), true)
+  assert.equal(shouldCommitWritingPreviewSeek(8, 5, 1000, 1100), true)
+  assert.equal(shouldCommitWritingPreviewSeek(Number.NaN, null, 0, 10), false)
+
+  const inspectorSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/pages/Recorder/AssetInspectorSheet.tsx'),
+    'utf8',
+  )
+  assert.ok(inspectorSrc.includes('resumeAfterRestartRef'))
+  assert.ok(inspectorSrc.includes('void el.play().catch('))
+  assert.ok(inspectorSrc.includes('onLoadedData={() => applyPreviewMediaReady(videoRef.current)}'))
+  assert.ok(inspectorSrc.includes('onCanPlay={() => applyPreviewMediaReady(videoRef.current)}'))
+  assert.ok(inspectorSrc.includes('onPointerDown={() => {'))
+  assert.ok(inspectorSrc.includes('seekDraggingRef.current = true'))
+  assert.ok(inspectorSrc.includes('setSeekDragSec(next)'))
+  assert.ok(inspectorSrc.includes('commitWritingPreviewSeek(next)'))
+  assert.ok(inspectorSrc.includes('onPointerUp={e => {'))
+  assert.ok(inspectorSrc.includes('onPointerCancel={e => {'))
+  assert.ok(inspectorSrc.includes('onKeyUp={e => {'))
+  assert.equal(
+    inspectorSrc.includes('onChange={e => handleSeek(Number.parseFloat(e.target.value))}'),
+    false,
+  )
+  assert.ok(inspectorSrc.includes("restartWritingPreview(previewStartSec, 'refresh')"))
+  assert.ok(
+    inspectorSrc.includes("restartWritingPreview(writingPreviewLatestOffset(duration), 'jump')"),
+  )
+  assert.ok(inspectorSrc.includes('mediaPrefsRef'))
+  assert.ok(inspectorSrc.includes('inspector-preview-seek-time'))
 })

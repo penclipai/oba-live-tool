@@ -430,6 +430,8 @@ class PreviewManager:
             return command
         command.extend(
             [
+                "-avoid_negative_ts",
+                "disabled",
                 "-movflags",
                 "frag_keyframe+empty_moov+default_base_moof",
                 "-flush_packets",

@@ -635,3 +635,26 @@ export function writingPreviewStatusLabel(
   }
   return '录制中 · 边录边看'
 }
+
+export function buildWritingPreviewStatusUrl(mediaBaseUrl: string, assetId: string): string {
+  return `${mediaBaseUrl}api/recorder/preview/${assetId}/status`
+}
+
+export function writingPreviewLatestOffset(durationSec: number, leadSec = 1.5): number {
+  const duration = Number.isFinite(durationSec) ? Math.max(0, durationSec) : 0
+  const lead = Number.isFinite(leadSec) ? Math.max(0, leadSec) : 1.5
+  return Math.max(0, duration - lead)
+}
+
+export function writingPreviewDisplayDuration(
+  recordedDurationSec: number,
+  playbackDurationSec: number,
+  assetDurationSec: number,
+): number {
+  return Math.max(
+    0,
+    Number.isFinite(recordedDurationSec) ? recordedDurationSec : 0,
+    Number.isFinite(playbackDurationSec) ? playbackDurationSec : 0,
+    Number.isFinite(assetDurationSec) ? assetDurationSec : 0,
+  )
+}

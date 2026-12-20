@@ -50,12 +50,15 @@ import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
 import {
   buildWritingPreviewSrc,
+  buildWritingPreviewStatusUrl,
   formatAssetDateFull,
   formatBytes,
   formatDurationSec,
   formatTimecode,
   isHevcCodec,
   parseTimecode,
+  writingPreviewDisplayDuration,
+  writingPreviewLatestOffset,
   writingPreviewStatusLabel,
 } from './recorderModel'
 import {
@@ -77,6 +80,7 @@ interface AssetInspectorSheetProps {
   onOpenChange: (open: boolean) => void
   onSelectAsset: (asset: MediaAsset) => void
   onChanged: (nextAsset?: MediaAsset | null) => Promise<void>
+  onRefresh?: () => Promise<void>
 }
 
 const playbackRates: readonly PlaybackRate[] = [0.5, 1, 1.5, 2]
@@ -100,6 +104,7 @@ export function AssetInspectorSheet({
   onOpenChange,
   onSelectAsset,
   onChanged,
+  onRefresh,
 }: AssetInspectorSheetProps) {
   const { toast } = useToast()
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -134,12 +139,15 @@ export function AssetInspectorSheet({
   const [previewReady, setPreviewReady] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [previewDuration, setPreviewDuration] = useState(0)
+  const [recordedDuration, setRecordedDuration] = useState(0)
   const [previewCurrentTime, setPreviewCurrentTime] = useState(0)
   const lastSegmentRef = useRef(0)
-  const onChangedRef = useRef(onChanged)
-  onChangedRef.current = onChanged
+  const onRefreshRef = useRef(onRefresh)
+  onRefreshRef.current = onRefresh
   const assetRef = useRef(asset)
   assetRef.current = asset
+  const mediaBaseUrlRef = useRef(mediaBaseUrl)
+  mediaBaseUrlRef.current = mediaBaseUrl
 
   useEffect(() => {
     if (!asset) {
@@ -162,6 +170,7 @@ export function AssetInspectorSheet({
     setPreviewReady(false)
     setPreviewError('')
     setPreviewDuration(asset.duration_sec || 0)
+    setRecordedDuration(asset.duration_sec || 0)
     setPreviewCurrentTime(0)
     lastSegmentRef.current = asset.preview_segment_index ?? 0
 
@@ -241,14 +250,43 @@ export function AssetInspectorSheet({
     setPreviewNonce(prev => prev + 1)
   }, [])
 
+  const refreshWritingPreviewStatus = useCallback(async () => {
+    const current = assetRef.current
+    if (current?.status !== 'writing') return 0
+    try {
+      const res = await fetch(buildWritingPreviewStatusUrl(mediaBaseUrlRef.current, current.id))
+      if (!res.ok) return 0
+      const payload = (await res.json()) as { duration_sec?: number; status?: string }
+      const duration = Number(payload.duration_sec)
+      if (Number.isFinite(duration) && duration > 0) {
+        setRecordedDuration(prev => Math.max(prev, duration))
+        return duration
+      }
+    } catch {
+      return 0
+    }
+    return 0
+  }, [])
+
+  const jumpWritingPreviewToLatest = useCallback(async () => {
+    const probed = await refreshWritingPreviewStatus()
+    const duration = writingPreviewDisplayDuration(
+      Math.max(probed, recordedDuration),
+      previewDuration,
+      assetRef.current?.duration_sec || 0,
+    )
+    restartWritingPreview(writingPreviewLatestOffset(duration))
+  }, [previewDuration, recordedDuration, refreshWritingPreviewStatus, restartWritingPreview])
+
   useEffect(() => {
     if (asset?.status !== 'writing') return
+    void refreshWritingPreviewStatus()
     const timer = window.setInterval(() => {
-      const current = assetRef.current
-      if (current) void onChangedRef.current(current)
+      void refreshWritingPreviewStatus()
+      void onRefreshRef.current?.()
     }, 2000)
     return () => window.clearInterval(timer)
-  }, [asset])
+  }, [asset, refreshWritingPreviewStatus])
 
   useEffect(() => {
     if (!previewError || asset?.status !== 'writing') return
@@ -555,7 +593,7 @@ export function AssetInspectorSheet({
   const isBusyAsset = asset ? asset.status === 'writing' || asset.status === 'processing' : false
   const isWritingPreview = asset?.status === 'writing'
   const displayDuration = isWritingPreview
-    ? Math.max(previewDuration, asset?.duration_sec || 0)
+    ? writingPreviewDisplayDuration(recordedDuration, previewDuration, asset?.duration_sec || 0)
     : asset?.duration_sec || 0
   const extSuffix = asset?.file_name.includes('.')
     ? `.${asset.file_name.split('.').pop()}`
@@ -809,9 +847,7 @@ export function AssetInspectorSheet({
                               variant="ghost"
                               size="sm"
                               className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white"
-                              onClick={() =>
-                                restartWritingPreview(Math.max(0, displayDuration - 1.5))
-                              }
+                              onClick={() => void jumpWritingPreviewToLatest()}
                               data-testid="inspector-jump-latest"
                             >
                               跳到最新

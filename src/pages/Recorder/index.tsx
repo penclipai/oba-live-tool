@@ -661,6 +661,9 @@ export default function Recorder() {
           if (!open) setInspectedAssetId(null)
         }}
         onSelectAsset={next => setInspectedAssetId(next.id)}
+        onRefresh={async () => {
+          await Promise.all([refreshAssets(), refreshDirectories(), pollOnce()])
+        }}
         onChanged={async next => {
           await Promise.all([refreshAssets(), refreshDirectories(), pollOnce()])
           if (next === null) {

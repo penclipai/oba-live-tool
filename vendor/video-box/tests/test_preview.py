@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 import threading
@@ -23,6 +24,32 @@ def _start_server():
     thread.start()
     port = server.server_address[1]
     return server, f"http://127.0.0.1:{port}"
+
+
+def _write_mp3(ffmpeg: str, target: Path, duration_sec: int = 6) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={duration_sec}",
+            "-c:a",
+            "libmp3lame",
+            "-ab",
+            "320k",
+            str(target),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+    return target
 
 
 def _write_ts(ffmpeg: str, target: Path, duration_sec: int = 4) -> Path:
@@ -140,9 +167,10 @@ class PreviewPlaybackTests(unittest.TestCase):
         writer.start()
         try:
             with urlopen(f"{proxy_base}/api/recorder/preview/{asset.id}/status", timeout=5) as resp:
-                status = resp.read().decode("utf-8")
-            self.assertIn('"playable": true', status)
-            self.assertIn(asset.id, status)
+                status = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(status["playable"])
+            self.assertEqual(asset.id, status["id"])
+            self.assertGreater(float(status["duration_sec"]), 1.0)
 
             parsed = urlparse(proxy_base)
             conn = HTTPConnection(parsed.hostname, parsed.port, timeout=12)
@@ -287,6 +315,62 @@ class PreviewPlaybackTests(unittest.TestCase):
                 timeout=8,
             )
             self.assertEqual(0, probe.returncode, probe.stderr)
+        finally:
+            server_module.PREVIEW.stop_all()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+
+    def test_mp3_preview_honors_start_offset(self) -> None:
+        raw = _write_mp3(self.ffmpeg, self._data_dir / "seek.mp3", duration_sec=6)
+        store = server_module.ASSET_STORE
+        asset = store.begin_writing_asset(
+            room_id="room-mp3",
+            platform="自定义直播源",
+            anchor_name="音频主播",
+            title="音频预览",
+            file_path=raw,
+            container="mp3",
+        )
+        proxy_srv, proxy_base = _start_server()
+        try:
+            parsed = urlparse(proxy_base)
+            conn = HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+            conn.request("GET", f"/api/recorder/preview/{asset.id}?t=3")
+            resp = conn.getresponse()
+            self.assertEqual(200, resp.status)
+            self.assertEqual("audio/mpeg", resp.getheader("Content-Type"))
+            deadline = time.monotonic() + 8.0
+            data = b""
+            while time.monotonic() < deadline and len(data) < 80 * 1024:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                data += chunk
+            conn.close()
+            with urlopen(f"{proxy_base}/api/recorder/preview/{asset.id}/stop", timeout=5) as stop_resp:
+                self.assertEqual(HTTPStatus.OK, stop_resp.status)
+            self.assertGreater(len(data), 8 * 1024)
+            out = self._data_dir / "seek-preview.mp3"
+            out.write_bytes(data)
+            probe = subprocess.run(
+                [
+                    self.ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "csv=p=0",
+                    str(out),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            self.assertEqual(0, probe.returncode, probe.stderr)
+            duration = float((probe.stdout or "0").strip() or 0)
+            self.assertGreater(duration, 1.0)
+            self.assertLess(duration, 4.5, "MP3 seek should skip the requested start offset")
         finally:
             server_module.PREVIEW.stop_all()
             proxy_srv.shutdown()

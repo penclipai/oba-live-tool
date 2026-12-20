@@ -149,7 +149,7 @@ class PreviewManager:
                 raise RuntimeError("录制文件尚未写出可预览数据。")
             mime = "audio/mpeg" if container == "mp3" else "video/mp4"
             send_headers(mime)
-            if container == "mp3":
+            if container == "mp3" and start_sec <= 0.05:
                 self._stream_passthrough(asset_id, session, write_chunk, should_continue)
                 return
             self._stream_remux(asset_id, session, container, start_sec, write_chunk, should_continue)
@@ -425,6 +425,9 @@ class PreviewManager:
         command.extend(["-map", "0:v?", "-map", "0:a?", "-c", "copy"])
         if container == "ts":
             command.extend(["-bsf:a", "aac_adtstoasc"])
+        if container == "mp3":
+            command.extend(["-flush_packets", "1", "-f", "mp3", "pipe:1"])
+            return command
         command.extend(
             [
                 "-movflags",

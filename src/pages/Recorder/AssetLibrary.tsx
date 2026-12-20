@@ -11,18 +11,21 @@ import {
   FileUp,
   Film,
   FolderInput,
+  FolderMinus,
   FolderOpen,
   FolderPlus,
   ImagePlus,
   LayoutGrid,
   List,
   Loader2,
+  type LucideIcon,
   MoreHorizontal,
   Pencil,
   Play,
   RefreshCw,
   Search,
   SearchCheck,
+  SearchX,
   SlidersHorizontal,
   Star,
   Tag,
@@ -31,7 +34,15 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type ComponentProps,
+  type DragEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import type {
   AssetDateRange,
   AssetDirectoryInfo,
@@ -55,7 +66,6 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
   ContextMenu,
@@ -105,6 +115,13 @@ import {
   toggleAssetColumnSort,
   updateAssetSelection,
 } from './recorderModel'
+import {
+  ConfirmIcon,
+  destructiveActionClass,
+  EmptyState,
+  fieldLabelClass,
+  panelClass,
+} from './recorderUi'
 
 interface AssetLibraryProps {
   assets: MediaAsset[]
@@ -134,6 +151,66 @@ type PromptModalState =
   | null
 
 const ASSET_AUDIO_CONTAINERS = ['mp3', 'm4a']
+
+const toolbarButtonClass =
+  'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40'
+
+const viewToggleClass =
+  'inline-flex h-7 w-8 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+
+const selectionActionClass =
+  'inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 disabled:pointer-events-none disabled:opacity-40'
+
+const selectionLabelClass = 'hidden @[520px]/results:inline'
+
+function ToolbarAction({
+  label,
+  tooltip,
+  icon: Icon,
+  iconClassName,
+  ...props
+}: ComponentProps<'button'> & {
+  label: string
+  tooltip?: string
+  icon: LucideIcon
+  iconClassName?: string
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button type="button" aria-label={label} className={toolbarButtonClass} {...props}>
+          <Icon className={cn('h-3.5 w-3.5', iconClassName)} />
+          <span className="hidden @[840px]/results:inline">{label}</span>
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>{tooltip ?? label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+function FilterChip({
+  label,
+  clearLabel,
+  onClear,
+}: {
+  label: string
+  clearLabel: string
+  onClear: () => void
+}) {
+  return (
+    <span className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded-md bg-secondary pr-1 pl-2 text-xs text-secondary-foreground">
+      <span className="truncate">{label}</span>
+      <button
+        type="button"
+        aria-label={clearLabel}
+        onClick={onClear}
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <X className="h-3 w-3" />
+      </button>
+    </span>
+  )
+}
 
 interface AssetActionEntry {
   key: string
@@ -585,6 +662,14 @@ export function AssetLibrary({
     (filter.tag ? 1 : 0) +
     (filter.starred ? 1 : 0) +
     (filter.date_range ? 1 : 0)
+
+  const hasFilterChips = Boolean(
+    filter.platform ||
+      filter.container ||
+      filter.tag ||
+      (filter.starred && filter.directory_id) ||
+      filter.date_range,
+  )
 
   const toggleSelect = (id: string, checked: boolean, shiftKey = shiftSelectRef.current) => {
     shiftSelectRef.current = false
@@ -1193,9 +1278,6 @@ export function AssetLibrary({
         directories={directories}
         libraryTotalCount={totalAssetCount}
         filter={filter}
-        totalCount={assets.length}
-        totalBytes={facets.totalBytes}
-        totalDurationSec={facets.totalDurationSec}
         scanning={scanning}
         draggingCount={draggingAssetIds.length}
         onSelectFilter={onFilterChange}
@@ -1212,567 +1294,593 @@ export function AssetLibrary({
       />
 
       <div
-        className="-m-1 min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-1"
-        data-testid="asset-results-pane"
+        className={cn(
+          panelClass,
+          '@container/results relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden',
+        )}
+        data-testid="asset-results-panel"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <nav
-            aria-label="素材位置"
-            className="flex min-h-8 min-w-0 flex-wrap items-center gap-1 text-xs"
-            data-testid="asset-breadcrumbs"
-          >
-            {breadcrumbs.map((crumb, idx) => {
-              const isLast = idx === breadcrumbs.length - 1
-              return (
-                <div
-                  key={`${crumb.directoryId ?? 'all'}:${crumb.folderPath ?? crumb.label}`}
-                  className="flex items-center gap-1"
+        <TooltipProvider delayDuration={300}>
+          <div className="shrink-0 space-y-2 px-2 pt-2.5 pb-2">
+            <div className="flex min-h-8 items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <nav
+                  aria-label="素材位置"
+                  className="flex min-w-0 items-center text-sm"
+                  data-testid="asset-breadcrumbs"
                 >
-                  {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}
+                  {breadcrumbs.map((crumb, idx) => {
+                    const isLast = idx === breadcrumbs.length - 1
+                    return (
+                      <div
+                        key={`${crumb.directoryId ?? 'all'}:${crumb.folderPath ?? crumb.label}`}
+                        className={cn('flex items-center', isLast ? 'min-w-0' : 'shrink-0')}
+                      >
+                        {idx > 0 && (
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
+                        )}
+                        <button
+                          type="button"
+                          aria-current={isLast ? 'page' : undefined}
+                          onClick={() =>
+                            onFilterChange({
+                              ...filter,
+                              directory_id: crumb.directoryId,
+                              folder_path: crumb.folderPath,
+                              source: undefined,
+                              missing: undefined,
+                            })
+                          }
+                          className={cn(
+                            'h-7 truncate rounded-md px-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                            isLast
+                              ? 'font-semibold text-foreground'
+                              : 'hidden max-w-[140px] text-muted-foreground hover:bg-accent hover:text-foreground @[520px]/results:block',
+                          )}
+                        >
+                          {crumb.label}
+                        </button>
+                      </div>
+                    )
+                  })}
+                </nav>
+                {filter.starred && !filter.directory_id && (
+                  <Badge variant="secondary" className="h-5 shrink-0 px-1.5 text-xs font-medium">
+                    已标星
+                  </Badge>
+                )}
+                {filter.source === 'derived' && (
+                  <Badge variant="secondary" className="h-5 shrink-0 px-1.5 text-xs font-medium">
+                    剪辑与合并
+                  </Badge>
+                )}
+                {filter.missing && (
+                  <Badge className="h-5 shrink-0 border-transparent bg-red-500/10 px-1.5 text-xs font-medium text-red-700 shadow-none hover:bg-red-500/10 dark:text-red-300">
+                    文件丢失记录
+                  </Badge>
+                )}
+                <span
+                  className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums"
+                  data-testid="asset-result-summary"
+                >
+                  {assets.length} 项
+                  <span className="hidden @[600px]/results:inline">
+                    {` · ${formatBytes(facets.totalBytes)} · ${formatDurationSec(facets.totalDurationSec)}`}
+                  </span>
+                </span>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-0.5">
+                {canCreateFolderHere && (
+                  <ToolbarAction
+                    label="新建文件夹"
+                    icon={FolderPlus}
+                    onClick={() =>
+                      setPromptModal({ kind: 'create_subfolder', parentPath: currentFolderPath })
+                    }
+                    data-testid="asset-new-folder-btn"
+                  />
+                )}
+                <ToolbarAction
+                  label="刷新"
+                  tooltip={
+                    filter.directory_id
+                      ? '扫描当前目录并清理失效索引'
+                      : '扫描全部目录并清理失效索引'
+                  }
+                  icon={RefreshCw}
+                  iconClassName={scanning ? 'animate-spin' : undefined}
+                  disabled={scanning}
+                  onClick={() => void handleScan()}
+                  data-testid="asset-refresh-btn"
+                />
+                <ToolbarAction
+                  label="打开目录"
+                  tooltip="在系统文件管理器中打开当前目录"
+                  icon={FolderOpen}
+                  onClick={() =>
+                    currentFolderPath
+                      ? void handleOpenLocalDir(currentFolderPath)
+                      : void window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.openSaveDir)
+                  }
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="ml-1.5 h-8 gap-1.5 px-2.5 text-xs shadow-none"
+                  disabled={batchBusy}
+                  onClick={() => void handleImportFiles()}
+                  data-testid="asset-import-btn"
+                >
+                  <FileUp className="h-3.5 w-3.5" />
+                  导入视频
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                <div className="relative min-w-[120px] flex-1 @[640px]/results:max-w-[260px]">
+                  <Search
+                    className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <Input
+                    ref={searchInputRef}
+                    value={searchInput}
+                    onChange={e => setSearchInput(e.target.value)}
+                    placeholder="搜索素材"
+                    className="h-8 bg-background pr-8 pl-8 text-xs shadow-none"
+                    data-testid="asset-search-input"
+                  />
+                  {searchInput ? (
+                    <button
+                      type="button"
+                      aria-label="清空搜索"
+                      onClick={() => setSearchInput('')}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  ) : (
+                    <kbd className="pointer-events-none absolute top-1/2 right-2 inline-flex -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
+                      /
+                    </kbd>
+                  )}
+                </div>
+
+                <Popover open={filterPopoverOpen} onOpenChange={setFilterPopoverOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      className={cn(
+                        toolbarButtonClass,
+                        activeFilterCount > 0 && 'bg-accent text-foreground',
+                      )}
+                      data-testid="asset-filter-popover-btn"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      筛选
+                      {activeFilterCount > 0 && (
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 font-mono text-xs leading-none text-primary-foreground tabular-nums">
+                          {activeFilterCount}
+                        </span>
+                      )}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-72 space-y-3 p-3.5">
+                    <div className="space-y-1.5">
+                      <Label className={fieldLabelClass}>直播平台</Label>
+                      <Select
+                        value={filter.platform || '__all__'}
+                        onValueChange={val =>
+                          onFilterChange({ ...filter, platform: val === '__all__' ? '' : val })
+                        }
+                      >
+                        <SelectTrigger className="h-8 w-full text-xs">
+                          <SelectValue>{filter.platform || '全部平台'}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__all__">全部平台</SelectItem>
+                          {platformChoices.map(name => (
+                            <SelectItem key={name} value={name}>
+                              {name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label className={fieldLabelClass}>封装格式</Label>
+                      <Select
+                        value={filter.container || '__all__'}
+                        onValueChange={val =>
+                          onFilterChange({ ...filter, container: val === '__all__' ? '' : val })
+                        }
+                      >
+                        <SelectTrigger className="h-8 w-full text-xs">
+                          <SelectValue>
+                            {filter.container ? filter.container.toUpperCase() : '全部格式'}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__all__">全部格式</SelectItem>
+                          {['mp4', 'ts', 'flv', 'mkv', 'mov', 'webm', 'mp3', 'm4a'].map(fmt => (
+                            <SelectItem key={fmt} value={fmt}>
+                              {fmt.toUpperCase()}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {tagChoices.length > 0 && (
+                      <div className="space-y-1.5">
+                        <Label className={fieldLabelClass}>标签</Label>
+                        <Select
+                          value={filter.tag || '__all__'}
+                          onValueChange={val =>
+                            onFilterChange({ ...filter, tag: val === '__all__' ? '' : val })
+                          }
+                        >
+                          <SelectTrigger className="h-8 w-full text-xs">
+                            <SelectValue>{filter.tag || '全部标签'}</SelectValue>
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="__all__">全部标签</SelectItem>
+                            {tagChoices.map(tag => (
+                              <SelectItem key={tag} value={tag}>
+                                {tag}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <Label className={fieldLabelClass}>创建时间</Label>
+                      <Select
+                        value={filter.date_range || '__all__'}
+                        onValueChange={val =>
+                          onFilterChange({
+                            ...filter,
+                            date_range: val === '__all__' ? undefined : (val as AssetDateRange),
+                          })
+                        }
+                      >
+                        <SelectTrigger
+                          className="h-8 w-full text-xs"
+                          data-testid="asset-date-range-select"
+                        >
+                          <SelectValue>
+                            {ASSET_DATE_RANGE_OPTIONS.find(
+                              opt => opt.value === (filter.date_range || ''),
+                            )?.label ?? '全部时间'}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {ASSET_DATE_RANGE_OPTIONS.map(opt => (
+                            <SelectItem key={opt.value || '__all__'} value={opt.value || '__all__'}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="flex items-center justify-between border-t pt-3">
+                      <Label htmlFor="filter-starred-switch" className="text-xs font-normal">
+                        仅显示已标星
+                      </Label>
+                      <Switch
+                        id="filter-starred-switch"
+                        checked={Boolean(filter.starred)}
+                        onCheckedChange={checked =>
+                          onFilterChange({ ...filter, starred: checked ? true : undefined })
+                        }
+                      />
+                    </div>
+
+                    {activeFilterCount > 0 && (
+                      <div className="flex justify-end border-t pt-2.5">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          onClick={() =>
+                            onFilterChange({
+                              ...filter,
+                              platform: '',
+                              container: '',
+                              tag: '',
+                              starred: undefined,
+                              date_range: undefined,
+                            })
+                          }
+                        >
+                          重置条件
+                        </Button>
+                      </div>
+                    )}
+                  </PopoverContent>
+                </Popover>
+              </div>
+
+              <div className="flex items-center gap-1">
+                {viewMode === 'grid' && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <div
+                        className="hidden h-8 items-center gap-0.5 px-1 @[560px]/results:flex"
+                        data-testid="asset-grid-size-control"
+                      >
+                        <button
+                          type="button"
+                          aria-label="缩小网格封面"
+                          disabled={assetGridSize <= ASSET_GRID_SIZE_MIN}
+                          onClick={() =>
+                            setAssetGridSize(
+                              clampAssetGridSize(assetGridSize - ASSET_GRID_SIZE_STEP),
+                            )
+                          }
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <ZoomOut className="h-3.5 w-3.5" />
+                        </button>
+                        <input
+                          type="range"
+                          min={ASSET_GRID_SIZE_MIN}
+                          max={ASSET_GRID_SIZE_MAX}
+                          step={4}
+                          value={assetGridSize}
+                          aria-label="调整网格封面大小"
+                          data-testid="asset-grid-size-slider"
+                          onChange={e => setAssetGridSize(Number(e.target.value))}
+                          className="h-1 w-14 cursor-pointer accent-primary"
+                        />
+                        <button
+                          type="button"
+                          aria-label="放大网格封面"
+                          disabled={assetGridSize >= ASSET_GRID_SIZE_MAX}
+                          onClick={() =>
+                            setAssetGridSize(
+                              clampAssetGridSize(assetGridSize + ASSET_GRID_SIZE_STEP),
+                            )
+                          }
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <ZoomIn className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      封面尺寸：{formatAssetGridSizeLabel(assetGridSize)} (宽 {assetGridSize}px 起 ·
+                      Ctrl +/-/0)
+                    </TooltipContent>
+                  </Tooltip>
+                )}
+
+                <Select
+                  value={filter.sort || 'created_desc'}
+                  onValueChange={val => onFilterChange({ ...filter, sort: val as AssetSortKey })}
+                >
+                  <SelectTrigger
+                    aria-label="排序方式"
+                    className="h-8 w-auto gap-1 border-transparent bg-transparent px-2 text-xs font-medium text-muted-foreground shadow-none transition-colors hover:bg-accent hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground"
+                    data-testid="asset-sort-select"
+                  >
+                    <SelectValue>
+                      {ASSET_SORT_OPTIONS.find(opt => opt.value === (filter.sort || 'created_desc'))
+                        ?.label ?? '最新创建'}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {ASSET_SORT_OPTIONS.map(opt => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                {assets.length > 0 && (
                   <button
                     type="button"
-                    onClick={() =>
-                      onFilterChange({
-                        ...filter,
-                        directory_id: crumb.directoryId,
-                        folder_path: crumb.folderPath,
-                        source: undefined,
-                        missing: undefined,
-                      })
-                    }
                     className={cn(
-                      'inline-flex h-7 max-w-[180px] items-center gap-1.5 truncate rounded-md px-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                      isLast
-                        ? 'bg-secondary font-medium text-foreground'
-                        : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                      toolbarButtonClass,
+                      allVisibleSelected && 'bg-accent text-foreground',
                     )}
+                    aria-pressed={allVisibleSelected}
+                    aria-label={allVisibleSelected ? '取消全选' : '全选'}
+                    onClick={toggleSelectAll}
+                    data-testid="asset-select-all-btn"
                   >
-                    {crumb.label}
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    <span className="hidden @[440px]/results:inline">
+                      {allVisibleSelected ? '取消全选' : '全选'}
+                    </span>
                   </button>
-                </div>
-              )
-            })}
-            {filter.starred && !filter.directory_id && (
-              <Badge variant="secondary" className="h-5 px-1.5 text-xs">
-                已标星
-              </Badge>
-            )}
-            {filter.source === 'derived' && (
-              <Badge variant="secondary" className="h-5 px-1.5 text-xs">
-                剪辑与合并
-              </Badge>
-            )}
-            {filter.missing && (
-              <Badge variant="destructive" className="h-5 px-1.5 text-xs">
-                文件丢失记录
-              </Badge>
-            )}
-          </nav>
+                )}
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {canCreateFolderHere && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 px-2.5 text-xs"
-                onClick={() =>
-                  setPromptModal({ kind: 'create_subfolder', parentPath: currentFolderPath })
-                }
-                data-testid="asset-new-folder-btn"
-              >
-                <FolderPlus className="mr-1.5 h-3.5 w-3.5" />
-                新建文件夹
-              </Button>
-            )}
-
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-8 px-2.5 text-xs"
-              disabled={batchBusy}
-              onClick={() => void handleImportFiles()}
-              data-testid="asset-import-btn"
-            >
-              <FileUp className="mr-1.5 h-3.5 w-3.5" />
-              导入视频
-            </Button>
-
-            <TooltipProvider delayDuration={300}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-8 px-2.5 text-xs"
-                    disabled={scanning}
-                    onClick={() => void handleScan()}
-                    data-testid="asset-refresh-btn"
-                  >
-                    <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', scanning && 'animate-spin')} />
-                    刷新
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>
-                  {filter.directory_id
-                    ? '扫描当前目录并清理失效索引'
-                    : '扫描全部目录并清理失效索引'}
-                </TooltipContent>
-              </Tooltip>
-
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 px-2.5 text-xs"
-                onClick={() =>
-                  currentFolderPath
-                    ? void handleOpenLocalDir(currentFolderPath)
-                    : void window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.openSaveDir)
-                }
-              >
-                <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
-                打开目录
-              </Button>
-
-              <fieldset
-                className="inline-flex h-8 items-center rounded-md border bg-muted/40 p-0.5"
-                aria-label="切换素材视图"
-              >
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className={cn(
-                        'h-7 w-7 rounded-sm transition-colors',
-                        viewMode === 'grid'
-                          ? 'bg-background text-foreground shadow-xs hover:bg-background'
-                          : 'text-muted-foreground hover:text-foreground',
-                      )}
-                      aria-label="网格视图"
-                      aria-pressed={viewMode === 'grid'}
-                      onClick={() => setViewMode('grid')}
-                    >
-                      <LayoutGrid className="h-3.5 w-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>网格视图</TooltipContent>
-                </Tooltip>
-
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className={cn(
-                        'h-7 w-7 rounded-sm transition-colors',
-                        viewMode === 'table'
-                          ? 'bg-background text-foreground shadow-xs hover:bg-background'
-                          : 'text-muted-foreground hover:text-foreground',
-                      )}
-                      aria-label="列表视图"
-                      aria-pressed={viewMode === 'table'}
-                      onClick={() => setViewMode('table')}
-                    >
-                      <List className="h-3.5 w-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>列表视图</TooltipContent>
-                </Tooltip>
-              </fieldset>
-            </TooltipProvider>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            <div className="relative min-w-[96px] flex-1 xl:max-w-[240px]">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground xl:left-2.5"
-                aria-hidden="true"
-              />
-              <Input
-                ref={searchInputRef}
-                value={searchInput}
-                onChange={e => setSearchInput(e.target.value)}
-                placeholder="搜索素材"
-                className="h-8 pr-2.5 pl-7 text-xs xl:pr-8 xl:pl-8"
-                data-testid="asset-search-input"
-              />
-              {searchInput ? (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => setSearchInput('')}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                <fieldset
+                  className="ml-1 inline-flex h-8 items-center rounded-lg bg-muted p-0.5"
+                  aria-label="切换素材视图"
                 >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              ) : (
-                <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground xl:inline-flex">
-                  /
-                </kbd>
-              )}
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        className={cn(
+                          viewToggleClass,
+                          viewMode === 'grid'
+                            ? 'bg-background text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                        aria-label="网格视图"
+                        aria-pressed={viewMode === 'grid'}
+                        onClick={() => setViewMode('grid')}
+                      >
+                        <LayoutGrid className="h-3.5 w-3.5" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>网格视图</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        className={cn(
+                          viewToggleClass,
+                          viewMode === 'table'
+                            ? 'bg-background text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                        aria-label="列表视图"
+                        aria-pressed={viewMode === 'table'}
+                        onClick={() => setViewMode('table')}
+                      >
+                        <List className="h-3.5 w-3.5" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>列表视图</TooltipContent>
+                  </Tooltip>
+                </fieldset>
+              </div>
             </div>
 
-            <Popover open={filterPopoverOpen} onOpenChange={setFilterPopoverOpen}>
-              <PopoverTrigger asChild>
-                <Button
-                  variant={activeFilterCount > 0 ? 'secondary' : 'outline'}
-                  size="sm"
-                  className="h-8 gap-1.5 px-2.5 text-xs"
-                  data-testid="asset-filter-popover-btn"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  筛选
-                  {activeFilterCount > 0 && (
-                    <Badge
-                      variant="default"
-                      className="h-5 min-w-5 justify-center rounded-full px-1.5 font-mono text-xs"
-                    >
-                      {activeFilterCount}
-                    </Badge>
-                  )}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="start" className="w-72 space-y-3 p-3.5">
-                <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">直播平台</Label>
-                  <Select
-                    value={filter.platform || '__all__'}
-                    onValueChange={val =>
-                      onFilterChange({ ...filter, platform: val === '__all__' ? '' : val })
-                    }
-                  >
-                    <SelectTrigger className="h-8 w-full text-xs">
-                      <SelectValue>{filter.platform || '全部平台'}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__all__">全部平台</SelectItem>
-                      {platformChoices.map(name => (
-                        <SelectItem key={name} value={name}>
-                          {name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">封装格式</Label>
-                  <Select
-                    value={filter.container || '__all__'}
-                    onValueChange={val =>
-                      onFilterChange({ ...filter, container: val === '__all__' ? '' : val })
-                    }
-                  >
-                    <SelectTrigger className="h-8 w-full text-xs">
-                      <SelectValue>
-                        {filter.container ? filter.container.toUpperCase() : '全部格式'}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__all__">全部格式</SelectItem>
-                      {['mp4', 'ts', 'flv', 'mkv', 'mov', 'webm', 'mp3', 'm4a'].map(fmt => (
-                        <SelectItem key={fmt} value={fmt}>
-                          {fmt.toUpperCase()}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                {tagChoices.length > 0 && (
-                  <div className="space-y-1.5">
-                    <Label className="text-xs text-muted-foreground">标签</Label>
-                    <Select
-                      value={filter.tag || '__all__'}
-                      onValueChange={val =>
-                        onFilterChange({ ...filter, tag: val === '__all__' ? '' : val })
-                      }
-                    >
-                      <SelectTrigger className="h-8 w-full text-xs">
-                        <SelectValue>{filter.tag || '全部标签'}</SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__all__">全部标签</SelectItem>
-                        {tagChoices.map(tag => (
-                          <SelectItem key={tag} value={tag}>
-                            {tag}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">创建时间</Label>
-                  <Select
-                    value={filter.date_range || '__all__'}
-                    onValueChange={val =>
-                      onFilterChange({
-                        ...filter,
-                        date_range: val === '__all__' ? undefined : (val as AssetDateRange),
-                      })
-                    }
-                  >
-                    <SelectTrigger
-                      className="h-8 w-full text-xs"
-                      data-testid="asset-date-range-select"
-                    >
-                      <SelectValue>
-                        {ASSET_DATE_RANGE_OPTIONS.find(
-                          opt => opt.value === (filter.date_range || ''),
-                        )?.label ?? '全部时间'}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {ASSET_DATE_RANGE_OPTIONS.map(opt => (
-                        <SelectItem key={opt.value || '__all__'} value={opt.value || '__all__'}>
-                          {opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="flex items-center justify-between pt-1">
-                  <Label htmlFor="filter-starred-switch" className="text-xs">
-                    仅显示已标星
-                  </Label>
-                  <Switch
-                    id="filter-starred-switch"
-                    checked={Boolean(filter.starred)}
-                    onCheckedChange={checked =>
-                      onFilterChange({ ...filter, starred: checked ? true : undefined })
-                    }
+            {hasFilterChips && (
+              <div className="flex flex-wrap items-center gap-1.5" data-testid="asset-filter-chips">
+                {filter.platform && (
+                  <FilterChip
+                    label={`平台: ${filter.platform}`}
+                    clearLabel="清除平台筛选"
+                    onClear={() => onFilterChange({ ...filter, platform: '' })}
                   />
-                </div>
-
-                {activeFilterCount > 0 && (
-                  <div className="flex justify-end border-t pt-2.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 px-2 text-xs"
-                      onClick={() =>
-                        onFilterChange({
-                          ...filter,
-                          platform: '',
-                          container: '',
-                          tag: '',
-                          starred: undefined,
-                          date_range: undefined,
-                        })
-                      }
-                    >
-                      重置条件
-                    </Button>
-                  </div>
                 )}
-              </PopoverContent>
-            </Popover>
-
-            {filter.platform && (
-              <Badge variant="secondary" className="h-7 gap-1 px-2 text-xs font-normal">
-                平台: {filter.platform}
+                {filter.container && (
+                  <FilterChip
+                    label={`格式: ${filter.container.toUpperCase()}`}
+                    clearLabel="清除格式筛选"
+                    onClear={() => onFilterChange({ ...filter, container: '' })}
+                  />
+                )}
+                {filter.tag && (
+                  <FilterChip
+                    label={`标签: ${filter.tag}`}
+                    clearLabel="清除标签筛选"
+                    onClear={() => onFilterChange({ ...filter, tag: '' })}
+                  />
+                )}
+                {filter.starred && filter.directory_id && (
+                  <FilterChip
+                    label="已标星"
+                    clearLabel="清除标星筛选"
+                    onClear={() => onFilterChange({ ...filter, starred: undefined })}
+                  />
+                )}
+                {filter.date_range && (
+                  <FilterChip
+                    label={`时间: ${ASSET_DATE_RANGE_OPTIONS.find(opt => opt.value === filter.date_range)?.label}`}
+                    clearLabel="清除时间筛选"
+                    onClear={() => onFilterChange({ ...filter, date_range: undefined })}
+                  />
+                )}
                 <button
                   type="button"
-                  aria-label="清除平台筛选"
-                  onClick={() => onFilterChange({ ...filter, platform: '' })}
-                  className="rounded-xs hover:text-foreground"
+                  className="h-7 rounded-md px-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() =>
+                    onFilterChange({
+                      ...filter,
+                      platform: '',
+                      container: '',
+                      tag: '',
+                      starred: undefined,
+                      date_range: undefined,
+                    })
+                  }
                 >
-                  <X className="h-3 w-3" />
+                  清除筛选
                 </button>
-              </Badge>
-            )}
-            {filter.container && (
-              <Badge variant="secondary" className="h-7 gap-1 px-2 text-xs font-normal">
-                格式: {filter.container.toUpperCase()}
-                <button
-                  type="button"
-                  aria-label="清除格式筛选"
-                  onClick={() => onFilterChange({ ...filter, container: '' })}
-                  className="rounded-xs hover:text-foreground"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </Badge>
-            )}
-            {filter.tag && (
-              <Badge variant="secondary" className="h-7 gap-1 px-2 text-xs font-normal">
-                标签: {filter.tag}
-                <button
-                  type="button"
-                  aria-label="清除标签筛选"
-                  onClick={() => onFilterChange({ ...filter, tag: '' })}
-                  className="rounded-xs hover:text-foreground"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </Badge>
-            )}
-            {filter.starred && filter.directory_id && (
-              <Badge variant="secondary" className="h-7 gap-1 px-2 text-xs font-normal">
-                已标星
-                <button
-                  type="button"
-                  aria-label="清除标星筛选"
-                  onClick={() => onFilterChange({ ...filter, starred: undefined })}
-                  className="rounded-xs hover:text-foreground"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </Badge>
-            )}
-            {filter.date_range && (
-              <Badge variant="secondary" className="h-7 gap-1 px-2 text-xs font-normal">
-                时间: {ASSET_DATE_RANGE_OPTIONS.find(opt => opt.value === filter.date_range)?.label}
-                <button
-                  type="button"
-                  aria-label="清除时间筛选"
-                  onClick={() => onFilterChange({ ...filter, date_range: undefined })}
-                  className="rounded-xs hover:text-foreground"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </Badge>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {viewMode === 'grid' && (
-              <TooltipProvider delayDuration={300}>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <div
-                      className="hidden h-8 items-center gap-0.5 rounded-md border bg-background px-1 sm:flex"
-                      data-testid="asset-grid-size-control"
-                    >
-                      <button
-                        type="button"
-                        aria-label="缩小网格封面"
-                        disabled={assetGridSize <= ASSET_GRID_SIZE_MIN}
-                        onClick={() =>
-                          setAssetGridSize(clampAssetGridSize(assetGridSize - ASSET_GRID_SIZE_STEP))
-                        }
-                        className="inline-flex h-6 w-5 items-center justify-center rounded-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
-                      >
-                        <ZoomOut className="h-3.5 w-3.5" />
-                      </button>
-                      <input
-                        type="range"
-                        min={ASSET_GRID_SIZE_MIN}
-                        max={ASSET_GRID_SIZE_MAX}
-                        step={4}
-                        value={assetGridSize}
-                        aria-label="调整网格封面大小"
-                        data-testid="asset-grid-size-slider"
-                        onChange={e => setAssetGridSize(Number(e.target.value))}
-                        className="h-1.5 w-10 cursor-pointer accent-primary xl:w-12"
-                      />
-                      <button
-                        type="button"
-                        aria-label="放大网格封面"
-                        disabled={assetGridSize >= ASSET_GRID_SIZE_MAX}
-                        onClick={() =>
-                          setAssetGridSize(clampAssetGridSize(assetGridSize + ASSET_GRID_SIZE_STEP))
-                        }
-                        className="inline-flex h-6 w-5 items-center justify-center rounded-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
-                      >
-                        <ZoomIn className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    封面尺寸：{formatAssetGridSizeLabel(assetGridSize)} (宽 {assetGridSize}px 起 ·
-                    Ctrl +/-/0)
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
+              </div>
             )}
 
-            <Select
-              value={filter.sort || 'created_desc'}
-              onValueChange={val => onFilterChange({ ...filter, sort: val as AssetSortKey })}
-            >
-              <SelectTrigger className="h-8 w-[96px] text-xs" data-testid="asset-sort-select">
-                <SelectValue>
-                  {ASSET_SORT_OPTIONS.find(opt => opt.value === (filter.sort || 'created_desc'))
-                    ?.label ?? '最新创建'}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {ASSET_SORT_OPTIONS.map(opt => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-
-            {assets.length > 0 && (
-              <Button
-                variant={allVisibleSelected ? 'secondary' : 'outline'}
-                size="sm"
-                className="h-8 px-2.5 text-xs"
-                onClick={toggleSelectAll}
-                data-testid="asset-select-all-btn"
+            {pendingDeleteCommit && (
+              <div
+                data-testid="pending-delete-commit-banner"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
               >
-                <CheckSquare className="mr-1 h-3.5 w-3.5" />
-                {allVisibleSelected ? '取消全选' : '全选'}
-              </Button>
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>
+                    素材「{pendingDeleteCommit.title}
+                    」已移至系统回收站，但索引尚未提交，可点击右侧重试或重启后自动对账。
+                  </span>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid="retry-delete-commit-btn"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={retryingDeleteCommit}
+                  onClick={() => void handleRetryPendingDeleteCommit()}
+                >
+                  {retryingDeleteCommit ? '正在提交...' : '重试提交索引'}
+                </Button>
+              </div>
             )}
           </div>
-        </div>
+        </TooltipProvider>
 
         {selectedIds.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3.5 py-2">
-            <div className="flex items-center gap-2 text-xs">
-              <span className="font-medium">已选 {selectedIds.length} 项</span>
-              <span className="font-mono text-muted-foreground tabular-nums">
-                {formatBytes(selectedBytes)}
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-                onClick={() => setSelectedIds([])}
-              >
-                清空选择 (Esc)
-              </Button>
-            </div>
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-2">
+            <div
+              role="toolbar"
+              aria-label="批量操作"
+              data-testid="asset-selection-bar"
+              className="fade-in slide-in-from-bottom-2 pointer-events-auto flex max-w-full animate-in items-center gap-0.5 rounded-xl border border-white/10 bg-zinc-900 p-1 text-zinc-100 shadow-black/25 shadow-xl duration-150 motion-reduce:animate-none"
+            >
+              <div className="flex items-center gap-2 px-2.5 text-xs">
+                <span className="whitespace-nowrap font-medium">已选 {selectedIds.length} 项</span>
+                <span className="hidden font-mono text-zinc-400 tabular-nums @[560px]/results:inline">
+                  {formatBytes(selectedBytes)}
+                </span>
+              </div>
+              <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden="true" />
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 px-2.5 text-xs"
+              <button
+                type="button"
+                className={selectionActionClass}
                 disabled={batchBusy}
+                aria-label={allSelectedStarred ? '取消标星' : '标星'}
                 onClick={() => void handleBatchToggleStar()}
               >
-                <Star className={cn('mr-1 h-3.5 w-3.5', allSelectedStarred && 'fill-current')} />
-                {allSelectedStarred ? '取消标星' : '标星'}
-              </Button>
+                <Star className={cn('h-3.5 w-3.5', allSelectedStarred && 'fill-current')} />
+                <span className={selectionLabelClass}>
+                  {allSelectedStarred ? '取消标星' : '标星'}
+                </span>
+              </button>
 
               <Popover open={tagPopoverOpen} onOpenChange={setTagPopoverOpen}>
                 <PopoverTrigger asChild>
-                  <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs">
-                    <Tag className="mr-1 h-3.5 w-3.5" />
-                    标签
-                  </Button>
+                  <button type="button" className={selectionActionClass} aria-label="标签">
+                    <Tag className="h-3.5 w-3.5" />
+                    <span className={selectionLabelClass}>标签</span>
+                  </button>
                 </PopoverTrigger>
-                <PopoverContent align="end" className="w-64 space-y-2.5 p-3">
+                <PopoverContent side="top" align="center" className="w-64 space-y-2.5 p-3">
                   {facets.tags.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-xs text-muted-foreground">快速添加已有标签</div>
+                    <div className="space-y-1.5">
+                      <div className={fieldLabelClass}>快速添加已有标签</div>
                       <div className="flex flex-wrap gap-1">
                         {facets.tags.slice(0, 10).map(tag => (
                           <button
                             key={tag}
                             type="button"
                             onClick={() => void handleBatchAddTag([tag])}
-                            className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs hover:bg-muted"
+                            className="rounded-md border bg-muted/50 px-1.5 py-0.5 text-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             + {tag}
                           </button>
@@ -1780,116 +1888,117 @@ export function AssetLibrary({
                       </div>
                     </div>
                   )}
-                  <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5">
                     <Input
                       value={batchTagInput}
                       onChange={e => setBatchTagInput(e.target.value)}
                       placeholder="输入新标签，逗号分隔"
                       className="h-8 text-xs"
                     />
-                    <div className="flex justify-end">
-                      <Button
-                        size="sm"
-                        className="h-7 px-2.5 text-xs"
-                        disabled={batchBusy || !batchTagInput.trim()}
-                        onClick={() => void handleBatchAddTag()}
-                      >
-                        应用
-                      </Button>
-                    </div>
+                    <Button
+                      size="sm"
+                      className="h-8 shrink-0 px-2.5 text-xs"
+                      disabled={batchBusy || !batchTagInput.trim()}
+                      onClick={() => void handleBatchAddTag()}
+                    >
+                      应用
+                    </Button>
                   </div>
                 </PopoverContent>
               </Popover>
 
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 px-2.5 text-xs"
+              <button
+                type="button"
+                className={selectionActionClass}
                 disabled={batchBusy}
+                aria-label="移动到..."
                 onClick={() => setMoveTargetIds(selectedIds)}
               >
-                <FolderInput className="mr-1 h-3.5 w-3.5" />
-                移动到...
-              </Button>
+                <FolderInput className="h-3.5 w-3.5" />
+                <span className={selectionLabelClass}>移动到...</span>
+              </button>
 
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 px-2.5 text-xs"
+              <button
+                type="button"
+                className={selectionActionClass}
                 disabled={batchBusy || selectedIds.length < 2}
+                aria-label="合并分段"
                 onClick={() => void handleBatchConcat()}
               >
                 {batchBusy ? (
-                  <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <Combine className="mr-1 h-3.5 w-3.5" />
+                  <Combine className="h-3.5 w-3.5" />
                 )}
-                合并分段
-              </Button>
+                <span className={selectionLabelClass}>合并分段</span>
+              </button>
 
-              <span className="mx-0.5 h-4 w-px bg-border" aria-hidden="true" />
+              <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden="true" />
 
-              <Button
-                variant="destructive"
-                size="sm"
-                className="h-7 px-2.5 text-xs"
+              <button
+                type="button"
+                className={cn(
+                  selectionActionClass,
+                  'text-red-300 hover:bg-red-500/20 hover:text-red-200',
+                )}
                 disabled={batchBusy}
+                aria-label="删除"
                 onClick={() => setBatchDeleteOpen(true)}
               >
-                <Trash2 className="mr-1 h-3.5 w-3.5" />
-                删除
-              </Button>
+                <Trash2 className="h-3.5 w-3.5" />
+                <span className={selectionLabelClass}>删除</span>
+              </button>
+
+              <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden="true" />
+
+              <button
+                type="button"
+                className={cn(selectionActionClass, 'w-8 px-0 text-zinc-400')}
+                aria-label="清空选择 (Esc)"
+                title="清空选择 (Esc)"
+                onClick={() => setSelectedIds([])}
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
           </div>
         )}
 
-        {pendingDeleteCommit && (
-          <div
-            data-testid="pending-delete-commit-banner"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
-          >
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>
-                素材「{pendingDeleteCommit.title}
-                」已移至系统回收站，但索引尚未提交，可点击右侧重试或重启后自动对账。
-              </span>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              data-testid="retry-delete-commit-btn"
-              className="h-7 px-2.5 text-xs"
-              disabled={retryingDeleteCommit}
-              onClick={() => void handleRetryPendingDeleteCommit()}
+        <div
+          className={cn(
+            'min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-quiet px-2 pt-1.5',
+            selectedIds.length > 0 ? 'pb-20' : 'pb-1.5',
+          )}
+          data-testid="asset-results-pane"
+        >
+          {assets.length === 0 ? (
+            <EmptyState
+              icon={hasActiveFilter ? SearchX : Film}
+              title={hasActiveFilter ? '当前位置或筛选条件下暂无匹配素材' : '素材库暂无录像'}
+              description={
+                hasActiveFilter
+                  ? '你可以切换左侧目录、刷新磁盘索引，或导入本地录像文件到当前文件夹。'
+                  : '完成录制后视频会自动入库；也可以点击上方按钮添加已有素材目录或导入本地视频。'
+              }
+              className="min-h-full"
+              data-testid="asset-empty-state"
             >
-              {retryingDeleteCommit ? '正在提交...' : '重试提交索引'}
-            </Button>
-          </div>
-        )}
-
-        {assets.length === 0 ? (
-          <Card className="flex shrink-0 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
-            <Film className="h-8 w-8 text-muted-foreground/50" />
-            <div className="text-sm font-medium">
-              {hasActiveFilter ? '当前位置或筛选条件下暂无匹配素材' : '素材库暂无录像'}
-            </div>
-            <div className="max-w-md text-xs text-muted-foreground">
-              {hasActiveFilter
-                ? '你可以切换左侧目录、刷新磁盘索引，或导入本地录像文件到当前文件夹。'
-                : '完成录制后视频会自动入库；也可以点击上方按钮添加已有素材目录或导入本地视频。'}
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
               {hasActiveFilter && (
                 <Button
                   variant="outline"
                   size="sm"
+                  className="shadow-none"
                   onClick={() => onFilterChange({ sort: filter.sort })}
                 >
                   重置全部筛选
                 </Button>
               )}
-              <Button variant="outline" size="sm" onClick={() => void handleScan()}>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shadow-none"
+                onClick={() => void handleScan()}
+              >
                 <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                 刷新目录索引
               </Button>
@@ -1897,466 +2006,463 @@ export function AssetLibrary({
                 <FileUp className="mr-1.5 h-3.5 w-3.5" />
                 导入本地视频
               </Button>
-            </div>
-          </Card>
-        ) : viewMode === 'grid' ? (
-          <TooltipProvider delayDuration={300}>
-            <ul
-              ref={gridRef}
-              aria-label="素材网格"
-              className="grid gap-x-3 gap-y-4"
-              style={{
-                // Never fewer than two columns, so a narrow pane cannot stretch one poster past the viewport.
-                gridTemplateColumns: `repeat(auto-fill, minmax(min(calc(50% - 0.375rem), ${assetGridSize}px), 1fr))`,
-              }}
-              data-testid="asset-grid"
-            >
-              {assets.map(asset => {
-                const thumbSrc = asset.thumb_url
-                  ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
-                  : ''
-                const checked = selectedSet.has(asset.id)
-                const canDrag =
-                  asset.file_exists && asset.status !== 'writing' && asset.status !== 'processing'
-                const resLabel = formatResolutionLabel(asset.width, asset.height)
-                const displayTitle = asset.title || asset.anchor_name || asset.file_name
-                const shortSubtitle = formatAssetSubtitleShort(asset)
-                const subtitle =
-                  asset.anchor_name?.trim() === asset.title?.trim()
-                    ? shortSubtitle
-                    : formatAssetSubtitle(asset)
-                return (
-                  <ContextMenu key={asset.id}>
-                    <ContextMenuTrigger asChild>
-                      <li
-                        data-testid={`asset-card-${asset.id}`}
-                        data-asset-focus-id={asset.id}
-                        draggable={canDrag}
-                        onDragStart={e => handleCardDragStart(e, asset)}
-                        onDragEnd={handleCardDragEnd}
-                        tabIndex={-1}
-                        className="group @container min-w-0 outline-none"
-                      >
-                        <div
-                          data-asset-poster=""
-                          className={cn(
-                            'relative aspect-[9/16] overflow-hidden rounded-lg bg-muted ring-1 ring-foreground/10 transition-shadow duration-150 motion-reduce:transition-none',
-                            checked
-                              ? 'ring-2 ring-primary ring-offset-2 ring-offset-background'
-                              : 'group-hover:ring-foreground/25 group-focus-within:ring-2 group-focus-within:ring-ring/70',
-                          )}
+            </EmptyState>
+          ) : viewMode === 'grid' ? (
+            <TooltipProvider delayDuration={300}>
+              <ul
+                ref={gridRef}
+                aria-label="素材网格"
+                className="grid gap-x-3 gap-y-4"
+                style={{
+                  // Never fewer than two columns, so a narrow pane cannot stretch one poster past the viewport.
+                  gridTemplateColumns: `repeat(auto-fill, minmax(min(calc(50% - 0.375rem), ${assetGridSize}px), 1fr))`,
+                }}
+                data-testid="asset-grid"
+              >
+                {assets.map(asset => {
+                  const thumbSrc = asset.thumb_url
+                    ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
+                    : ''
+                  const checked = selectedSet.has(asset.id)
+                  const canDrag =
+                    asset.file_exists && asset.status !== 'writing' && asset.status !== 'processing'
+                  const resLabel = formatResolutionLabel(asset.width, asset.height)
+                  const displayTitle = asset.title || asset.anchor_name || asset.file_name
+                  const shortSubtitle = formatAssetSubtitleShort(asset)
+                  const subtitle =
+                    asset.anchor_name?.trim() === asset.title?.trim()
+                      ? shortSubtitle
+                      : formatAssetSubtitle(asset)
+                  return (
+                    <ContextMenu key={asset.id}>
+                      <ContextMenuTrigger asChild>
+                        <li
+                          data-testid={`asset-card-${asset.id}`}
+                          data-asset-focus-id={asset.id}
+                          draggable={canDrag}
+                          onDragStart={e => handleCardDragStart(e, asset)}
+                          onDragEnd={handleCardDragEnd}
+                          tabIndex={-1}
+                          className="group @container min-w-0 outline-none"
                         >
-                          <AssetPoster
-                            src={thumbSrc}
-                            alt={asset.title || asset.anchor_name}
-                            width={asset.width}
-                            height={asset.height}
-                            audio={ASSET_AUDIO_CONTAINERS.includes(asset.container.toLowerCase())}
-                          />
-
                           <div
-                            className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-zinc-950/75 to-transparent"
-                            aria-hidden="true"
-                          />
-
-                          <button
-                            type="button"
-                            aria-label={`打开预览 ${asset.title || asset.anchor_name}`}
-                            data-asset-preview=""
-                            onClick={() => onSelectAsset(asset)}
-                            className="absolute inset-0 flex items-center justify-center rounded-lg bg-black/0 opacity-0 transition-all duration-150 group-hover:bg-black/25 group-hover:opacity-100 focus-visible:bg-black/30 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white motion-reduce:transition-none"
-                          >
-                            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-background/90 text-foreground shadow transition-transform duration-150 group-hover:scale-105 motion-reduce:transition-none">
-                              <Play className="h-4 w-4 translate-x-px fill-current" />
-                            </span>
-                          </button>
-
-                          <div
+                            data-asset-poster=""
                             className={cn(
-                              'absolute top-2 left-2 flex transition-opacity',
-                              checked || selectedIds.length > 0
-                                ? 'opacity-100'
-                                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100',
+                              'relative aspect-[9/16] overflow-hidden rounded-lg bg-muted ring-1 ring-foreground/10 transition-shadow duration-150 motion-reduce:transition-none',
+                              checked
+                                ? 'ring-2 ring-primary ring-offset-2 ring-offset-card'
+                                : 'group-hover:ring-foreground/25 group-focus-within:ring-2 group-focus-within:ring-ring/70',
                             )}
                           >
-                            <Checkbox
-                              checked={checked}
-                              aria-label={`选择 ${asset.title || asset.anchor_name}`}
-                              className="h-[18px] w-[18px] rounded-[5px] border-white/90 bg-zinc-950/40 text-white focus-visible:ring-2 focus-visible:ring-white data-[state=checked]:border-white"
-                              onClick={e => {
-                                shiftSelectRef.current = e.shiftKey
-                              }}
-                              onCheckedChange={val => toggleSelect(asset.id, Boolean(val))}
+                            <AssetPoster
+                              src={thumbSrc}
+                              alt={asset.title || asset.anchor_name}
+                              width={asset.width}
+                              height={asset.height}
+                              audio={ASSET_AUDIO_CONTAINERS.includes(asset.container.toLowerCase())}
                             />
-                          </div>
 
-                          <div className="absolute top-1.5 right-1.5 flex items-center gap-0.5">
+                            <div
+                              className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-zinc-950/75 to-transparent"
+                              aria-hidden="true"
+                            />
+
                             <button
                               type="button"
-                              aria-label={asset.starred ? '取消标星' : '标星'}
-                              aria-pressed={asset.starred}
-                              onClick={() => void toggleQuickStar(asset)}
-                              className={cn(
-                                'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-zinc-950/55 transition-[opacity,background-color] hover:bg-zinc-950/80 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white',
-                                asset.starred
-                                  ? 'text-amber-400'
-                                  : 'text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100',
-                              )}
+                              aria-label={`打开预览 ${asset.title || asset.anchor_name}`}
+                              data-asset-preview=""
+                              onClick={() => onSelectAsset(asset)}
+                              className="absolute inset-0 flex items-center justify-center rounded-lg bg-black/0 opacity-0 transition-all duration-150 group-hover:bg-black/25 group-hover:opacity-100 focus-visible:bg-black/30 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white motion-reduce:transition-none"
                             >
-                              <Star
-                                className={cn('h-3.5 w-3.5', asset.starred && 'fill-current')}
-                              />
+                              <span className="flex h-9 w-9 items-center justify-center rounded-full bg-background/90 text-foreground shadow transition-transform duration-150 group-hover:scale-105 motion-reduce:transition-none">
+                                <Play className="h-4 w-4 translate-x-px fill-current" />
+                              </span>
                             </button>
 
-                            <Popover
-                              open={openAssetMenuId === asset.id}
-                              onOpenChange={open => setOpenAssetMenuId(open ? asset.id : null)}
-                            >
-                              <PopoverTrigger asChild>
-                                <button
-                                  type="button"
-                                  aria-label={`更多操作 ${asset.title || asset.anchor_name}`}
-                                  data-testid={`asset-card-menu-${asset.id}`}
-                                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-zinc-950/55 text-white opacity-0 transition-[opacity,background-color] hover:bg-zinc-950/80 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white data-[state=open]:bg-zinc-950/80 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
-                                >
-                                  <MoreHorizontal className="h-4 w-4" />
-                                </button>
-                              </PopoverTrigger>
-                              {renderPopoverItems(asset)}
-                            </Popover>
-                          </div>
-
-                          {asset.status === 'processing' ? (
-                            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/80 px-2 py-1.5 text-white">
-                              <div className="mb-1 flex items-center justify-between gap-1.5 text-xs">
-                                <span className="truncate">无损转 MP4 中...</span>
-                                <span className="shrink-0 font-mono tabular-nums">
-                                  {asset.post_progress}%
-                                </span>
-                              </div>
-                              <Progress value={asset.post_progress} className="h-1" />
-                            </div>
-                          ) : (
-                            <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col items-start gap-1 px-2 pb-1.5">
-                              {asset.status === 'writing' && (
-                                <Badge className="h-5 gap-1 bg-emerald-600 px-1.5 text-xs text-white">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-white" />
-                                  录制中
-                                </Badge>
-                              )}
-                              {!asset.file_exists && asset.status !== 'writing' && (
-                                <Badge className="h-5 gap-1 bg-amber-600 px-1.5 text-xs text-white">
-                                  <AlertTriangle className="h-3 w-3" />
-                                  文件丢失
-                                </Badge>
-                              )}
-                              {asset.file_exists && asset.status === 'corrupted' && (
-                                <Badge variant="destructive" className="h-5 px-1.5 text-xs">
-                                  文件异常
-                                </Badge>
-                              )}
-                              <div className="flex w-full items-end justify-between gap-1.5 font-mono text-xs leading-4 text-white">
-                                <span className="truncate text-white/80">
-                                  {asset.container.toUpperCase()}
-                                  {asset.codec && (
-                                    <span className="hidden @[160px]:inline">
-                                      {` · ${asset.codec.toUpperCase()}`}
-                                    </span>
-                                  )}
-                                  {resLabel && (
-                                    <span className="hidden @[216px]:inline">{` · ${resLabel}`}</span>
-                                  )}
-                                </span>
-                                <span className="shrink-0 tabular-nums">
-                                  {formatDurationSec(asset.duration_sec)}
-                                </span>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="min-w-0 space-y-0.5 px-0.5 pt-2">
-                          <button
-                            type="button"
-                            title={displayTitle}
-                            onClick={() => onSelectAsset(asset)}
-                            className="block w-full rounded-sm text-left text-xs leading-4 font-medium hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring @[168px]:text-sm @[168px]:leading-5"
-                          >
-                            <span className="line-clamp-2 wrap-anywhere">{displayTitle}</span>
-                          </button>
-
-                          <div className="hidden truncate text-xs leading-4 text-muted-foreground @[104px]:block">
-                            {shortSubtitle === subtitle ? (
-                              subtitle
-                            ) : (
-                              <>
-                                <span className="@[152px]:hidden">{shortSubtitle}</span>
-                                <span className="hidden @[152px]:inline">{subtitle}</span>
-                              </>
-                            )}
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 text-xs leading-4 text-muted-foreground">
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span
-                                  className={cn(
-                                    'truncate font-mono tabular-nums',
-                                    sortedBySize && 'hidden @[152px]:inline',
-                                  )}
-                                  data-testid={`asset-card-date-${asset.id}`}
-                                >
-                                  {formatAssetDate(asset)}
-                                </span>
-                              </TooltipTrigger>
-                              <TooltipContent>{formatAssetDateFull(asset)}</TooltipContent>
-                            </Tooltip>
-                            <span
+                            <div
                               className={cn(
-                                'shrink-0 font-mono tabular-nums',
-                                !sortedBySize && 'hidden @[152px]:inline',
+                                'absolute top-2 left-2 flex transition-opacity',
+                                checked || selectedIds.length > 0
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100',
                               )}
                             >
-                              {formatBytes(asset.size_bytes)}
-                            </span>
-                          </div>
-
-                          {asset.tags.length > 0 && (
-                            <div className="hidden h-5 flex-wrap gap-1 overflow-hidden @[104px]:flex">
-                              {asset.tags.slice(0, 3).map(tag => (
-                                <button
-                                  key={tag}
-                                  type="button"
-                                  className="max-w-full min-w-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                                  onClick={() =>
-                                    onFilterChange({
-                                      ...filter,
-                                      tag: filter.tag === tag ? '' : tag,
-                                    })
-                                  }
-                                >
-                                  <Badge
-                                    variant={filter.tag === tag ? 'default' : 'outline'}
-                                    className="h-5 max-w-full cursor-pointer px-1.5 text-xs"
-                                  >
-                                    <span className="truncate">{tag}</span>
-                                  </Badge>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </li>
-                    </ContextMenuTrigger>
-                    {renderContextItems(asset)}
-                  </ContextMenu>
-                )
-              })}
-            </ul>
-          </TooltipProvider>
-        ) : (
-          <TooltipProvider delayDuration={300}>
-            <Card className="@container shrink-0 overflow-hidden" data-testid="asset-table">
-              <table className="w-full table-fixed text-left" aria-label="素材列表">
-                <thead className="border-b bg-muted/30 text-xs text-muted-foreground">
-                  <tr className="[&>th]:py-2 [&>th]:font-medium">
-                    <th scope="col" className="w-9">
-                      <span className="sr-only">选择</span>
-                    </th>
-                    {renderSortHeader({ col: 'title', label: '素材' })}
-                    {renderSortHeader(
-                      { col: 'container', label: '格式' },
-                      'hidden w-14 @lg:table-cell',
-                    )}
-                    <th scope="col" className="hidden w-18 text-center @3xl:table-cell">
-                      分辨率
-                    </th>
-                    {renderSortHeader(
-                      { col: 'duration', label: '时长' },
-                      'hidden w-18 text-right @xl:table-cell',
-                    )}
-                    {renderSortHeader(
-                      { col: 'size', label: '大小' },
-                      'hidden w-20 text-right @2xl:table-cell',
-                    )}
-                    {renderSortHeader(
-                      { col: 'created', label: '创建时间' },
-                      'hidden w-32 text-right @md:table-cell',
-                    )}
-                    <th scope="col" className="w-18 pr-3 text-right @xs:w-30">
-                      操作
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {assets.map(asset => {
-                    const thumbSrc = asset.thumb_url
-                      ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
-                      : ''
-                    const rowChecked = selectedSet.has(asset.id)
-                    const canDrag =
-                      asset.file_exists &&
-                      asset.status !== 'writing' &&
-                      asset.status !== 'processing'
-                    const resLabel = formatResolutionLabel(asset.width, asset.height)
-                    return (
-                      <ContextMenu key={asset.id}>
-                        <ContextMenuTrigger asChild>
-                          <tr
-                            data-asset-focus-id={asset.id}
-                            draggable={canDrag}
-                            onDragStart={e => handleCardDragStart(e, asset)}
-                            onDragEnd={handleCardDragEnd}
-                            tabIndex={-1}
-                            className={cn(
-                              'text-sm transition-colors hover:bg-muted/30 focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70',
-                              rowChecked && 'bg-primary/5',
-                            )}
-                          >
-                            <td className="pl-3 py-2">
                               <Checkbox
-                                checked={rowChecked}
+                                checked={checked}
                                 aria-label={`选择 ${asset.title || asset.anchor_name}`}
+                                className="h-[18px] w-[18px] rounded-[5px] border-white/90 bg-zinc-950/40 text-white focus-visible:ring-2 focus-visible:ring-white data-[state=checked]:border-white"
                                 onClick={e => {
                                   shiftSelectRef.current = e.shiftKey
                                 }}
                                 onCheckedChange={val => toggleSelect(asset.id, Boolean(val))}
                               />
-                            </td>
-                            <td className="py-2 pr-2">
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <button
-                                  type="button"
-                                  onClick={() => onSelectAsset(asset)}
-                                  aria-label={`预览 ${asset.title || asset.anchor_name}`}
-                                  className="hidden h-9 w-[27px] shrink-0 overflow-hidden rounded border border-border/60 bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring @2xl:flex @2xl:items-center @2xl:justify-center"
-                                >
-                                  {thumbSrc ? (
-                                    <img
-                                      src={thumbSrc}
-                                      alt=""
-                                      loading="lazy"
-                                      decoding="async"
-                                      className="h-full w-full object-cover"
-                                    />
-                                  ) : (
-                                    <Film className="h-4 w-4 text-muted-foreground/50" />
-                                  )}
-                                </button>
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => onSelectAsset(asset)}
-                                      data-asset-preview=""
-                                      className="min-w-0 truncate rounded-sm text-left font-medium hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                    >
-                                      {asset.title || asset.anchor_name || asset.file_name}
-                                    </button>
-                                    {!asset.file_exists && (
-                                      <Badge
-                                        variant="outline"
-                                        className="h-5 shrink-0 border-amber-500 text-xs text-amber-600"
-                                      >
-                                        丢失
-                                      </Badge>
+                            </div>
+
+                            <div className="absolute top-1.5 right-1.5 flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                aria-label={asset.starred ? '取消标星' : '标星'}
+                                aria-pressed={asset.starred}
+                                onClick={() => void toggleQuickStar(asset)}
+                                className={cn(
+                                  'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-zinc-950/55 transition-[opacity,background-color] hover:bg-zinc-950/80 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white',
+                                  asset.starred
+                                    ? 'text-amber-400'
+                                    : 'text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100',
+                                )}
+                              >
+                                <Star
+                                  className={cn('h-3.5 w-3.5', asset.starred && 'fill-current')}
+                                />
+                              </button>
+
+                              <Popover
+                                open={openAssetMenuId === asset.id}
+                                onOpenChange={open => setOpenAssetMenuId(open ? asset.id : null)}
+                              >
+                                <PopoverTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label={`更多操作 ${asset.title || asset.anchor_name}`}
+                                    data-testid={`asset-card-menu-${asset.id}`}
+                                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-zinc-950/55 text-white opacity-0 transition-[opacity,background-color] hover:bg-zinc-950/80 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white data-[state=open]:bg-zinc-950/80 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
+                                  >
+                                    <MoreHorizontal className="h-4 w-4" />
+                                  </button>
+                                </PopoverTrigger>
+                                {renderPopoverItems(asset)}
+                              </Popover>
+                            </div>
+
+                            {asset.status === 'processing' ? (
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/80 px-2 py-1.5 text-white">
+                                <div className="mb-1 flex items-center justify-between gap-1.5 text-xs">
+                                  <span className="truncate">无损转 MP4 中...</span>
+                                  <span className="shrink-0 font-mono tabular-nums">
+                                    {asset.post_progress}%
+                                  </span>
+                                </div>
+                                <Progress value={asset.post_progress} className="h-1" />
+                              </div>
+                            ) : (
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col items-start gap-1 px-2 pb-1.5">
+                                {asset.status === 'writing' && (
+                                  <Badge className="h-5 gap-1 bg-emerald-600 px-1.5 text-xs text-white">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                    录制中
+                                  </Badge>
+                                )}
+                                {!asset.file_exists && asset.status !== 'writing' && (
+                                  <Badge className="h-5 gap-1 bg-amber-600 px-1.5 text-xs text-white">
+                                    <AlertTriangle className="h-3 w-3" />
+                                    文件丢失
+                                  </Badge>
+                                )}
+                                {asset.file_exists && asset.status === 'corrupted' && (
+                                  <Badge variant="destructive" className="h-5 px-1.5 text-xs">
+                                    文件异常
+                                  </Badge>
+                                )}
+                                <div className="flex w-full items-end justify-between gap-1.5 font-mono text-xs leading-4 text-white">
+                                  <span className="truncate text-white/80">
+                                    {asset.container.toUpperCase()}
+                                    {asset.codec && (
+                                      <span className="hidden @[160px]:inline">
+                                        {` · ${asset.codec.toUpperCase()}`}
+                                      </span>
                                     )}
-                                  </div>
-                                  <div className="flex items-center gap-2 truncate text-xs text-muted-foreground">
-                                    <span className="truncate">{formatAssetSubtitle(asset)}</span>
-                                    <span className="hidden shrink-0 font-mono tabular-nums @xs:inline @md:hidden">
-                                      · {formatAssetDate(asset)}
-                                    </span>
-                                  </div>
+                                    {resLabel && (
+                                      <span className="hidden @[216px]:inline">{` · ${resLabel}`}</span>
+                                    )}
+                                  </span>
+                                  <span className="shrink-0 tabular-nums">
+                                    {formatDurationSec(asset.duration_sec)}
+                                  </span>
                                 </div>
                               </div>
-                            </td>
-                            <td className="hidden @lg:table-cell">
-                              <Badge variant="outline" className="h-5 px-1.5 font-mono text-xs">
-                                {asset.container.toUpperCase()}
-                              </Badge>
-                            </td>
-                            <td className="hidden text-center font-mono text-xs tabular-nums text-muted-foreground @3xl:table-cell">
-                              {resLabel || '--'}
-                            </td>
-                            <td className="hidden text-right font-mono text-xs tabular-nums text-muted-foreground @xl:table-cell">
-                              {formatDurationSec(asset.duration_sec)}
-                            </td>
-                            <td className="hidden text-right font-mono text-xs tabular-nums text-muted-foreground @2xl:table-cell">
-                              {formatBytes(asset.size_bytes)}
-                            </td>
-                            <td className="hidden text-right @md:table-cell">
+                            )}
+                          </div>
+
+                          <div className="min-w-0 space-y-0.5 px-0.5 pt-2">
+                            <button
+                              type="button"
+                              title={displayTitle}
+                              onClick={() => onSelectAsset(asset)}
+                              className="block w-full rounded-sm text-left text-xs leading-4 font-medium hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring @[168px]:text-sm @[168px]:leading-5"
+                            >
+                              <span className="line-clamp-2 wrap-anywhere">{displayTitle}</span>
+                            </button>
+
+                            <div className="hidden truncate text-xs leading-4 text-muted-foreground @[104px]:block">
+                              {shortSubtitle === subtitle ? (
+                                subtitle
+                              ) : (
+                                <>
+                                  <span className="@[152px]:hidden">{shortSubtitle}</span>
+                                  <span className="hidden @[152px]:inline">{subtitle}</span>
+                                </>
+                              )}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 text-xs leading-4 text-muted-foreground">
                               <Tooltip>
                                 <TooltipTrigger asChild>
                                   <span
-                                    className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground"
-                                    data-testid={`asset-row-date-${asset.id}`}
+                                    className={cn(
+                                      'truncate font-mono tabular-nums',
+                                      sortedBySize && 'hidden @[152px]:inline',
+                                    )}
+                                    data-testid={`asset-card-date-${asset.id}`}
                                   >
                                     {formatAssetDate(asset)}
                                   </span>
                                 </TooltipTrigger>
                                 <TooltipContent>{formatAssetDateFull(asset)}</TooltipContent>
                               </Tooltip>
-                            </td>
-                            <td className="pr-2">
-                              <div className="flex items-center justify-end gap-1">
-                                <button
-                                  type="button"
-                                  aria-label={asset.starred ? '取消标星' : '标星'}
-                                  onClick={() => void toggleQuickStar(asset)}
-                                  className={cn(
-                                    'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                                    asset.starred
-                                      ? 'text-amber-500'
-                                      : 'text-muted-foreground opacity-65 hover:opacity-100 hover:text-amber-500',
-                                  )}
-                                >
-                                  <Star
-                                    className={cn(
-                                      'h-3.5 w-3.5',
-                                      asset.starred && 'fill-amber-400 text-amber-500',
-                                    )}
-                                  />
-                                </button>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  className="hidden h-7 px-2 text-xs @xs:inline-flex"
-                                  onClick={() => onSelectAsset(asset)}
-                                >
-                                  查看
-                                </Button>
-                                <Popover
-                                  open={openAssetMenuId === `row:${asset.id}`}
-                                  onOpenChange={open =>
-                                    setOpenAssetMenuId(open ? `row:${asset.id}` : null)
-                                  }
-                                >
-                                  <PopoverTrigger asChild>
-                                    <Button
-                                      variant="ghost"
-                                      size="icon"
-                                      className="h-7 w-7"
-                                      aria-label={`操作 ${asset.title || asset.anchor_name}`}
+                              <span
+                                className={cn(
+                                  'shrink-0 font-mono tabular-nums',
+                                  !sortedBySize && 'hidden @[152px]:inline',
+                                )}
+                              >
+                                {formatBytes(asset.size_bytes)}
+                              </span>
+                            </div>
+
+                            {asset.tags.length > 0 && (
+                              <div className="hidden h-5 flex-wrap gap-1 overflow-hidden @[104px]:flex">
+                                {asset.tags.slice(0, 3).map(tag => (
+                                  <button
+                                    key={tag}
+                                    type="button"
+                                    className="max-w-full min-w-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                    onClick={() =>
+                                      onFilterChange({
+                                        ...filter,
+                                        tag: filter.tag === tag ? '' : tag,
+                                      })
+                                    }
+                                  >
+                                    <Badge
+                                      variant={filter.tag === tag ? 'default' : 'outline'}
+                                      className="h-5 max-w-full cursor-pointer px-1.5 text-xs"
                                     >
-                                      <MoreHorizontal className="h-4 w-4" />
-                                    </Button>
-                                  </PopoverTrigger>
-                                  {renderPopoverItems(asset)}
-                                </Popover>
+                                      <span className="truncate">{tag}</span>
+                                    </Badge>
+                                  </button>
+                                ))}
                               </div>
-                            </td>
-                          </tr>
-                        </ContextMenuTrigger>
-                        {renderContextItems(asset)}
-                      </ContextMenu>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </Card>
-          </TooltipProvider>
-        )}
+                            )}
+                          </div>
+                        </li>
+                      </ContextMenuTrigger>
+                      {renderContextItems(asset)}
+                    </ContextMenu>
+                  )
+                })}
+              </ul>
+            </TooltipProvider>
+          ) : (
+            <TooltipProvider delayDuration={300}>
+              <div className="@container shrink-0 overflow-hidden" data-testid="asset-table">
+                <table className="w-full table-fixed text-left" aria-label="素材列表">
+                  <thead className="border-b bg-muted/40 text-xs text-muted-foreground">
+                    <tr className="[&>th]:py-2 [&>th]:font-medium">
+                      <th scope="col" className="w-9">
+                        <span className="sr-only">选择</span>
+                      </th>
+                      {renderSortHeader({ col: 'title', label: '素材' })}
+                      {renderSortHeader(
+                        { col: 'container', label: '格式' },
+                        'hidden w-14 @lg:table-cell',
+                      )}
+                      <th scope="col" className="hidden w-18 text-center @3xl:table-cell">
+                        分辨率
+                      </th>
+                      {renderSortHeader(
+                        { col: 'duration', label: '时长' },
+                        'hidden w-18 text-right @xl:table-cell',
+                      )}
+                      {renderSortHeader(
+                        { col: 'size', label: '大小' },
+                        'hidden w-20 text-right @2xl:table-cell',
+                      )}
+                      {renderSortHeader(
+                        { col: 'created', label: '创建时间' },
+                        'hidden w-32 text-right @md:table-cell',
+                      )}
+                      <th scope="col" className="w-18 pr-3 text-right @xs:w-30">
+                        操作
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {assets.map(asset => {
+                      const thumbSrc = asset.thumb_url
+                        ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
+                        : ''
+                      const rowChecked = selectedSet.has(asset.id)
+                      const canDrag =
+                        asset.file_exists &&
+                        asset.status !== 'writing' &&
+                        asset.status !== 'processing'
+                      const resLabel = formatResolutionLabel(asset.width, asset.height)
+                      return (
+                        <ContextMenu key={asset.id}>
+                          <ContextMenuTrigger asChild>
+                            <tr
+                              data-asset-focus-id={asset.id}
+                              draggable={canDrag}
+                              onDragStart={e => handleCardDragStart(e, asset)}
+                              onDragEnd={handleCardDragEnd}
+                              tabIndex={-1}
+                              className={cn(
+                                'text-sm transition-colors focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70',
+                                rowChecked ? 'bg-accent' : 'hover:bg-muted/40',
+                              )}
+                            >
+                              <td className="pl-3 py-2">
+                                <Checkbox
+                                  checked={rowChecked}
+                                  aria-label={`选择 ${asset.title || asset.anchor_name}`}
+                                  onClick={e => {
+                                    shiftSelectRef.current = e.shiftKey
+                                  }}
+                                  onCheckedChange={val => toggleSelect(asset.id, Boolean(val))}
+                                />
+                              </td>
+                              <td className="py-2 pr-2">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectAsset(asset)}
+                                    aria-label={`预览 ${asset.title || asset.anchor_name}`}
+                                    className="hidden h-9 w-[27px] shrink-0 overflow-hidden rounded border border-border/60 bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring @2xl:flex @2xl:items-center @2xl:justify-center"
+                                  >
+                                    {thumbSrc ? (
+                                      <img
+                                        src={thumbSrc}
+                                        alt=""
+                                        loading="lazy"
+                                        decoding="async"
+                                        className="h-full w-full object-cover"
+                                      />
+                                    ) : (
+                                      <Film className="h-4 w-4 text-muted-foreground/50" />
+                                    )}
+                                  </button>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => onSelectAsset(asset)}
+                                        data-asset-preview=""
+                                        className="min-w-0 truncate rounded-sm text-left font-medium hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                      >
+                                        {asset.title || asset.anchor_name || asset.file_name}
+                                      </button>
+                                      {!asset.file_exists && (
+                                        <Badge className="h-5 shrink-0 border-transparent bg-amber-500/15 px-1.5 text-xs font-medium text-amber-700 shadow-none hover:bg-amber-500/15 dark:text-amber-300">
+                                          丢失
+                                        </Badge>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-2 truncate text-xs text-muted-foreground">
+                                      <span className="truncate">{formatAssetSubtitle(asset)}</span>
+                                      <span className="hidden shrink-0 font-mono tabular-nums @xs:inline @md:hidden">
+                                        · {formatAssetDate(asset)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="hidden @lg:table-cell">
+                                <span className="font-mono text-xs text-muted-foreground">
+                                  {asset.container.toUpperCase()}
+                                </span>
+                              </td>
+                              <td className="hidden text-center font-mono text-xs tabular-nums text-muted-foreground @3xl:table-cell">
+                                {resLabel || '--'}
+                              </td>
+                              <td className="hidden text-right font-mono text-xs tabular-nums text-muted-foreground @xl:table-cell">
+                                {formatDurationSec(asset.duration_sec)}
+                              </td>
+                              <td className="hidden text-right font-mono text-xs tabular-nums text-muted-foreground @2xl:table-cell">
+                                {formatBytes(asset.size_bytes)}
+                              </td>
+                              <td className="hidden text-right @md:table-cell">
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <span
+                                      className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground"
+                                      data-testid={`asset-row-date-${asset.id}`}
+                                    >
+                                      {formatAssetDate(asset)}
+                                    </span>
+                                  </TooltipTrigger>
+                                  <TooltipContent>{formatAssetDateFull(asset)}</TooltipContent>
+                                </Tooltip>
+                              </td>
+                              <td className="pr-2">
+                                <div className="flex items-center justify-end gap-1">
+                                  <button
+                                    type="button"
+                                    aria-label={asset.starred ? '取消标星' : '标星'}
+                                    onClick={() => void toggleQuickStar(asset)}
+                                    className={cn(
+                                      'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                      asset.starred
+                                        ? 'text-amber-500'
+                                        : 'text-muted-foreground opacity-65 hover:opacity-100 hover:text-amber-500',
+                                    )}
+                                  >
+                                    <Star
+                                      className={cn(
+                                        'h-3.5 w-3.5',
+                                        asset.starred && 'fill-amber-400 text-amber-500',
+                                      )}
+                                    />
+                                  </button>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="hidden h-7 px-2 text-xs text-muted-foreground hover:text-foreground @xs:inline-flex"
+                                    onClick={() => onSelectAsset(asset)}
+                                  >
+                                    查看
+                                  </Button>
+                                  <Popover
+                                    open={openAssetMenuId === `row:${asset.id}`}
+                                    onOpenChange={open =>
+                                      setOpenAssetMenuId(open ? `row:${asset.id}` : null)
+                                    }
+                                  >
+                                    <PopoverTrigger asChild>
+                                      <Button
+                                        variant="ghost"
+                                        size="icon"
+                                        className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                                        aria-label={`操作 ${asset.title || asset.anchor_name}`}
+                                      >
+                                        <MoreHorizontal className="h-4 w-4" />
+                                      </Button>
+                                    </PopoverTrigger>
+                                    {renderPopoverItems(asset)}
+                                  </Popover>
+                                </div>
+                              </td>
+                            </tr>
+                          </ContextMenuTrigger>
+                          {renderContextItems(asset)}
+                        </ContextMenu>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </TooltipProvider>
+          )}
+        </div>
       </div>
 
       {promptDefaults && (
@@ -2409,6 +2515,7 @@ export function AssetLibrary({
       <AlertDialog open={batchDeleteOpen} onOpenChange={setBatchDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
+            <ConfirmIcon icon={Trash2} tone="danger" />
             <AlertDialogTitle>确认删除选中的 {selectedIds.length} 项素材？</AlertDialogTitle>
             <AlertDialogDescription>
               对应录像文件将被移至系统回收站，正在写入或转封装中的素材会自动跳过。
@@ -2416,7 +2523,10 @@ export function AssetLibrary({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleBatchDelete()}>
+            <AlertDialogAction
+              className={destructiveActionClass}
+              onClick={() => void handleBatchDelete()}
+            >
               确认移至回收站
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -2431,6 +2541,7 @@ export function AssetLibrary({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
+            <ConfirmIcon icon={Trash2} tone="danger" />
             <AlertDialogTitle>确认将素材移至回收站？</AlertDialogTitle>
             <AlertDialogDescription>
               将移除素材库记录并将磁盘文件「
@@ -2440,7 +2551,10 @@ export function AssetLibrary({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleConfirmSingleDelete()}>
+            <AlertDialogAction
+              className={destructiveActionClass}
+              onClick={() => void handleConfirmSingleDelete()}
+            >
               确认移至回收站
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -2455,6 +2569,7 @@ export function AssetLibrary({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
+            <ConfirmIcon icon={FolderMinus} tone="neutral" />
             <AlertDialogTitle>从素材库移出「{removeDirTarget?.name}」？</AlertDialogTitle>
             <AlertDialogDescription>
               只会清理软件中的索引记录和缩略图缓存（共 {removeDirTarget?.asset_count ?? 0}{' '}
@@ -2478,6 +2593,7 @@ export function AssetLibrary({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
+            <ConfirmIcon icon={Trash2} tone="danger" />
             <AlertDialogTitle>将文件夹「{deleteSubTarget?.name}」移至回收站？</AlertDialogTitle>
             <AlertDialogDescription>
               该文件夹及其中 {deleteSubTarget?.asset_count ?? 0} 条录像文件
@@ -2489,7 +2605,10 @@ export function AssetLibrary({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleConfirmDeleteSubfolder()}>
+            <AlertDialogAction
+              className={destructiveActionClass}
+              onClick={() => void handleConfirmDeleteSubfolder()}
+            >
               确认移至回收站
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -2504,6 +2623,7 @@ export function AssetLibrary({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
+            <ConfirmIcon icon={AlertTriangle} tone="danger" />
             <AlertDialogTitle>改为永久删除？</AlertDialogTitle>
             <AlertDialogDescription>
               {permanentDelete?.kind === 'folder'
@@ -2516,6 +2636,7 @@ export function AssetLibrary({
           <AlertDialogFooter>
             <AlertDialogCancel>保留文件</AlertDialogCancel>
             <AlertDialogAction
+              className={destructiveActionClass}
               onClick={() => {
                 if (permanentDelete?.kind === 'folder') void handleConfirmDeleteSubfolder(true)
                 else if (permanentDelete?.kind === 'batch') void handleBatchDelete(true)

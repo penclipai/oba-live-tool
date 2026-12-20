@@ -1,4 +1,4 @@
-import { Clipboard, FileText, Loader2, Save, Sparkles, Trash2 } from 'lucide-react'
+import { AlertTriangle, Clipboard, Loader2, Save, Sparkles, Trash2 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { RecorderRoomTask } from 'shared/electron-api'
 import {
@@ -17,12 +17,23 @@ import {
   Sheet,
   SheetContent,
   SheetDescription,
-  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
+import { cn } from '@/lib/utils'
 import { roomDisplayName } from './recorderModel'
+import {
+  ConfirmIcon,
+  destructiveActionClass,
+  fieldHintClass,
+  fieldLabelClass,
+  Kbd,
+  sheetBodyClass,
+  sheetContentClass,
+  sheetFooterClass,
+  sheetHeaderClass,
+} from './recorderUi'
 
 const ROOM_NOTE_MAX_LENGTH = 4000
 const PRODUCT_TEMPLATE = '商品名：价格/规格\n佣金：金额/单'
@@ -135,30 +146,27 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
       >
         <SheetContent
           side="right"
-          className="w-full gap-0 p-0 sm:max-w-lg"
+          className={cn(sheetContentClass, 'sm:max-w-lg')}
           data-testid="room-note-sheet"
         >
           {task && (
             <>
-              <SheetHeader className="border-b px-5 py-4">
-                <div className="flex items-center gap-2 pr-8">
-                  <FileText className="h-4 w-4 text-primary" />
-                  <SheetTitle className="truncate">房间备注</SheetTitle>
-                </div>
-                <SheetDescription className="truncate">
+              <SheetHeader className={sheetHeaderClass}>
+                <SheetTitle className="truncate text-base">房间备注</SheetTitle>
+                <SheetDescription className="truncate text-xs">
                   {roomDisplayName(task)} · {task.platform || '直播源'}
                 </SheetDescription>
               </SheetHeader>
 
-              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-4">
-                <div className="mb-3 flex items-start gap-2 rounded-md border border-sky-500/25 bg-sky-500/5 px-3 py-2 text-xs text-sky-900 dark:text-sky-200">
-                  <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>备注仅供本机查看和搜索，不会出现在推送、录像文件名或直播间标题中。</span>
+              <div className={cn(sheetBodyClass, 'flex flex-col py-5')}>
+                <div className="mb-2 space-y-1">
+                  <Label htmlFor="room-note-input" className={fieldLabelClass}>
+                    商品、价格与佣金
+                  </Label>
+                  <p className={fieldHintClass}>
+                    备注仅供本机查看和搜索，不会出现在推送、录像文件名或直播间标题中。
+                  </p>
                 </div>
-
-                <Label htmlFor="room-note-input" className="mb-1.5 text-xs">
-                  商品、价格与佣金
-                </Label>
                 <Textarea
                   ref={textareaRef}
                   id="room-note-input"
@@ -186,16 +194,8 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
                     }
                   }}
                 />
-                <div className="mt-2 flex min-h-5 items-center justify-between gap-3 text-xs text-muted-foreground">
-                  <span data-testid="room-note-status" role="status">
-                    {status}
-                  </span>
-                  <span className="shrink-0 font-mono tabular-nums" data-testid="room-note-count">
-                    {draft.length}/{ROOM_NOTE_MAX_LENGTH}
-                  </span>
-                </div>
 
-                <div className="mt-3 flex flex-wrap gap-2">
+                <div className="mt-3 flex flex-wrap items-center gap-2">
                   <Button
                     type="button"
                     variant="outline"
@@ -204,7 +204,7 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
                     onClick={() => void copyNote()}
                     data-testid="room-note-copy"
                   >
-                    <Clipboard className="mr-1.5 h-3.5 w-3.5" />
+                    <Clipboard />
                     复制全文
                   </Button>
                   <Button
@@ -215,7 +215,7 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
                     onClick={insertTemplate}
                     data-testid="room-note-insert-template"
                   >
-                    <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+                    <Sparkles />
                     插入商品模板
                   </Button>
                   {draft && (
@@ -224,22 +224,38 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
                       variant="ghost"
                       size="sm"
                       disabled={saving}
-                      className="text-destructive hover:text-destructive"
+                      className="ml-auto text-red-600 hover:bg-red-500/10 hover:text-red-600 dark:text-red-400 dark:hover:text-red-400"
                       onClick={() => setClearOpen(true)}
                       data-testid="room-note-clear"
                     >
-                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                      <Trash2 />
                       清空
                     </Button>
                   )}
                 </div>
+
+                <p
+                  className="mt-2 min-h-5 text-xs leading-5 text-muted-foreground"
+                  data-testid="room-note-status"
+                  role="status"
+                >
+                  {status}
+                </p>
               </div>
 
-              <SheetFooter className="border-t px-5 py-3 sm:flex-row sm:justify-between">
-                <span className="hidden text-xs text-muted-foreground sm:inline">
-                  Ctrl + Enter 保存
-                </span>
-                <div className="flex gap-2">
+              <div className={cn(sheetFooterClass, 'justify-between')}>
+                <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                  <span className="font-mono tabular-nums" data-testid="room-note-count">
+                    {draft.length}/{ROOM_NOTE_MAX_LENGTH}
+                  </span>
+                  <span className="hidden items-center gap-1 sm:inline-flex">
+                    <Kbd>Ctrl</Kbd>
+                    <span aria-hidden="true">+</span>
+                    <Kbd>Enter</Kbd>
+                    <span className="ml-0.5">保存</span>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
                   <Button variant="outline" disabled={saving} onClick={requestClose}>
                     取消
                   </Button>
@@ -248,15 +264,11 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
                     onClick={handleSave}
                     data-testid="room-note-save"
                   >
-                    {saving ? (
-                      <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-                    ) : (
-                      <Save className="mr-1.5 h-4 w-4" />
-                    )}
+                    {saving ? <Loader2 className="animate-spin" /> : <Save />}
                     保存备注
                   </Button>
                 </div>
-              </SheetFooter>
+              </div>
             </>
           )}
         </SheetContent>
@@ -265,13 +277,14 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
       <AlertDialog open={discardOpen} onOpenChange={setDiscardOpen}>
         <AlertDialogContent data-testid="room-note-discard-dialog">
           <AlertDialogHeader>
+            <ConfirmIcon icon={AlertTriangle} tone="warning" />
             <AlertDialogTitle>放弃未保存的备注？</AlertDialogTitle>
             <AlertDialogDescription>关闭后，本次修改不会保存。</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={saving}>继续编辑</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              className={destructiveActionClass}
               onClick={() => {
                 setDiscardOpen(false)
                 onOpenChange(false)
@@ -287,6 +300,7 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
       <AlertDialog open={clearOpen} onOpenChange={setClearOpen}>
         <AlertDialogContent data-testid="room-note-clear-dialog">
           <AlertDialogHeader>
+            <ConfirmIcon icon={Trash2} tone="danger" />
             <AlertDialogTitle>清空房间备注？</AlertDialogTitle>
             <AlertDialogDescription>
               {initialNote
@@ -297,7 +311,7 @@ export function RoomNoteSheet({ task, onOpenChange, onSave }: RoomNoteSheetProps
           <AlertDialogFooter>
             <AlertDialogCancel disabled={saving}>取消</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              className={destructiveActionClass}
               onClick={() => {
                 if (initialNote) {
                   void persistSave('')

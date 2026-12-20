@@ -498,6 +498,10 @@ TRANSCODE_START_TIMEOUT = 12.0
 TRANSCODE_SILENCE_TIMEOUT = 15.0
 TRANSCODE_READ_TIMEOUT = 0.5
 MEDIA_WRITE_TIMEOUT = 10.0
+LAN_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
+LAN_FILE_SEND_BUFFER_BYTES = 2 * 1024 * 1024
+LAN_PUSH_CHUNK_READ_TIMEOUT = 60.0
+REQUEST_BODY_DRAIN_LIMIT = 64 * 1024
 HLS_URL_TTL = 180.0
 MAX_HLS_URLS = 4096
 MAX_RESOLVER_COMPLETED = 64
@@ -1913,8 +1917,136 @@ def should_close_transcode_response(
     )
 
 
+def mark_unknown_length_response(handler: Any) -> None:
+    send_header = getattr(handler, "send_header", None)
+    if callable(send_header):
+        try:
+            send_header("Connection", "close")
+        except Exception:
+            pass
+    try:
+        handler.close_connection = True
+    except Exception:
+        pass
+
+
+def tune_tcp_socket(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, option, LAN_SOCKET_BUFFER_BYTES)
+        except OSError:
+            pass
+
+
+class TunedThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        super().server_bind()
+        tune_tcp_socket(self.socket)
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        request, client_address = super().get_request()
+        tune_tcp_socket(request)
+        return request, client_address
+
+
 class LocalProxyHandler(BaseHTTPRequestHandler):
     server_version = "VideoBoxLocalProxy/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        super().setup()
+        tune_tcp_socket(self.connection)
+        self._request_body_consumed = False
+
+    def parse_request(self) -> bool:
+        self._request_body_consumed = False
+        return super().parse_request()
+
+    def request_body_pending(self) -> bool:
+        if getattr(self, "_request_body_consumed", False):
+            return False
+        encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in encoding:
+            return True
+        try:
+            return int(self.headers.get("Content-Length", "0") or 0) > 0
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    def mark_request_body_consumed(self) -> None:
+        self._request_body_consumed = True
+
+    def consume_request_body(self, limit: int | None = None) -> bool:
+        if not self.request_body_pending():
+            self.mark_request_body_consumed()
+            return True
+        encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in encoding:
+            return False
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if length <= 0:
+            self.mark_request_body_consumed()
+            return True
+        if limit is not None and length > limit:
+            return False
+        remaining = length
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    return False
+                remaining -= len(chunk)
+        except OSError:
+            return False
+        self.mark_request_body_consumed()
+        return True
+
+    def send_empty(self, status: HTTPStatus) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def end_headers(self) -> None:
+        self.close_if_unread_request_body()
+        super().end_headers()
+
+    def mark_unknown_length_response(self) -> None:
+        mark_unknown_length_response(self)
+
+    def send_file_range(self, path: Path, start: int, length: int) -> None:
+        self.wfile.flush()
+        remaining = length
+        offset = start
+        with path.open("rb") as fp:
+            sendfile = getattr(self.connection, "sendfile", None)
+            if callable(sendfile):
+                try:
+                    while remaining > 0:
+                        sent = int(sendfile(fp, offset=offset, count=remaining) or 0)
+                        if sent <= 0:
+                            break
+                        offset += sent
+                        remaining -= sent
+                    if remaining <= 0:
+                        return
+                except (AttributeError, OSError, ValueError):
+                    pass
+            fp.seek(offset)
+            buf = bytearray(LAN_FILE_SEND_BUFFER_BYTES)
+            view = memoryview(buf)
+            while remaining > 0:
+                read = fp.readinto(view[: min(len(buf), remaining)])
+                if not read:
+                    break
+                self.connection.sendall(view[:read])
+                remaining -= read
 
     def log_message(self, format: str, *args: Any) -> None:
         if args and isinstance(args[0], str) and args[0].startswith((
@@ -1940,8 +2072,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                 return
             self.send_text(INDEX_HTML, "text/html; charset=utf-8")
         elif parsed.path == "/favicon.ico":
-            self.send_response(HTTPStatus.NO_CONTENT)
-            self.end_headers()
+            self.send_empty(HTTPStatus.NO_CONTENT)
         elif parsed.path == "/live":
             self.handle_live()
         elif parsed.path == "/api/status":
@@ -2038,8 +2169,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             asset_id = parsed.path[len("/api/recorder/preview/") :].strip("/")
             self.handle_recorder_preview(asset_id, parsed, send_body=False)
             return
-        self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
-        self.end_headers()
+        self.send_empty(HTTPStatus.METHOD_NOT_ALLOWED)
 
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
@@ -3020,8 +3150,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         except (AssetNotFoundError, OSError):
-            self.send_response(HTTPStatus.NOT_FOUND)
-            self.end_headers()
+            self.send_empty(HTTPStatus.NOT_FOUND)
 
     def require_local_preview(self) -> bool:
         client_host = self.client_address[0] if self.client_address else ""
@@ -3077,6 +3206,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
@@ -3088,6 +3218,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
+            mark_unknown_length_response(self)
             self.end_headers()
             headers_sent = True
 
@@ -3148,6 +3279,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             if not match or (not match.group(1) and not match.group(2)):
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                 self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if match.group(1):
@@ -3160,6 +3292,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             if start >= size or end < start:
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                 self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             end = min(end, size - 1)
@@ -3513,6 +3646,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if not asset_id:
             self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
             return
+        self.consume_request_body(limit=REQUEST_BODY_DRAIN_LIMIT)
         try:
             asset = ASSET_STORE.get_asset(asset_id)
         except AssetNotFoundError:
@@ -3624,49 +3758,66 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
     def handle_lan_push_chunk(self, session_id: str, parsed: Any) -> None:
         client = self.require_lan_manage(parsed)
         if client is None:
+            self.close_connection = True
             return
         if not session_id:
+            self.close_connection = True
             self.send_json({"error": "缺少推送会话 ID。"}, HTTPStatus.BAD_REQUEST)
             return
         raw_offset = str(self.headers.get("X-Upload-Offset") or "").strip()
         try:
             offset = int(raw_offset)
         except (TypeError, ValueError):
+            self.close_connection = True
             self.send_json({"error": "缺少有效的上传偏移。"}, HTTPStatus.BAD_REQUEST)
             return
         try:
             content_length = int(self.headers.get("Content-Length", "0") or 0)
         except (TypeError, ValueError):
+            self.close_connection = True
             self.send_json({"error": "缺少有效的分片大小。"}, HTTPStatus.BAD_REQUEST)
             return
         if content_length < 0 or content_length > MAX_PUSH_CHUNK_BYTES:
+            self.close_connection = True
             self.send_json({"error": "单个分片过大。"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return
+        previous_timeout = None
         try:
-            data = self.rfile.read(content_length)
-        except OSError as exc:
-            self.send_json({"error": f"读取分片失败：{exc}"}, HTTPStatus.BAD_REQUEST)
-            return
+            previous_timeout = self.connection.gettimeout()
+            self.connection.settimeout(LAN_PUSH_CHUNK_READ_TIMEOUT)
+        except OSError:
+            previous_timeout = None
         try:
-            result = LAN_PUSH.append_chunk(
-                session_id,
-                client_id=str(client.get("client_id") or ""),
-                offset=offset,
-                data=data,
-            )
-        except LanPushNotFound as exc:
-            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
-            return
-        except LanPushConflict as exc:
-            self.send_json(
-                {"error": str(exc), "uploaded_bytes": exc.uploaded_bytes},
-                HTTPStatus.CONFLICT,
-            )
-            return
-        except LanPushError as exc:
-            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-            return
-        self.send_json(result)
+            try:
+                result = LAN_PUSH.append_chunk_from_reader(
+                    session_id,
+                    client_id=str(client.get("client_id") or ""),
+                    offset=offset,
+                    content_length=content_length,
+                    reader=self.rfile,
+                )
+                self.mark_request_body_consumed()
+            except LanPushNotFound as exc:
+                self.close_connection = True
+                self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                return
+            except LanPushConflict as exc:
+                self.close_connection = True
+                self.send_json(
+                    {"error": str(exc), "uploaded_bytes": exc.uploaded_bytes},
+                    HTTPStatus.CONFLICT,
+                )
+                return
+            except (LanPushError, OSError) as exc:
+                self.close_connection = True
+                self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self.send_json(result)
+        finally:
+            try:
+                self.connection.settimeout(previous_timeout)
+            except OSError:
+                pass
 
     def handle_lan_push_commit(self, session_id: str) -> None:
         parsed = urlparse(self.path)
@@ -3738,8 +3889,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         except (AssetNotFoundError, OSError):
-            self.send_response(HTTPStatus.NOT_FOUND)
-            self.end_headers()
+            self.send_empty(HTTPStatus.NOT_FOUND)
 
     def handle_lan_media(self, asset_id: str, parsed: Any, send_body: bool = True) -> None:
         if not self.require_lan_auth(parsed):
@@ -3773,6 +3923,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             if not match or (not match.group(1) and not match.group(2)):
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                 self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if match.group(1):
@@ -3785,6 +3936,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             if start >= size or end < start:
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                 self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             end = min(end, size - 1)
@@ -3804,16 +3956,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if not send_body or length == 0:
             return
         try:
-            with path.open("rb") as fp:
-                fp.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = fp.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-                self.wfile.flush()
+            self.send_file_range(path, start, length)
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
@@ -3844,6 +3987,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
@@ -3855,6 +3999,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
+            mark_unknown_length_response(self)
             self.end_headers()
             headers_sent = True
 
@@ -3927,7 +4072,9 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if content_length > MAX_API_BODY_BYTES:
             self.rfile.read(min(content_length, MAX_API_BODY_BYTES + 1))
             raise PayloadTooLarge()
-        return self.rfile.read(content_length)
+        body = self.rfile.read(content_length)
+        self.mark_request_body_consumed()
+        return body
 
     def handle_live(self) -> None:
         if not STATE.stream_enabled:
@@ -4070,9 +4217,14 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                 self.send_response(response.status_code)
                 self.send_header("Content-Type", response.headers.get("Content-Type", content_type))
                 self.send_header("Cache-Control", "no-store")
+                has_length = False
                 for name in ("Content-Range", "Accept-Ranges", "Content-Length", "Content-Encoding"):
                     if response.headers.get(name):
                         self.send_header(name, response.headers[name])
+                        if name == "Content-Length":
+                            has_length = True
+                if not has_length:
+                    mark_unknown_length_response(self)
                 self.end_headers()
                 raw = getattr(response, "raw", None)
                 chunks = (
@@ -4123,6 +4275,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", response.headers.get("Content-Type", content_type))
                 self.send_header("Cache-Control", "no-store")
+                mark_unknown_length_response(self)
                 self.end_headers()
                 for chunk in response.iter_content(chunk_size=STATE.settings.chunk_size):
                     if not STATE.should_continue_stream(generation):
@@ -4181,6 +4334,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", FLV_CONTENT_TYPE)
             self.send_header("Cache-Control", "no-store")
+            mark_unknown_length_response(self)
             self.set_media_write_timeout()
             self.end_headers()
             header_sent = True
@@ -4239,6 +4393,14 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         finally:
             stop_transcode_pipeline(process, stop_reader, reader)
 
+    def close_if_unread_request_body(self, status: HTTPStatus | None = None) -> None:
+        del status
+        if not self.request_body_pending():
+            return
+        if self.consume_request_body(limit=REQUEST_BODY_DRAIN_LIMIT):
+            return
+        self.close_connection = True
+
     def send_json(self, data: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
@@ -4282,7 +4444,7 @@ def run(host: str | None = None, port: int | None = None, open_browser: bool = T
         release_instance_lock()
         return
     try:
-        server = ThreadingHTTPServer((settings.listen_host, settings.port), LocalProxyHandler)
+        server = TunedThreadingHTTPServer((settings.listen_host, settings.port), LocalProxyHandler)
     except OSError:
         release_instance_lock()
         if is_existing_instance(settings.port):

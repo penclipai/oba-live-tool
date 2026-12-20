@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+  LAN_IO_HIGH_WATER_MARK,
+  LAN_PUSH_CHUNK_SIZE,
   LanLibraryService,
   pickLanIPv4,
   planRangeResume,
@@ -123,6 +125,7 @@ test('downloadWithResume appends after a partial file using HTTP Range', async (
       partPath,
     })
     assert.equal(fs.readFileSync(partPath, 'utf8'), payload.toString('utf8'))
+    await service.stop()
   } finally {
     await new Promise(resolve => server.close(resolve))
     tmp.cleanup()
@@ -657,3 +660,125 @@ test('uploadWithResume recovers from commit 404 by re-init and re-upload', async
 })
 
 const LAN_PUSH_TEST_BYTES = 12
+
+test('LAN transfer defaults use 16 MB push chunks and 4 MB I/O buffers', () => {
+  assert.equal(LAN_PUSH_CHUNK_SIZE, 16 * 1024 * 1024)
+  assert.equal(LAN_IO_HIGH_WATER_MARK, 4 * 1024 * 1024)
+})
+
+test('downloadWithResume fetch fallback still resumes with injected fetchFn', async () => {
+  const tmp = tmpStore()
+  const payload = Buffer.from('abcdefghijklmnopqrstuvwxyz')
+  const partPath = path.join(tmp.dir, 'clip-fetch.oba.part')
+  fs.writeFileSync(partPath, payload.subarray(0, 8))
+  const service = createService(tmp.storePath, {
+    fetchFn: async (_url, init = {}) => {
+      const range = init.headers?.Range || init.headers?.range
+      assert.equal(range, 'bytes=8-')
+      const chunk = payload.subarray(8)
+      return new Response(chunk, {
+        status: 206,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Range': `bytes 8-${payload.length - 1}/${payload.length}`,
+          'Content-Length': String(chunk.length),
+        },
+      })
+    },
+  })
+  try {
+    await service.downloadWithResume({
+      url: 'http://127.0.0.1:9/media',
+      token: 'abc',
+      partPath,
+    })
+    assert.equal(fs.readFileSync(partPath, 'utf8'), payload.toString('utf8'))
+  } finally {
+    tmp.cleanup()
+  }
+})
+
+test('native HTTP download streams a larger payload and reports completion', async () => {
+  const tmp = tmpStore()
+  const payload = Buffer.alloc(256 * 1024, 9)
+  const server = createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(payload.length),
+    })
+    res.end(payload)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const partPath = path.join(tmp.dir, 'native.oba.part')
+  const service = createService(tmp.storePath)
+  try {
+    await service.downloadWithResume({
+      url: `http://127.0.0.1:${port}/media`,
+      token: 'abc',
+      partPath,
+    })
+    assert.equal(fs.readFileSync(partPath).equals(payload), true)
+  } finally {
+    await service.stop()
+    await new Promise(resolve => server.close(resolve))
+    tmp.cleanup()
+  }
+})
+
+test('native HTTP push streams file ranges without injecting fetchFn', async () => {
+  const tmp = tmpStore()
+  const filePath = path.join(tmp.dir, 'native-push.mp4')
+  const payload = Buffer.alloc(64 * 1024, 3)
+  fs.writeFileSync(filePath, payload)
+  let uploaded = Buffer.alloc(0)
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks)
+      if (req.url === '/api/lan/push/init') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            session_id: 'sess-native',
+            uploaded_bytes: 0,
+            chunk_size: 64 * 1024,
+          }),
+        )
+        return
+      }
+      if (req.url === '/api/lan/push/sess-native/chunk') {
+        uploaded = Buffer.concat([uploaded, body])
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, uploaded_bytes: uploaded.length }))
+        return
+      }
+      if (req.url === '/api/lan/push/sess-native/commit') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: uploaded.equals(payload), asset: { id: 'pushed' } }))
+        return
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      res.end('{}')
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const service = createService(tmp.storePath)
+  try {
+    await service.uploadWithResume({
+      peer: { host: '127.0.0.1', port },
+      token: 'tok',
+      filePath,
+      filename: 'native-push.mp4',
+      totalBytes: payload.length,
+    })
+    assert.equal(uploaded.equals(payload), true)
+  } finally {
+    await service.stop()
+    await new Promise(resolve => server.close(resolve))
+    tmp.cleanup()
+  }
+})

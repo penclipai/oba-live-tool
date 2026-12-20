@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import Bonjour from 'bonjour-service'
 
 type BonjourServiceRecord = {
@@ -35,7 +39,8 @@ type BonjourInstance = {
 export const LAN_PROTOCOL_VERSION = 1
 export const LAN_PULL_CONCURRENCY = 2
 export const LAN_TRANSFER_CONCURRENCY = 2
-export const LAN_PUSH_CHUNK_SIZE = 4 * 1024 * 1024
+export const LAN_PUSH_CHUNK_SIZE = 16 * 1024 * 1024
+export const LAN_IO_HIGH_WATER_MARK = 4 * 1024 * 1024
 export const LAN_PING_INTERVAL_MS = 8000
 export const LAN_PROGRESS_THROTTLE_MS = 200
 
@@ -309,8 +314,15 @@ export class LanLibraryService {
   private localDeviceId = ''
   private publishedKey = ''
 
+  private readonly fetchFnInjected: boolean
+  private readonly httpAgent: http.Agent | null
+
   constructor(private readonly deps: LanLibraryDeps) {
+    this.fetchFnInjected = typeof deps.fetchFn === 'function'
     this.fetchFn = deps.fetchFn ?? fetch
+    this.httpAgent = this.fetchFnInjected
+      ? null
+      : new http.Agent({ keepAlive: true, maxSockets: 8 })
     this.now = deps.now ?? Date.now
     this.store = this.loadStore()
   }
@@ -355,6 +367,7 @@ export class LanLibraryService {
       this.bonjour?.destroy()
     } catch {}
     this.bonjour = null
+    this.httpAgent?.destroy()
     for (const job of this.jobs.values()) {
       job.abort?.abort()
     }
@@ -959,6 +972,7 @@ export class LanLibraryService {
     const signal = options.signal ?? options.job?.abort?.signal
     let sessionId = options.job?.pushSessionId || ''
     let offset = 0
+    let chunkSize = LAN_PUSH_CHUNK_SIZE
     let commitRecoveries = 0
     const resetUploadState = () => {
       sessionId = ''
@@ -977,6 +991,7 @@ export class LanLibraryService {
       const init = await this.initPushSession(options, signal)
       sessionId = init.session_id
       offset = init.uploaded_bytes
+      chunkSize = init.chunk_size || LAN_PUSH_CHUNK_SIZE
       if (options.job) options.job.pushSessionId = sessionId
     }
     await ensureSession()
@@ -985,7 +1000,7 @@ export class LanLibraryService {
       options.job.bytesDownloaded = offset
       options.job.totalBytes = options.totalBytes
     }
-    const handle = fs.openSync(options.filePath, 'r')
+    const handle = this.fetchFnInjected ? fs.openSync(options.filePath, 'r') : -1
     try {
       while (true) {
         while (offset < options.totalBytes) {
@@ -994,17 +1009,31 @@ export class LanLibraryService {
             abortError.name = 'AbortError'
             throw abortError
           }
-          const length = Math.min(LAN_PUSH_CHUNK_SIZE, options.totalBytes - offset)
-          const chunk = Buffer.alloc(length)
-          fs.readSync(handle, chunk, 0, length, offset)
-          const put = await this.putPushChunk({
-            peer: options.peer,
-            token: options.token,
-            sessionId,
-            offset,
-            chunk,
-            signal,
-          })
+          const length = Math.min(chunkSize, options.totalBytes - offset)
+          let put: { status: number; uploaded_bytes: number; error?: string }
+          if (this.fetchFnInjected) {
+            const chunk = Buffer.alloc(length)
+            fs.readSync(handle, chunk, 0, length, offset)
+            put = await this.putPushChunk({
+              peer: options.peer,
+              token: options.token,
+              sessionId,
+              offset,
+              chunk,
+              signal,
+            })
+          } else {
+            put = await this.putPushChunkNative({
+              peer: options.peer,
+              token: options.token,
+              sessionId,
+              filePath: options.filePath,
+              offset,
+              length,
+              signal,
+              job: options.job,
+            })
+          }
           if (put.status === 404) {
             resetUploadState()
             await ensureSession()
@@ -1061,7 +1090,7 @@ export class LanLibraryService {
         return
       }
     } finally {
-      fs.closeSync(handle)
+      if (handle >= 0) fs.closeSync(handle)
     }
   }
 
@@ -1103,10 +1132,11 @@ export class LanLibraryService {
     if (!response.ok || !body.session_id) {
       throw new Error(body.error || `初始化推送失败（HTTP ${response.status}）。`)
     }
+    const advertised = Number(body.chunk_size || LAN_PUSH_CHUNK_SIZE)
     return {
       session_id: body.session_id,
       uploaded_bytes: Number(body.uploaded_bytes || 0),
-      chunk_size: Number(body.chunk_size || LAN_PUSH_CHUNK_SIZE),
+      chunk_size: advertised > 0 ? Math.min(LAN_PUSH_CHUNK_SIZE, advertised) : LAN_PUSH_CHUNK_SIZE,
     }
   }
 
@@ -1142,6 +1172,103 @@ export class LanLibraryService {
     }
   }
 
+  private async putPushChunkNative(options: {
+    peer: { host: string; port: number }
+    token: string
+    sessionId: string
+    filePath: string
+    offset: number
+    length: number
+    signal?: AbortSignal
+    job?: InternalJob
+  }): Promise<{ status: number; uploaded_bytes: number; error?: string }> {
+    const url = `http://${options.peer.host}:${options.peer.port}/api/lan/push/${options.sessionId}/chunk`
+    const source = fs.createReadStream(options.filePath, {
+      start: options.offset,
+      end: options.offset + options.length - 1,
+      highWaterMark: LAN_IO_HIGH_WATER_MARK,
+    })
+    let sent = 0
+    const counter = new Transform({
+      transform: (chunk, _encoding, callback) => {
+        sent += chunk.length
+        if (options.job) {
+          options.job.bytesTransferred = options.offset + sent
+          options.job.bytesDownloaded = options.job.bytesTransferred
+          this.updateSpeed(options.job)
+          this.emitTransfer(options.job, false)
+        }
+        callback(null, chunk)
+      },
+    })
+    try {
+      const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        const parsed = new URL(url)
+        const req = http.request(
+          {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: `${parsed.pathname}${parsed.search}`,
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${options.token}`,
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(options.length),
+              'X-Upload-Offset': String(options.offset),
+            },
+            agent: this.httpAgent ?? undefined,
+          },
+          res => {
+            res.socket?.setNoDelay(true)
+            resolve(res)
+          },
+        )
+        req.on('socket', socket => {
+          socket.setNoDelay(true)
+        })
+        let settled = false
+        const fail = (error: Error) => {
+          if (settled) return
+          settled = true
+          req.destroy()
+          reject(error)
+        }
+        req.on('error', fail)
+        const onAbort = () => {
+          const abortError = new Error('Aborted')
+          abortError.name = 'AbortError'
+          fail(abortError)
+        }
+        if (options.signal) {
+          if (options.signal.aborted) {
+            onAbort()
+            return
+          }
+          options.signal.addEventListener('abort', onAbort, { once: true })
+          req.on('close', () => options.signal?.removeEventListener('abort', onAbort))
+        }
+        void pipeline(source, counter, req).catch(error =>
+          fail(error instanceof Error ? error : new Error(String(error))),
+        )
+        req.on('response', () => {
+          settled = true
+        })
+      })
+      const raw = await this.readNativeBody(response)
+      const body = JSON.parse(raw || '{}') as { uploaded_bytes?: number; error?: string }
+      return {
+        status: response.statusCode || 0,
+        uploaded_bytes: Number(body.uploaded_bytes || 0),
+        error: body.error,
+      }
+    } catch (error) {
+      source.destroy()
+      counter.destroy()
+      throw error
+    }
+  }
+
   private async cancelPushSession(job: InternalJob): Promise<void> {
     if (!job.pushSessionId) return
     try {
@@ -1163,20 +1290,24 @@ export class LanLibraryService {
     job?: InternalJob
     signal?: AbortSignal
   }): Promise<void> {
-    const existing = fs.existsSync(options.partPath) ? fs.statSync(options.partPath).size : 0
-    const headers: Record<string, string> = { Authorization: `Bearer ${options.token}` }
-    if (existing > 0) headers.Range = `bytes=${existing}-`
-    const response = await this.fetchFn(options.url, {
-      headers,
-      signal: options.signal ?? options.job?.abort?.signal,
-    })
-    const plan = planRangeResume(existing, response.status)
-    if (plan === 'fail') {
-      throw new Error(`下载失败（HTTP ${response.status}）。`)
+    if (!this.fetchFnInjected) {
+      await this.downloadWithNativeHttp(options)
+      return
     }
-    if (!response.body) throw new Error('远程素材没有返回内容。')
-    const totalHeader = response.headers.get('content-range')
-    const contentLength = Number(response.headers.get('content-length') || 0)
+    await this.downloadWithFetch(options)
+  }
+
+  private applyDownloadPlan(
+    options: { partPath: string; job?: InternalJob },
+    existing: number,
+    status: number,
+    totalHeader: string | null,
+    contentLength: number,
+  ): 'append' | 'restart' {
+    const plan = planRangeResume(existing, status)
+    if (plan === 'fail') {
+      throw new Error(`下载失败（HTTP ${status}）。`)
+    }
     if (options.job) {
       if (totalHeader) {
         const match = /\/(\d+)\s*$/.exec(totalHeader)
@@ -1192,26 +1323,171 @@ export class LanLibraryService {
     if (plan === 'restart' && existing > 0) {
       fs.writeFileSync(options.partPath, Buffer.alloc(0))
     }
-    const file = fs.createWriteStream(options.partPath, { flags: plan === 'append' ? 'a' : 'w' })
+    return plan
+  }
+
+  private noteDownloadedBytes(job: InternalJob | undefined, byteLength: number): void {
+    if (!job) return
+    job.bytesTransferred += byteLength
+    job.bytesDownloaded = job.bytesTransferred
+    this.updateSpeed(job)
+    this.emitTransfer(job, false)
+  }
+
+  private async downloadWithNativeHttp(options: {
+    url: string
+    token: string
+    partPath: string
+    job?: InternalJob
+    signal?: AbortSignal
+  }): Promise<void> {
+    const existing = fs.existsSync(options.partPath) ? fs.statSync(options.partPath).size : 0
+    const headers: Record<string, string> = { Authorization: `Bearer ${options.token}` }
+    if (existing > 0) headers.Range = `bytes=${existing}-`
+    const signal = options.signal ?? options.job?.abort?.signal
+    const response = await this.requestNative(options.url, { headers, signal })
+    let plan: 'append' | 'restart'
+    try {
+      plan = this.applyDownloadPlan(
+        options,
+        existing,
+        response.statusCode || 0,
+        response.headers['content-range'] ? String(response.headers['content-range']) : null,
+        Number(response.headers['content-length'] || 0),
+      )
+    } catch (error) {
+      response.resume()
+      throw error
+    }
+    const file = fs.createWriteStream(options.partPath, {
+      flags: plan === 'append' ? 'a' : 'w',
+      highWaterMark: LAN_IO_HIGH_WATER_MARK,
+    })
+    const counter = new Transform({
+      transform: (chunk, _encoding, callback) => {
+        this.noteDownloadedBytes(options.job, chunk.length)
+        callback(null, chunk)
+      },
+    })
+    const onAbort = () => {
+      response.destroy()
+      file.destroy()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      await pipeline(response, counter, file)
+    } catch (error) {
+      if (signal?.aborted) {
+        const abortError = new Error('Aborted')
+        abortError.name = 'AbortError'
+        throw abortError
+      }
+      throw error
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private async downloadWithFetch(options: {
+    url: string
+    token: string
+    partPath: string
+    job?: InternalJob
+    signal?: AbortSignal
+  }): Promise<void> {
+    const existing = fs.existsSync(options.partPath) ? fs.statSync(options.partPath).size : 0
+    const headers: Record<string, string> = { Authorization: `Bearer ${options.token}` }
+    if (existing > 0) headers.Range = `bytes=${existing}-`
+    const response = await this.fetchFn(options.url, {
+      headers,
+      signal: options.signal ?? options.job?.abort?.signal,
+    })
+    if (!response.body) throw new Error('远程素材没有返回内容。')
+    const plan = this.applyDownloadPlan(
+      options,
+      existing,
+      response.status,
+      response.headers.get('content-range'),
+      Number(response.headers.get('content-length') || 0),
+    )
+    const file = fs.createWriteStream(options.partPath, {
+      flags: plan === 'append' ? 'a' : 'w',
+      highWaterMark: LAN_IO_HIGH_WATER_MARK,
+    })
     try {
       const reader = response.body.getReader()
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
         if (!value) continue
-        await new Promise<void>((resolve, reject) => {
-          file.write(Buffer.from(value), err => (err ? reject(err) : resolve()))
-        })
-        if (options.job) {
-          options.job.bytesTransferred += value.byteLength
-          options.job.bytesDownloaded = options.job.bytesTransferred
-          this.updateSpeed(options.job)
-          this.emitTransfer(options.job, false)
-        }
+        const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+        if (!file.write(buf)) await once(file, 'drain')
+        this.noteDownloadedBytes(options.job, buf.byteLength)
       }
     } finally {
-      await new Promise<void>(resolve => file.end(() => resolve()))
+      await new Promise<void>((resolve, reject) => {
+        file.end((err: Error | null | undefined) => (err ? reject(err) : resolve()))
+      })
     }
+  }
+
+  private requestNative(
+    url: string,
+    options: {
+      method?: string
+      headers?: Record<string, string>
+      signal?: AbortSignal
+    },
+  ): Promise<http.IncomingMessage> {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(url)
+      const req = http.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: `${parsed.pathname}${parsed.search}`,
+          method: options.method || 'GET',
+          headers: options.headers,
+          agent: this.httpAgent ?? undefined,
+        },
+        res => {
+          res.socket?.setNoDelay(true)
+          resolve(res)
+        },
+      )
+      req.on('socket', socket => {
+        socket.setNoDelay(true)
+      })
+      const fail = (error: Error) => {
+        req.destroy()
+        reject(error)
+      }
+      req.on('error', fail)
+      const onAbort = () => {
+        const abortError = new Error('Aborted')
+        abortError.name = 'AbortError'
+        fail(abortError)
+      }
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onAbort()
+          return
+        }
+        options.signal.addEventListener('abort', onAbort, { once: true })
+        req.on('close', () => options.signal?.removeEventListener('abort', onAbort))
+      }
+      req.end()
+    })
+  }
+
+  private readNativeBody(response: http.IncomingMessage): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = []
+      response.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+      response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+      response.on('error', reject)
+    })
   }
 
   private updateSpeed(job: InternalJob): void {

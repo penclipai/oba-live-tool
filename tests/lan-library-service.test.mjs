@@ -603,4 +603,57 @@ test('push cancel deletes remote session and retry can restart', async () => {
   }
 })
 
+test('uploadWithResume recovers from commit 404 by re-init and re-upload', async () => {
+  const tmp = tmpStore()
+  const filePath = path.join(tmp.dir, 'commit-404.mp4')
+  const payload = Buffer.from('abcdefghijkl')
+  fs.writeFileSync(filePath, payload)
+  let uploaded = 0
+  let initCount = 0
+  let commitCount = 0
+  const service = createService(tmp.storePath, {
+    fetchFn: async (url, init = {}) => {
+      const href = String(url)
+      if (href.includes('/api/lan/push/init')) {
+        initCount += 1
+        uploaded = 0
+        return jsonResponse({
+          ok: true,
+          session_id: `sess-${initCount}`,
+          chunk_size: 4,
+          uploaded_bytes: 0,
+        })
+      }
+      if (href.includes('/chunk')) {
+        const chunk = Buffer.from(init.body)
+        uploaded += chunk.length
+        return jsonResponse({ ok: true, uploaded_bytes: uploaded })
+      }
+      if (href.includes('/commit')) {
+        commitCount += 1
+        if (commitCount === 1) {
+          return jsonResponse({ error: '推送会话不存在或已过期。' }, 404)
+        }
+        assert.equal(uploaded, payload.length)
+        return jsonResponse({ ok: true, asset: remoteAsset({ id: 'pushed-404' }) })
+      }
+      return jsonResponse({}, 404)
+    },
+  })
+  try {
+    await service.uploadWithResume({
+      peer: { host: '192.168.1.8', port: 5000 },
+      token: 'tok',
+      filePath,
+      filename: 'commit-404.mp4',
+      totalBytes: payload.length,
+      targetDirectoryId: 'default',
+    })
+    assert.equal(initCount, 2)
+    assert.equal(commitCount, 2)
+  } finally {
+    tmp.cleanup()
+  }
+})
+
 const LAN_PUSH_TEST_BYTES = 12

@@ -955,14 +955,27 @@ export class LanLibraryService {
     const signal = options.signal ?? options.job?.abort?.signal
     let sessionId = options.job?.pushSessionId || ''
     let offset = 0
-    if (sessionId) {
-      offset = options.job?.bytesTransferred || 0
-    } else {
+    let commitRecoveries = 0
+    const resetUploadState = () => {
+      sessionId = ''
+      offset = 0
+      if (options.job) {
+        options.job.pushSessionId = undefined
+        options.job.bytesTransferred = 0
+        options.job.bytesDownloaded = 0
+      }
+    }
+    const ensureSession = async () => {
+      if (sessionId) {
+        offset = options.job?.bytesTransferred || offset
+        return
+      }
       const init = await this.initPushSession(options, signal)
       sessionId = init.session_id
       offset = init.uploaded_bytes
       if (options.job) options.job.pushSessionId = sessionId
     }
+    await ensureSession()
     if (options.job) {
       options.job.bytesTransferred = offset
       options.job.bytesDownloaded = offset
@@ -970,66 +983,82 @@ export class LanLibraryService {
     }
     const handle = fs.openSync(options.filePath, 'r')
     try {
-      while (offset < options.totalBytes) {
-        if (signal?.aborted) {
-          const abortError = new Error('Aborted')
-          abortError.name = 'AbortError'
-          throw abortError
-        }
-        const length = Math.min(LAN_PUSH_CHUNK_SIZE, options.totalBytes - offset)
-        const chunk = Buffer.alloc(length)
-        fs.readSync(handle, chunk, 0, length, offset)
-        const put = await this.putPushChunk({
-          peer: options.peer,
-          token: options.token,
-          sessionId,
-          offset,
-          chunk,
-          signal,
-        })
-        if (put.status === 404) {
-          const init = await this.initPushSession(options, signal)
-          sessionId = init.session_id
-          offset = init.uploaded_bytes
-          if (options.job) options.job.pushSessionId = sessionId
-          continue
-        }
-        if (put.status === 409) {
+      while (true) {
+        while (offset < options.totalBytes) {
+          if (signal?.aborted) {
+            const abortError = new Error('Aborted')
+            abortError.name = 'AbortError'
+            throw abortError
+          }
+          const length = Math.min(LAN_PUSH_CHUNK_SIZE, options.totalBytes - offset)
+          const chunk = Buffer.alloc(length)
+          fs.readSync(handle, chunk, 0, length, offset)
+          const put = await this.putPushChunk({
+            peer: options.peer,
+            token: options.token,
+            sessionId,
+            offset,
+            chunk,
+            signal,
+          })
+          if (put.status === 404) {
+            resetUploadState()
+            await ensureSession()
+            continue
+          }
+          if (put.status === 409) {
+            offset = put.uploaded_bytes
+            if (options.job) {
+              options.job.bytesTransferred = offset
+              options.job.bytesDownloaded = offset
+            }
+            continue
+          }
+          if (put.status < 200 || put.status >= 300) {
+            throw new Error(put.error || `推送分片失败（HTTP ${put.status}）。`)
+          }
           offset = put.uploaded_bytes
+          if (options.job) {
+            options.job.bytesTransferred = offset
+            options.job.bytesDownloaded = offset
+            this.updateSpeed(options.job)
+            this.emitTransfer(options.job, false)
+          }
+        }
+        const commit = await this.fetchFn(
+          `http://${options.peer.host}:${options.peer.port}/api/lan/push/${sessionId}/commit`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${options.token}`,
+              'Content-Type': 'application/json',
+            },
+            body: '{}',
+            signal,
+          },
+        )
+        const commitBody = (await commit.json().catch(() => ({}))) as {
+          ok?: boolean
+          error?: string
+        }
+        if (commit.status === 404 && commitRecoveries < 1) {
+          commitRecoveries += 1
+          resetUploadState()
+          await ensureSession()
           if (options.job) {
             options.job.bytesTransferred = offset
             options.job.bytesDownloaded = offset
           }
           continue
         }
-        if (put.status < 200 || put.status >= 300) {
-          throw new Error(put.error || `推送分片失败（HTTP ${put.status}）。`)
+        if (!commit.ok) {
+          throw new Error(commitBody.error || `提交推送失败（HTTP ${commit.status}）。`)
         }
-        offset = put.uploaded_bytes
-        if (options.job) {
-          options.job.bytesTransferred = offset
-          options.job.bytesDownloaded = offset
-          this.updateSpeed(options.job)
-          this.emitTransfer(options.job, false)
-        }
+        return
       }
     } finally {
       fs.closeSync(handle)
     }
-    const commit = await this.fetchFn(
-      `http://${options.peer.host}:${options.peer.port}/api/lan/push/${sessionId}/commit`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${options.token}`,
-          'Content-Type': 'application/json',
-        },
-        body: '{}',
-        signal,
-      },
-    )
-    const commitBody = (await commit.json().catch(() => ({}))) as { ok?: boolean; error?: string }
-    if (!commit.ok) throw new Error(commitBody.error || `提交推送失败（HTTP ${commit.status}）。`)
   }
 
   private async initPushSession(

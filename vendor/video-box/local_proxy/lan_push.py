@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from local_proxy.assets import SCAN_MEDIA_EXTENSIONS
 
@@ -15,6 +16,7 @@ PUSH_CHUNK_SIZE = 4 * 1024 * 1024
 PUSH_SESSION_TTL_SEC = 30 * 60
 MAX_PUSH_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_PUSH_TOTAL_BYTES = 64 * 1024 * 1024 * 1024
+PUSH_PART_GLOB = ".oba-push-*.oba.part"
 _UNSAFE_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -59,14 +61,30 @@ def unique_destination_path(directory: Path, filename: str) -> Path:
 
 
 class LanPushStore:
-    """In-memory chunked LAN push sessions with TTL cleanup."""
+    """Chunked LAN push sessions with persisted temp-file ownership."""
 
-    def __init__(self) -> None:
+    def __init__(self, data_dir: Path | None = None) -> None:
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._data_dir = Path(data_dir) if data_dir else None
+        self._library_dirs: list[Path] = []
+        self._list_library_dirs: Callable[[], list[Path]] | None = None
 
-    def rebind(self) -> None:
-        self.cleanup_all()
+    def rebind(
+        self,
+        data_dir: Path | None = None,
+        library_dirs: list[Path] | None = None,
+        list_library_dirs: Callable[[], list[Path]] | None = None,
+    ) -> None:
+        with self._lock:
+            if data_dir is not None:
+                self._data_dir = Path(data_dir)
+            if library_dirs is not None:
+                self._library_dirs = [Path(item) for item in library_dirs]
+            if list_library_dirs is not None:
+                self._list_library_dirs = list_library_dirs
+            self._sessions = {}
+        self.sweep_orphaned_parts()
 
     def cleanup_expired(self, now: float | None = None) -> int:
         stamp = time.time() if now is None else now
@@ -80,12 +98,54 @@ class LanPushStore:
             for session_id in expired:
                 self._drop_session_locked(session_id)
                 removed += 1
+            if expired:
+                self._persist_locked()
+        self.sweep_orphaned_parts()
         return removed
 
     def cleanup_all(self) -> None:
         with self._lock:
             for session_id in list(self._sessions):
                 self._drop_session_locked(session_id)
+            self._persist_locked()
+        self.sweep_orphaned_parts()
+
+    def sweep_orphaned_parts(self) -> int:
+        removed = 0
+        with self._lock:
+            active_parts = {
+                str(Path(str(session.get("part_path") or "")).resolve())
+                for session in self._sessions.values()
+                if session.get("part_path")
+            }
+            persisted = self._load_manifest_locked()
+            candidates: set[Path] = set()
+            for item in persisted:
+                part = Path(str(item.get("part_path") or ""))
+                if part.name:
+                    candidates.add(part)
+                target = Path(str(item.get("target_dir") or ""))
+                if target.is_dir():
+                    candidates.update(target.glob(PUSH_PART_GLOB))
+            for directory in self._iter_library_dirs_locked():
+                if directory.is_dir():
+                    candidates.update(directory.glob(PUSH_PART_GLOB))
+            for part_path in candidates:
+                try:
+                    resolved = str(part_path.resolve())
+                except OSError:
+                    resolved = str(part_path)
+                if resolved in active_parts:
+                    continue
+                try:
+                    if part_path.is_file():
+                        part_path.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+            if not self._sessions:
+                self._write_manifest_locked([])
+        return removed
 
     def init_session(
         self,
@@ -124,6 +184,7 @@ class LanPushStore:
         }
         with self._lock:
             self._sessions[session_id] = session
+            self._persist_locked()
         return {
             "ok": True,
             "session_id": session_id,
@@ -155,6 +216,7 @@ class LanPushStore:
                 handle.write(data)
             uploaded = current + len(data)
             session["updated_at"] = time.time()
+            self._persist_locked()
             return {"ok": True, "uploaded_bytes": uploaded}
 
     def commit_session(self, session_id: str, *, client_id: str) -> dict[str, Any]:
@@ -176,6 +238,7 @@ class LanPushStore:
                 "filename": str(session["filename"]),
             }
             self._sessions.pop(session_id, None)
+            self._persist_locked()
             return payload
 
     def cancel_session(self, session_id: str, *, client_id: str) -> dict[str, Any]:
@@ -183,6 +246,7 @@ class LanPushStore:
         with self._lock:
             self._require_session_locked(session_id, client_id)
             self._drop_session_locked(session_id)
+            self._persist_locked()
         return {"ok": True, "session_id": session_id}
 
     def uploaded_bytes(self, session_id: str, *, client_id: str) -> int:
@@ -209,3 +273,58 @@ class LanPushStore:
                 part_path.unlink()
         except OSError:
             pass
+
+    def _manifest_path(self) -> Path | None:
+        if self._data_dir is None:
+            return None
+        return self._data_dir / "recorder" / "lan_push_sessions.json"
+
+    def _persist_locked(self) -> None:
+        self._write_manifest_locked(list(self._sessions.values()))
+
+    def _write_manifest_locked(self, sessions: list[dict[str, Any]]) -> None:
+        path = self._manifest_path()
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = [
+            {
+                "session_id": str(item.get("session_id") or ""),
+                "part_path": str(item.get("part_path") or ""),
+                "target_dir": str(item.get("target_dir") or ""),
+                "updated_at": float(item.get("updated_at") or 0.0),
+            }
+            for item in sessions
+        ]
+        tmp_path = path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, path)
+
+    def _load_manifest_locked(self) -> list[dict[str, Any]]:
+        path = self._manifest_path()
+        if path is None or not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8") or "[]")
+        except (OSError, ValueError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if isinstance(item, dict)]
+
+    def _iter_library_dirs_locked(self) -> list[Path]:
+        dirs = list(self._library_dirs)
+        if self._list_library_dirs is not None:
+            try:
+                dirs.extend(Path(item) for item in self._list_library_dirs())
+            except Exception:
+                pass
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for item in dirs:
+            key = str(item)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
+        return unique

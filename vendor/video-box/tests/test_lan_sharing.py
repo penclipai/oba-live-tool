@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 import local_proxy.server as server_module
 from local_proxy.assets import MediaAsset
+from local_proxy.lan_push import LanPushStore
 from local_proxy.lan_sharing import hash_token
 from local_proxy.server import LocalProxyHandler
 
@@ -686,6 +687,64 @@ class LanSharingApiTests(unittest.TestCase):
         self.assertEqual(HTTPStatus.OK, status)
         self.assertTrue(cancelled["ok"])
         self.assertFalse(cancel_part.exists())
+
+    def test_trash_asset_reconciles_partial_companion_failure(self) -> None:
+        media = _write_mp4(self.recordings / "with-raw.mp4")
+        imported = server_module.ASSET_STORE.import_files([str(media)])
+        asset = imported["imported"][0]
+        raw_path = self.recordings / "with-raw.ts"
+        raw_path.write_bytes(b"raw-companion")
+        stored = server_module.ASSET_STORE._assets[asset["id"]]
+        stored.raw_path = str(raw_path)
+
+        original_move = server_module.ASSET_STORE._move_path_to_trash
+
+        def flaky_move(file_path: str) -> None:
+            if Path(file_path) == media:
+                raise OSError("locked")
+            original_move(file_path)
+
+        server_module.ASSET_STORE._move_path_to_trash = flaky_move  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                server_module.ASSET_STORE.trash_asset(asset["id"])
+            self.assertIn("回收站", str(raised.exception))
+        finally:
+            server_module.ASSET_STORE._move_path_to_trash = original_move  # type: ignore[method-assign]
+
+        remaining = server_module.ASSET_STORE.get_asset(asset["id"])
+        self.assertEqual(asset["id"], remaining["id"])
+        self.assertTrue(media.is_file())
+        self.assertFalse(raw_path.is_file())
+        self.assertNotEqual(str(raw_path), str(remaining.get("raw_path") or ""))
+        self.assertIn("部分删除", str(remaining.get("post_error") or ""))
+
+    def test_rebind_sweeps_orphaned_push_part_files(self) -> None:
+        orphan = self.recordings / ".oba-push-deadbeef.oba.part"
+        orphan.write_bytes(b"partial-upload")
+        manifest = self.root / "recorder" / "lan_push_sessions.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(
+            json.dumps(
+                [
+                    {
+                        "session_id": "deadbeef",
+                        "part_path": str(orphan),
+                        "target_dir": str(self.recordings),
+                        "updated_at": time.time(),
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        restarted = LanPushStore(self.root)
+        restarted.rebind(
+            self.root,
+            library_dirs=[self.recordings],
+        )
+        self.assertFalse(orphan.exists())
+        leftover = json.loads(manifest.read_text(encoding="utf-8") or "[]")
+        self.assertEqual([], leftover)
 
 
 if __name__ == "__main__":

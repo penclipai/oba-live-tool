@@ -4081,7 +4081,16 @@ class AssetStore:
                 except OSError:
                     failed.append(file_path)
             if failed:
-                self.abort_delete_asset(asset_id, lease_id=lease_id)
+                if trashed:
+                    self.commit_delete_asset(
+                        asset_id,
+                        lease_id=lease_id,
+                        permanent=False,
+                        trashed_paths=trashed,
+                        failed_paths=failed,
+                    )
+                else:
+                    self.abort_delete_asset(asset_id, lease_id=lease_id)
                 raise RuntimeError("部分素材文件无法移至回收站。")
             return self.commit_delete_asset(
                 asset_id,

@@ -566,7 +566,14 @@ def configure_data_dir(value: str) -> None:
     NOTIFIER.rebind(PROJECT_ROOT, CONFIG_DIR)
     RECORDER.rebind(PROJECT_ROOT)
     LAN_SHARING.rebind(PROJECT_ROOT)
-    LAN_PUSH.rebind()
+    LAN_PUSH.rebind(
+        PROJECT_ROOT,
+        list_library_dirs=lambda: [
+            Path(str(item.get("path") or ""))
+            for item in ASSET_STORE.list_directories()
+            if item.get("path")
+        ],
+    )
     PREVIEW.stop_all()
     LAN_PREVIEW.stop_all()
 
@@ -1783,7 +1790,7 @@ LAN_PREVIEW = PreviewManager(
     max_sessions=MAX_LAN_PREVIEW_SESSIONS,
 )
 LAN_SHARING = LanSharingStore(PROJECT_ROOT)
-LAN_PUSH = LanPushStore()
+LAN_PUSH = LanPushStore(PROJECT_ROOT)
 
 
 def terminate_process(process: subprocess.Popen[bytes]) -> None:

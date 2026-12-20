@@ -259,6 +259,62 @@ class LiveThumbnailTests(unittest.TestCase):
             thread.join(timeout=2.0)
             self.assertFalse(thread.is_alive())
 
+    def _split_session(self) -> tuple[Path, Path, Path]:
+        session = self._data_dir / ".oba_session_split"
+        session.mkdir()
+        first = session / "anchor_000.ts"
+        second = session / "anchor_001.ts"
+        return session, first, second
+
+    def test_split_recording_uses_later_segment_when_first_is_too_small(self) -> None:
+        _session, first, second = self._split_session()
+        first.write_bytes(b"tiny-segment" * 100)
+        _write_ts(self.ffmpeg, second)
+        self.assertLess(first.stat().st_size, LIVE_THUMB_MIN_BYTES)
+        self.assertGreaterEqual(second.stat().st_size, LIVE_THUMB_MIN_BYTES)
+        writing = self._begin(first)
+        extracted_from: list[Path] = []
+        original = self.store.extract_thumbnail_live
+
+        def tracking_extract(source: Path, asset_id: str) -> Path | None:
+            extracted_from.append(source)
+            return original(source, asset_id)
+
+        with patch.object(self.store, "extract_thumbnail_live", side_effect=tracking_extract):
+            self.store._run_live_thumb_round()
+        public = self.store.get_asset(writing.id)
+        self.assertEqual([second], extracted_from)
+        self.assertTrue(public["has_thumb"])
+        self.assertIn("?v=", public["thumb_url"])
+        self.assertNotIn(writing.id, self.store._live_thumb_backoff)
+
+    def test_split_recording_falls_back_when_first_segment_extract_fails(self) -> None:
+        _session, first, second = self._split_session()
+        _write_ts(self.ffmpeg, first)
+        _write_ts(self.ffmpeg, second)
+        self.assertGreaterEqual(first.stat().st_size, LIVE_THUMB_MIN_BYTES)
+        self.assertGreaterEqual(second.stat().st_size, LIVE_THUMB_MIN_BYTES)
+        writing = self._begin(first)
+        thumb = self.store._thumbs_dir / f"{writing.id}.jpg"
+        extracted_from: list[Path] = []
+
+        def fake_extract(source: Path, _asset_id: str) -> Path | None:
+            extracted_from.append(source)
+            if source == first:
+                return None
+            self.store._thumbs_dir.mkdir(parents=True, exist_ok=True)
+            thumb.write_bytes(b"jpeg-from-001")
+            return thumb
+
+        with patch.object(self.store, "extract_thumbnail_live", side_effect=fake_extract):
+            launched = self.store._try_live_thumb(writing.id)
+        public = self.store.get_asset(writing.id)
+        self.assertTrue(launched)
+        self.assertEqual([first, second], extracted_from)
+        self.assertTrue(public["has_thumb"])
+        self.assertEqual(str(thumb), public["thumb_path"])
+        self.assertNotIn(writing.id, self.store._live_thumb_backoff)
+
     def test_background_worker_publishes_cover_without_manual_round(self) -> None:
         raw = _write_ts(self.ffmpeg, self._data_dir / "bg.ts")
         writing = self._begin(raw, start_worker=True)

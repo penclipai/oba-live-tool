@@ -1638,6 +1638,16 @@ class AssetStore:
                 # One ffmpeg at a time so recording writers are never starved.
                 return
 
+    def _eligible_live_thumb_sources(self, file_path: str) -> list[Path]:
+        eligible: list[Path] = []
+        for source in list_preview_sources(file_path):
+            try:
+                if source.is_file() and source.stat().st_size >= LIVE_THUMB_MIN_BYTES:
+                    eligible.append(source)
+            except OSError:
+                continue
+        return eligible
+
     def _try_live_thumb(self, asset_id: str) -> bool:
         with self._lock:
             asset = self._assets.get(asset_id)
@@ -1648,16 +1658,18 @@ class AssetStore:
             if asset.id in self._live_thumb_done:
                 return False
             file_path = asset.file_path
-        sources = list_preview_sources(file_path)
-        if not sources:
+        eligible = self._eligible_live_thumb_sources(file_path)
+        if not eligible:
             return False
-        source = sources[0]
-        try:
-            if not source.is_file() or source.stat().st_size < LIVE_THUMB_MIN_BYTES:
-                return False
-        except OSError:
-            return False
-        thumb = self.extract_thumbnail_live(source, asset_id)
+        launched = False
+        thumb: Path | None = None
+        for source in eligible:
+            if self._live_thumb_stop.is_set():
+                return launched
+            launched = True
+            thumb = self.extract_thumbnail_live(source, asset_id)
+            if thumb is not None:
+                break
         if thumb is None:
             with self._lock:
                 current = self._assets.get(asset_id)

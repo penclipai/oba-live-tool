@@ -87,6 +87,7 @@ export const IPC_CHANNELS = {
       updateDirectory: 'tasks:recorder:updateDirectory',
       removeDirectory: 'tasks:recorder:removeDirectory',
       scanDirectories: 'tasks:recorder:scanDirectories',
+      setRecordingDirectory: 'tasks:recorder:setRecordingDirectory',
       selectDirectory: 'tasks:recorder:selectDirectory',
       openDirectory: 'tasks:recorder:openDirectory',
       createSubfolder: 'tasks:recorder:createSubfolder',

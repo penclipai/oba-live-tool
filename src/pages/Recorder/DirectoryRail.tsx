@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  Radio,
   RefreshCw,
   Scissors,
   Star,
@@ -35,6 +36,12 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useRecorderStore } from '@/hooks/useRecorderStore'
 import { cn } from '@/lib/utils'
+import {
+  canRemoveLibraryDirectory,
+  directoryDiskTone,
+  formatDirectoryDiskTooltip,
+  formatDirectoryFreeSpace,
+} from './recorderModel'
 
 const railItemClass =
   'flex h-8 w-full items-center rounded-md text-[13px] leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
@@ -57,6 +64,7 @@ interface DirectoryRailProps {
   }) => void
   onRenameDirectory: (dir: AssetDirectoryInfo) => void
   onRemoveDirectory: (dir: AssetDirectoryInfo) => void
+  onSetRecordingDirectory: (dir: AssetDirectoryInfo) => void
   onOpenLocalDir: (path: string) => void
   onCreateSubfolder: (parentPath: string) => void
   onRenameSubfolder: (folder: AssetSubfolderNode) => void
@@ -76,6 +84,7 @@ export function DirectoryRail({
   onScan,
   onRenameDirectory,
   onRemoveDirectory,
+  onSetRecordingDirectory,
   onOpenLocalDir,
   onCreateSubfolder,
   onRenameSubfolder,
@@ -218,14 +227,14 @@ export function DirectoryRail({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-foreground"
-                    aria-label="添加素材目录"
+                    aria-label="添加素材库路径"
                     onClick={onAddDirectory}
                     data-testid="add-directory-btn"
                   >
                     <Plus className="h-3.5 w-3.5" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>添加素材目录</TooltipContent>
+                <TooltipContent>添加素材库路径</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -257,6 +266,9 @@ export function DirectoryRail({
             const isExpanded = !collapsedDirs[dir.id]
             const hasSubfolders = dir.subfolders.length > 0
             const rootMenuId = `dir:${dir.id}`
+            const diskTone = directoryDiskTone(dir.accessible ? dir.disk_state : 'unavailable')
+            const diskLabel = formatDirectoryFreeSpace(dir)
+            const diskTooltip = formatDirectoryDiskTooltip(dir)
 
             return (
               <div key={dir.id} className="space-y-0.5">
@@ -267,7 +279,7 @@ export function DirectoryRail({
                       {...buildDropHandlers(dir.path, dir.accessible)}
                       className={cn(
                         railItemClass,
-                        'group gap-1 pr-1 pl-1',
+                        'group h-auto min-h-8 gap-1 py-1 pr-1 pl-1',
                         dropTargetPath === dir.path
                           ? railItemDropClass
                           : isRootSelected
@@ -304,17 +316,44 @@ export function DirectoryRail({
                           })
                         }
                         className="flex h-full min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        title={diskTooltip}
                       >
                         <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        <span className="truncate">{dir.name}</span>
-                        {!dir.accessible && (
-                          <Badge
-                            variant="outline"
-                            className="h-5 shrink-0 px-1.5 text-xs font-normal text-muted-foreground"
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate">{dir.name}</span>
+                            {dir.is_default && (
+                              <Badge
+                                variant="outline"
+                                className="h-5 shrink-0 px-1.5 text-xs font-normal text-muted-foreground"
+                                data-testid={`recording-dir-badge-${dir.id}`}
+                              >
+                                录制目录
+                              </Badge>
+                            )}
+                            {!dir.accessible && (
+                              <Badge
+                                variant="outline"
+                                className="h-5 shrink-0 px-1.5 text-xs font-normal text-muted-foreground"
+                              >
+                                离线
+                              </Badge>
+                            )}
+                          </span>
+                          <span
+                            className={cn(
+                              'truncate text-xs font-normal',
+                              diskTone === 'critical'
+                                ? 'text-red-600 dark:text-red-400'
+                                : diskTone === 'low'
+                                  ? 'text-amber-700 dark:text-amber-300'
+                                  : 'text-muted-foreground',
+                            )}
+                            data-testid={`directory-disk-${dir.id}`}
                           >
-                            离线
-                          </Badge>
-                        )}
+                            {diskLabel}
+                          </span>
+                        </span>
                       </button>
 
                       {dropTargetPath === dir.path ? (
@@ -393,7 +432,21 @@ export function DirectoryRail({
                           {!dir.is_default && (
                             <button
                               type="button"
+                              className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left hover:bg-accent"
+                              onClick={() => {
+                                setMenuKey(null)
+                                onSetRecordingDirectory(dir)
+                              }}
+                            >
+                              <Radio className="h-3.5 w-3.5" />
+                              设为录制目录
+                            </button>
+                          )}
+                          {canRemoveLibraryDirectory(dir) ? (
+                            <button
+                              type="button"
                               className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left text-destructive hover:bg-destructive/10"
+                              title="仅从素材库移除索引，不会删除磁盘文件"
                               onClick={() => {
                                 setMenuKey(null)
                                 onRemoveDirectory(dir)
@@ -402,6 +455,13 @@ export function DirectoryRail({
                               <Trash2 className="h-3.5 w-3.5" />
                               移出素材库（不删文件）
                             </button>
+                          ) : (
+                            <div
+                              className="px-2 py-1.5 text-xs text-muted-foreground"
+                              title="当前录制目录不能移出，请先将其他路径设为录制目录"
+                            >
+                              录制目录不可移出
+                            </div>
                           )}
                         </PopoverContent>
                       </Popover>
@@ -430,6 +490,12 @@ export function DirectoryRail({
                       重命名显示名称
                     </ContextMenuItem>
                     {!dir.is_default && (
+                      <ContextMenuItem onClick={() => onSetRecordingDirectory(dir)}>
+                        <Radio className="mr-2 h-3.5 w-3.5" />
+                        设为录制目录
+                      </ContextMenuItem>
+                    )}
+                    {canRemoveLibraryDirectory(dir) ? (
                       <>
                         <ContextMenuSeparator />
                         <ContextMenuItem
@@ -440,6 +506,13 @@ export function DirectoryRail({
                           移出素材库（不删文件）
                         </ContextMenuItem>
                       </>
+                    ) : (
+                      <ContextMenuItem
+                        disabled
+                        title="当前录制目录不能移出，请先将其他路径设为录制目录"
+                      >
+                        录制目录不可移出
+                      </ContextMenuItem>
                     )}
                   </ContextMenuContent>
                 </ContextMenu>

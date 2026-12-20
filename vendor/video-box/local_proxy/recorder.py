@@ -264,7 +264,10 @@ class RecorderManager:
         self._events: list[dict[str, Any]] = []
 
         self._load_all_locked()
-        self._assets.set_default_directory(self._effective_save_dir())
+        self._assets.set_default_directory(
+            self._effective_save_dir(),
+            preserve_previous=self._assets._directories_loaded_from_disk,
+        )
         if self._notifier is not None:
             self._notifier.set_log_callback(
                 lambda level, msg, room_id="": self.log(level, msg, room_id, category="notify")
@@ -293,7 +296,10 @@ class RecorderManager:
             self._logs = []
             self._events = []
             self._load_all_locked()
-            self._assets.set_default_directory(self._effective_save_dir())
+            self._assets.set_default_directory(
+                self._effective_save_dir(),
+                preserve_previous=self._assets._directories_loaded_from_disk,
+            )
 
     def _default_save_dir(self) -> Path:
         return self._data_dir / "recordings"
@@ -549,7 +555,10 @@ class RecorderManager:
                 task.bytes_written = 0
                 task.bitrate_bps = 0
             should_resume = self._has_active_watch_tasks_locked() and not self._shutting_down
-        self._assets.set_default_directory(save_dir)
+        self._assets.set_default_directory(
+            save_dir,
+            preserve_previous=self._assets._directories_loaded_from_disk,
+        )
         recovered = self._assets.reconcile_on_startup(self._assets.all_directory_paths())
         pending_remux_jobs = self._assets.pop_pending_remux_jobs()
         if pending_remux_jobs:
@@ -610,10 +619,23 @@ class RecorderManager:
             self.settings = next_settings
             self._save_settings_locked()
             effective_dir = self._effective_save_dir()
-        self._assets.set_default_directory(effective_dir)
+        switch_info = self._assets.set_default_directory(effective_dir)
         self.log("info", "录制设置已保存。")
         self._monitor_wake.set()
-        return self.snapshot()
+        snapshot = self.snapshot()
+        snapshot["preserved_directory"] = switch_info.get("preserved_directory")
+        snapshot["recording_directory"] = switch_info.get("recording_directory")
+        return snapshot
+
+    def set_recording_directory(self, directory_id: str) -> dict[str, Any]:
+        cleaned = (directory_id or "").strip()
+        if not cleaned:
+            raise ValueError("缺少目录 ID。")
+        path = self._assets.directory_path_by_id(cleaned)
+        snapshot = self.update_settings({"save_dir": path})
+        snapshot["directories"] = self._assets.list_directories()
+        snapshot["unmanaged_assets"] = self._assets.unmanaged_assets_summary()
+        return snapshot
 
     def add_tasks(self, items: list[dict[str, Any]]) -> dict[str, Any]:
         added = 0

@@ -271,6 +271,7 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.recorder.listDirectories]: () => Promise<{
     ok: boolean
     directories: AssetDirectoryInfo[]
+    unmanaged_assets?: UnmanagedAssetsInfo
     error?: string
   }>
   [IPC_CHANNELS.tasks.recorder.addDirectory]: (payload: {
@@ -308,6 +309,14 @@ export interface IpcChannels {
     ok: boolean
     scan?: AssetScanSummary
     directories?: AssetDirectoryInfo[]
+    error?: string
+  }>
+  [IPC_CHANNELS.tasks.recorder.setRecordingDirectory]: (directoryId: string) => Promise<{
+    ok: boolean
+    snapshot?: RecorderSnapshot
+    directories?: AssetDirectoryInfo[]
+    preserved_directory?: PreservedDirectoryInfo | null
+    unmanaged_assets?: UnmanagedAssetsInfo
     error?: string
   }>
   [IPC_CHANNELS.tasks.recorder.selectDirectory]: () => Promise<{
@@ -747,6 +756,9 @@ export interface RecorderSnapshot {
   assets_revision?: number
   directory_count?: number
   missing_asset_count?: number
+  unmanaged_assets?: UnmanagedAssetsInfo
+  preserved_directory?: PreservedDirectoryInfo | null
+  recording_directory?: PreservedDirectoryInfo | null
   disk: RecorderDiskInfo
   settings: RecorderSettings
   shared_cookies: Record<string, boolean>
@@ -804,6 +816,20 @@ export interface AssetDirectoryInfo {
   created_at: number
   last_scanned_at: number
   subfolders: AssetSubfolderNode[]
+  disk_free_bytes?: number | null
+  disk_total_bytes?: number | null
+  disk_state?: 'ok' | 'low' | 'critical' | 'unavailable'
+}
+
+export interface UnmanagedAssetsInfo {
+  count: number
+  suggested_paths: string[]
+}
+
+export interface PreservedDirectoryInfo {
+  id: string
+  name: string
+  path: string
 }
 
 export interface AssetScanSummary {

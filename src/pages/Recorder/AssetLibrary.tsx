@@ -110,9 +110,12 @@ import {
   formatAssetSubtitleShort,
   formatBytes,
   formatDurationSec,
+  formatRecordingDirectorySwitchToast,
   formatResolutionLabel,
   formatScanSummaryToast,
+  shouldShowUnmanagedAssetsBanner,
   toggleAssetColumnSort,
+  unmanagedAssetsBannerKey,
   updateAssetSelection,
 } from './recorderModel'
 import {
@@ -326,6 +329,7 @@ export function AssetLibrary({
   onScan,
 }: AssetLibraryProps) {
   const { toast } = useToast()
+  const unmanagedAssets = useRecorderStore(state => state.unmanagedAssets)
   const viewMode = useRecorderStore(state => state.assetViewMode)
   const setViewMode = useRecorderStore(state => state.setAssetViewMode)
   const assetGridSize = useRecorderStore(state => state.assetGridSize)
@@ -348,6 +352,8 @@ export function AssetLibrary({
   const [promptBusy, setPromptBusy] = useState(false)
   const [moveTargetIds, setMoveTargetIds] = useState<string[] | null>(null)
   const [removeDirTarget, setRemoveDirTarget] = useState<AssetDirectoryInfo | null>(null)
+  const [dismissedUnmanagedKey, setDismissedUnmanagedKey] = useState<string | null>(null)
+  const [recoveringUnmanaged, setRecoveringUnmanaged] = useState(false)
   const [deleteSubTarget, setDeleteSubTarget] = useState<AssetSubfolderNode | null>(null)
   const [singleDeleteTarget, setSingleDeleteTarget] = useState<MediaAsset | null>(null)
   const [permanentDelete, setPermanentDelete] = useState<
@@ -704,6 +710,50 @@ export function AssetLibrary({
       return
     }
     toast.success(formatScanSummaryToast(summary))
+  }
+
+  const handleSetRecordingDirectory = async (dir: AssetDirectoryInfo) => {
+    const res = await window.ipcRenderer.invoke(
+      IPC_CHANNELS.tasks.recorder.setRecordingDirectory,
+      dir.id,
+    )
+    if (!res.ok) {
+      toast.error(res.error || '切换录制目录失败')
+      return
+    }
+    toast.success(
+      formatRecordingDirectorySwitchToast(
+        res.snapshot?.settings.save_dir || dir.path,
+        res.preserved_directory,
+      ),
+    )
+    await onRefresh()
+  }
+
+  const handleRecoverUnmanagedAssets = async () => {
+    if (recoveringUnmanaged || unmanagedAssets.suggested_paths.length === 0) return
+    setRecoveringUnmanaged(true)
+    try {
+      let added = 0
+      for (const suggestedPath of unmanagedAssets.suggested_paths) {
+        const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.addDirectory, {
+          path: suggestedPath,
+          auto_scan: true,
+        })
+        if (!res.ok) {
+          toast.error(res.error || `无法将「${suggestedPath}」加入素材库`)
+          continue
+        }
+        added += 1
+      }
+      if (added > 0) {
+        toast.success(`已将 ${added} 个历史目录加入素材库`)
+        setDismissedUnmanagedKey(unmanagedAssetsBannerKey(unmanagedAssets))
+        await onRefresh()
+      }
+    } finally {
+      setRecoveringUnmanaged(false)
+    }
   }
 
   const handleAddDirectory = async () => {
@@ -1285,6 +1335,7 @@ export function AssetLibrary({
         onScan={payload => void handleScan(payload)}
         onRenameDirectory={dir => setPromptModal({ kind: 'rename_directory', dir })}
         onRemoveDirectory={dir => setRemoveDirTarget(dir)}
+        onSetRecordingDirectory={dir => void handleSetRecordingDirectory(dir)}
         onOpenLocalDir={path => void handleOpenLocalDir(path)}
         onCreateSubfolder={parentPath => setPromptModal({ kind: 'create_subfolder', parentPath })}
         onRenameSubfolder={folder => setPromptModal({ kind: 'rename_subfolder', folder })}
@@ -1300,6 +1351,41 @@ export function AssetLibrary({
         )}
         data-testid="asset-results-panel"
       >
+        {shouldShowUnmanagedAssetsBanner(unmanagedAssets, dismissedUnmanagedKey) && (
+          <div
+            className="mx-2 mt-2 flex items-start justify-between gap-3 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
+            data-testid="unmanaged-assets-banner"
+          >
+            <div className="min-w-0 space-y-1">
+              <div className="font-medium">
+                发现 {unmanagedAssets.count} 个历史素材位于未纳管目录，可一键加入素材库统一管理
+              </div>
+              <div className="truncate text-amber-800/80 dark:text-amber-100/80">
+                {unmanagedAssets.suggested_paths.join(' · ')}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={recoveringUnmanaged}
+                onClick={() => void handleRecoverUnmanagedAssets()}
+              >
+                加入素材库
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                aria-label="关闭未纳管素材提示"
+                onClick={() => setDismissedUnmanagedKey(unmanagedAssetsBannerKey(unmanagedAssets))}
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </div>
+        )}
         <TooltipProvider delayDuration={300}>
           <div className="shrink-0 space-y-2 px-2 pt-2.5 pb-2">
             <div className="flex min-h-8 items-center justify-between gap-3">

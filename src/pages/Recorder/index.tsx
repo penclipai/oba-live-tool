@@ -682,7 +682,7 @@ export default function Recorder() {
         onEnsureReady={handleEnsureReady}
         onOpenChange={setSettingsOpen}
         onSaved={async () => {
-          await pollOnce()
+          await Promise.all([pollOnce(), refreshDirectories(), refreshAssets()])
         }}
       />
     </div>

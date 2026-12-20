@@ -1306,3 +1306,31 @@ test('writing preview seek resumes playback after remount and commits the slider
   assert.ok(inspectorSrc.includes('onRateChange={() => syncPreviewMediaPrefs(audioRef.current)}'))
   assert.ok(inspectorSrc.includes('inspector-preview-seek-time'))
 })
+
+test('LAN library posters stay quiet: no persistent copy/send buttons, dock and hover actions remain accessible', () => {
+  const recorderDir = path.join(repoRoot, 'src/pages/Recorder')
+  const remoteSrc = fs.readFileSync(path.join(recorderDir, 'RemoteAssetLibrary.tsx'), 'utf8')
+  const assetLibSrc = fs.readFileSync(path.join(recorderDir, 'AssetLibrary.tsx'), 'utf8')
+  const queueSrc = fs.readFileSync(path.join(recorderDir, 'LanTransferQueue.tsx'), 'utf8')
+
+  assert.equal(remoteSrc.includes('复制所选到本机'), false)
+  assert.equal(remoteSrc.includes('可管理（已授权编辑/删除）'), false)
+  assert.ok(remoteSrc.includes('data-testid="lan-remote-selection-bar"'))
+  assert.ok(remoteSrc.includes('role="toolbar"'))
+  assert.ok(remoteSrc.includes('aria-label="复制到本机"'))
+  assert.ok(remoteSrc.includes('更多操作'))
+  assert.ok(remoteSrc.includes('[@media(hover:none)]:opacity-100'))
+  assert.ok(remoteSrc.includes('StatusDot'))
+  assert.ok(remoteSrc.includes('min-w-0 flex-1'))
+  assert.ok(remoteSrc.includes('shrink-0'))
+  assert.ok(remoteSrc.includes('ring-primary'))
+  assert.ok(remoteSrc.includes('ContextMenu'))
+
+  assert.equal(assetLibSrc.includes('mr-1 h-3 w-3'), false)
+  assert.ok(assetLibSrc.includes('aria-label="发送到局域网设备"'))
+  assert.ok(assetLibSrc.includes("label: '发送到局域网设备'"))
+
+  assert.ok(queueSrc.includes('font-mono'))
+  assert.ok(queueSrc.includes('tabular-nums'))
+  assert.ok(queueSrc.includes('StatusDot'))
+})

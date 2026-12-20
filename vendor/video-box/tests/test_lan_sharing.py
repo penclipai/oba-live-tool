@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from http import HTTPStatus
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import MethodType
@@ -15,7 +16,7 @@ from urllib.request import Request, urlopen
 
 import local_proxy.server as server_module
 from local_proxy.assets import MediaAsset
-from local_proxy.lan_push import LanPushStore
+from local_proxy.lan_push import MAX_PUSH_CHUNK_BYTES, PUSH_CHUNK_SIZE, LanPushStore
 from local_proxy.lan_sharing import hash_token
 from local_proxy.server import LocalProxyHandler
 
@@ -601,7 +602,9 @@ class LanSharingApiTests(unittest.TestCase):
         self.assertTrue(init["ok"])
         session_id = str(init["session_id"])
         self.assertEqual(0, init["uploaded_bytes"])
-        self.assertGreater(int(init["chunk_size"]), 0)
+        self.assertEqual(PUSH_CHUNK_SIZE, int(init["chunk_size"]))
+        self.assertEqual(16 * 1024 * 1024, PUSH_CHUNK_SIZE)
+        self.assertEqual(PUSH_CHUNK_SIZE, MAX_PUSH_CHUNK_BYTES)
 
         first = payload[:16]
         rest = payload[16:]
@@ -773,6 +776,82 @@ class LanSharingApiTests(unittest.TestCase):
         self.assertFalse(orphan.exists())
         leftover = json.loads(manifest.read_text(encoding="utf-8") or "[]")
         self.assertEqual([], leftover)
+
+    def test_http11_keep_alive_reuses_connection_for_lan_json(self) -> None:
+        self._enable_sharing()
+        token = self._pair()
+        parsed = self.base.replace("http://", "").split(":")
+        conn = HTTPConnection(parsed[0], int(parsed[1]), timeout=10)
+        try:
+            conn.request("GET", "/api/lan/ping")
+            first = conn.getresponse()
+            self.assertEqual(HTTPStatus.OK, first.status)
+            self.assertEqual(11, first.version)
+            self.assertTrue(first.getheader("Content-Length"))
+            first.read()
+            conn.request(
+                "GET",
+                "/api/lan/assets",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            second = conn.getresponse()
+            self.assertEqual(HTTPStatus.OK, second.status)
+            body = json.loads(second.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+        finally:
+            conn.close()
+
+    def test_lan_media_range_and_full_body_match_file_bytes(self) -> None:
+        media = _write_mp4(self.recordings / "range-full.mp4")
+        imported = server_module.ASSET_STORE.import_files([str(media)])
+        asset = imported["imported"][0]
+        payload = media.read_bytes()
+        self._enable_sharing()
+        token = self._pair()
+        req = Request(
+            f"{self.base}/api/lan/media/{asset['id']}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urlopen(req, timeout=10) as resp:
+            self.assertEqual(HTTPStatus.OK, resp.status)
+            self.assertEqual(str(len(payload)), resp.headers.get("Content-Length"))
+            self.assertEqual(payload, resp.read())
+        ranged = Request(
+            f"{self.base}/api/lan/media/{asset['id']}",
+            headers={"Authorization": f"Bearer {token}", "Range": "bytes=10-25"},
+        )
+        with urlopen(ranged, timeout=10) as resp:
+            self.assertEqual(HTTPStatus.PARTIAL_CONTENT, resp.status)
+            self.assertEqual(payload[10:26], resp.read())
+
+    def test_push_chunk_streams_without_requiring_small_reads(self) -> None:
+        self._enable_sharing()
+        token = self._pair()
+        self._grant_manage(token)
+        payload = b"abcdefghij" * 8000
+        status, init = _json(
+            f"{self.base}/api/lan/push/init",
+            method="POST",
+            payload={"filename": "stream-chunk.mp4", "total_bytes": len(payload)},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        session_id = str(init["session_id"])
+        req = Request(
+            f"{self.base}/api/lan/push/{session_id}/chunk",
+            data=payload,
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/octet-stream",
+                "X-Upload-Offset": "0",
+            },
+        )
+        with urlopen(req, timeout=10) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(payload), body["uploaded_bytes"])
+        part = self.recordings / f".oba-push-{session_id}.oba.part"
+        self.assertEqual(payload, part.read_bytes())
 
 
 if __name__ == "__main__":

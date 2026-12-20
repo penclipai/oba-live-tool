@@ -2397,21 +2397,6 @@ export function AssetLibrary({
                               <span className="line-clamp-2 wrap-anywhere">{displayTitle}</span>
                             </button>
 
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              className="mt-1 h-7 px-2 text-xs shadow-none"
-                              disabled={
-                                asset.status === 'writing' ||
-                                asset.status === 'processing' ||
-                                !asset.file_exists
-                              }
-                              onClick={() => setPushDialogIds([asset.id])}
-                            >
-                              <Send className="mr-1 h-3 w-3" />
-                              发送到局域网设备
-                            </Button>
-
                             <div className="hidden truncate text-xs leading-4 text-muted-foreground @[104px]:block">
                               {shortSubtitle === subtitle ? (
                                 subtitle

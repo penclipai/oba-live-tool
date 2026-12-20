@@ -12,11 +12,12 @@ from typing import Any, Callable
 from local_proxy.assets import SCAN_MEDIA_EXTENSIONS
 
 
-PUSH_CHUNK_SIZE = 4 * 1024 * 1024
+PUSH_CHUNK_SIZE = 16 * 1024 * 1024
 PUSH_SESSION_TTL_SEC = 30 * 60
-MAX_PUSH_CHUNK_BYTES = 8 * 1024 * 1024
+MAX_PUSH_CHUNK_BYTES = 16 * 1024 * 1024
 MAX_PUSH_TOTAL_BYTES = 64 * 1024 * 1024 * 1024
 PUSH_PART_GLOB = ".oba-push-*.oba.part"
+PUSH_RECV_BUFFER_BYTES = 2 * 1024 * 1024
 _UNSAFE_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -200,8 +201,26 @@ class LanPushStore:
         offset: int,
         data: bytes,
     ) -> dict[str, Any]:
+        return self.append_chunk_from_reader(
+            session_id,
+            client_id=client_id,
+            offset=offset,
+            content_length=len(data),
+            reader=_BytesReader(data),
+        )
+
+    def append_chunk_from_reader(
+        self,
+        session_id: str,
+        *,
+        client_id: str,
+        offset: int,
+        content_length: int,
+        reader: Any,
+    ) -> dict[str, Any]:
         self.cleanup_expired()
-        if len(data) > MAX_PUSH_CHUNK_BYTES:
+        length = int(content_length)
+        if length < 0 or length > MAX_PUSH_CHUNK_BYTES:
             raise LanPushError("单个分片过大。")
         with self._lock:
             session = self._require_session_locked(session_id, client_id)
@@ -210,11 +229,17 @@ class LanPushStore:
             if int(offset) != current:
                 raise LanPushConflict("上传偏移与已接收大小不一致，请按当前进度续传。", current)
             total = int(session["total_bytes"])
-            if current + len(data) > total:
+            if current + length > total:
                 raise LanPushError("分片超出声明的文件大小。")
+            remaining = length
             with part_path.open("ab") as handle:
-                handle.write(data)
-            uploaded = current + len(data)
+                while remaining > 0:
+                    chunk = reader.read(min(PUSH_RECV_BUFFER_BYTES, remaining))
+                    if not chunk:
+                        raise LanPushError("分片读取不完整。")
+                    handle.write(chunk)
+                    remaining -= len(chunk)
+            uploaded = current + length
             session["updated_at"] = time.time()
             self._persist_locked()
             return {"ok": True, "uploaded_bytes": uploaded}
@@ -328,3 +353,17 @@ class LanPushStore:
             seen.add(key)
             unique.append(item)
         return unique
+
+
+class _BytesReader:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._offset = 0
+
+    def read(self, size: int) -> bytes:
+        if size <= 0 or self._offset >= len(self._data):
+            return b""
+        end = min(len(self._data), self._offset + size)
+        chunk = self._data[self._offset : end]
+        self._offset = end
+        return chunk

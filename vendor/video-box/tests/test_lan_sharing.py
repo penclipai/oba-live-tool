@@ -719,6 +719,34 @@ class LanSharingApiTests(unittest.TestCase):
         self.assertNotEqual(str(raw_path), str(remaining.get("raw_path") or ""))
         self.assertIn("部分删除", str(remaining.get("post_error") or ""))
 
+    def test_push_init_creates_missing_default_recordings_dir(self) -> None:
+        if self.recordings.exists():
+            for child in self.recordings.iterdir():
+                if child.is_file():
+                    child.unlink()
+            self.recordings.rmdir()
+        self.assertFalse(self.recordings.exists())
+        self._enable_sharing()
+        token = self._pair()
+        self._grant_manage(token)
+        headers = {"Authorization": f"Bearer {token}"}
+        status, listed = _json(f"{self.base}/api/lan/assets", headers=headers)
+        self.assertEqual(HTTPStatus.OK, status)
+        default_dir = next(item for item in listed["directories"] if item["id"] == "default")
+        self.assertTrue(default_dir["accessible"])
+        self.assertNotIn("path", default_dir)
+        status, init = _json(
+            f"{self.base}/api/lan/push/init",
+            method="POST",
+            payload={"filename": "fresh-machine.mp4", "total_bytes": 16},
+            headers=headers,
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertTrue(init["ok"])
+        self.assertTrue(self.recordings.is_dir())
+        part = self.recordings / f".oba-push-{init['session_id']}.oba.part"
+        self.assertTrue(part.is_file())
+
     def test_rebind_sweeps_orphaned_push_part_files(self) -> None:
         orphan = self.recordings / ".oba-push-deadbeef.oba.part"
         orphan.write_bytes(b"partial-upload")

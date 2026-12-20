@@ -1043,6 +1043,7 @@ export interface LanRemoteDirectory {
   id: string
   name: string
   is_recording_target: boolean
+  accessible?: boolean
 }
 
 export interface LanTransferJob {

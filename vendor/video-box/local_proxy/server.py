@@ -3453,6 +3453,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                     "id": str(item.get("id") or ""),
                     "name": str(item.get("name") or ""),
                     "is_recording_target": str(item.get("id") or "") == recording_id,
+                    "accessible": self._lan_directory_accessible(item, recording_id),
                 }
                 for item in directories
             ],
@@ -3533,18 +3534,55 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             return
         self.send_json({"ok": True, "id": asset_id})
 
+    def _path_is_creatable(self, path: Path) -> bool:
+        if path.is_dir():
+            return True
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        return probe.is_dir()
+
+    def _lan_directory_accessible(self, item: dict[str, Any], recording_id: str) -> bool:
+        path = Path(str(item.get("path") or ""))
+        if path.is_dir():
+            return True
+        directory_id = str(item.get("id") or "")
+        is_recording = directory_id == recording_id or directory_id == "default" or bool(item.get("is_default"))
+        return bool(is_recording and self._path_is_creatable(path))
+
+    def _ensure_lan_push_directory(self, item: dict[str, Any], recording_id: str) -> Path:
+        path = Path(str(item.get("path") or ""))
+        if path.is_dir():
+            return path
+        directory_id = str(item.get("id") or "")
+        is_recording = directory_id == recording_id or directory_id == "default" or bool(item.get("is_default"))
+        if is_recording and self._path_is_creatable(path):
+            path.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                return path
+        raise LanPushError("目标素材目录当前不可用。")
+
     def _resolve_lan_push_directory(self, directory_id: str) -> tuple[str, Path]:
-        wanted = str(directory_id or "").strip() or self._recording_directory_id()
-        for item in ASSET_STORE.list_directories():
-            if str(item.get("id") or "") != wanted:
+        requested = str(directory_id or "").strip()
+        recording_id = self._recording_directory_id()
+        wanted = requested or recording_id
+        directories = ASSET_STORE.list_directories()
+        matched = next((item for item in directories if str(item.get("id") or "") == wanted), None)
+        if matched is None:
+            raise AssetNotFoundError("找不到目标素材目录。")
+        try:
+            return wanted, self._ensure_lan_push_directory(matched, recording_id)
+        except LanPushError:
+            if requested:
+                raise
+        for item in directories:
+            if not self._lan_directory_accessible(item, recording_id):
                 continue
-            if not item.get("accessible"):
-                raise LanPushError("目标素材目录当前不可用。")
-            path = Path(str(item.get("path") or ""))
-            if not path.is_dir():
-                raise LanPushError("目标素材目录当前不可用。")
-            return wanted, path
-        raise AssetNotFoundError("找不到目标素材目录。")
+            try:
+                return str(item.get("id") or ""), self._ensure_lan_push_directory(item, recording_id)
+            except LanPushError:
+                continue
+        raise LanPushError("目标素材目录当前不可用。")
 
     def handle_lan_push_init(self) -> None:
         parsed = urlparse(self.path)

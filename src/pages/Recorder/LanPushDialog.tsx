@@ -28,6 +28,21 @@ interface PeerCapability {
   error?: string
 }
 
+function directoryAccessible(dir: LanRemoteDirectory) {
+  return dir.accessible !== false
+}
+
+function pickDirectoryId(directories: LanRemoteDirectory[]) {
+  const accessible = directories.filter(directoryAccessible)
+  return (
+    accessible.find(dir => dir.is_recording_target)?.id ||
+    accessible[0]?.id ||
+    directories.find(dir => dir.is_recording_target)?.id ||
+    directories[0]?.id ||
+    ''
+  )
+}
+
 interface LanPushDialogProps {
   open: boolean
   assetIds: string[]
@@ -51,6 +66,7 @@ export function LanPushDialog({
 
   const pairedOnline = useMemo(() => peers.filter(peer => peer.paired && peer.online), [peers])
   const selected = capabilities.find(item => item.peer.id === peerId)
+  const selectedDirectory = selected?.directories.find(dir => dir.id === directoryId)
 
   useEffect(() => {
     if (!open) return
@@ -84,11 +100,7 @@ export function LanPushDialog({
       const firstManage = next.find(item => item.canManage)
       const initial = firstManage ?? next[0]
       setPeerId(initial?.peer.id ?? '')
-      const recording =
-        initial?.directories.find(dir => dir.is_recording_target)?.id ||
-        initial?.directories[0]?.id ||
-        ''
-      setDirectoryId(recording)
+      setDirectoryId(pickDirectoryId(initial?.directories ?? []))
       setLoading(false)
     })
     return () => {
@@ -98,11 +110,7 @@ export function LanPushDialog({
 
   useEffect(() => {
     if (!selected) return
-    const recording =
-      selected.directories.find(dir => dir.is_recording_target)?.id ||
-      selected.directories[0]?.id ||
-      ''
-    setDirectoryId(recording)
+    setDirectoryId(pickDirectoryId(selected.directories))
   }, [selected])
 
   return (
@@ -162,13 +170,19 @@ export function LanPushDialog({
                 </SelectTrigger>
                 <SelectContent>
                   {(selected?.directories ?? []).map(dir => (
-                    <SelectItem key={dir.id} value={dir.id}>
+                    <SelectItem key={dir.id} value={dir.id} disabled={!directoryAccessible(dir)}>
                       {dir.name}
                       {dir.is_recording_target ? '（录制目录）' : ''}
+                      {!directoryAccessible(dir) ? '（不可用）' : ''}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              {(selected?.directories ?? []).some(dir => !directoryAccessible(dir)) && (
+                <p className="text-xs text-muted-foreground">
+                  部分对方目录当前不可用，已优先选择可写入目录。
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -177,7 +191,13 @@ export function LanPushDialog({
             取消
           </Button>
           <Button
-            disabled={submitting || assetIds.length === 0 || !selected?.canManage || !directoryId}
+            disabled={
+              submitting ||
+              assetIds.length === 0 ||
+              !selected?.canManage ||
+              !directoryId ||
+              (selectedDirectory ? !directoryAccessible(selectedDirectory) : false)
+            }
             onClick={async () => {
               if (!selected) return
               setSubmitting(true)

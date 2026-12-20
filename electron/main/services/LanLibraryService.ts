@@ -89,6 +89,7 @@ export interface LanRemoteDirectory {
   id: string
   name: string
   is_recording_target: boolean
+  accessible?: boolean
 }
 
 export type LanTransferStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
@@ -602,7 +603,10 @@ export class LanLibraryService {
     if (!remote.can_manage) {
       throw new Error('对方尚未授权本机进行远端管理与推送。')
     }
+    const accessibleDirs = remote.directories.filter(item => item.accessible !== false)
     const recordingDir =
+      accessibleDirs.find(item => item.is_recording_target)?.id ||
+      accessibleDirs[0]?.id ||
       remote.directories.find(item => item.is_recording_target)?.id ||
       remote.directories[0]?.id ||
       'default'

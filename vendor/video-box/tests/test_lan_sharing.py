@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -970,6 +973,98 @@ class LanSharingApiTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual([], errors)
         store.cleanup_all()
+
+
+@contextmanager
+def _os_sendfile_support(enabled: bool):
+    had_sendfile = hasattr(os, "sendfile")
+    original = getattr(os, "sendfile", None)
+    if enabled and not had_sendfile:
+        os.sendfile = lambda *args, **kwargs: 0  # type: ignore[attr-defined]
+    elif not enabled and had_sendfile:
+        delattr(os, "sendfile")
+    try:
+        yield
+    finally:
+        if had_sendfile:
+            os.sendfile = original  # type: ignore[attr-defined]
+        elif hasattr(os, "sendfile"):
+            delattr(os, "sendfile")
+
+
+class _RecordingLanConnection:
+    def __init__(self, *, allow_sendfile: bool) -> None:
+        self.allow_sendfile = allow_sendfile
+        self.sendfile_calls: list[tuple[int | None, int | None]] = []
+        self.sendall_sizes: list[int] = []
+        self.payload = bytearray()
+
+    def sendfile(self, fp, offset: int = 0, count: int | None = None) -> int:
+        self.sendfile_calls.append((offset, count))
+        if not self.allow_sendfile:
+            raise AssertionError("connection.sendfile must not run without kernel os.sendfile")
+        fp.seek(offset)
+        data = fp.read() if count is None else fp.read(count)
+        self.payload.extend(data)
+        return len(data)
+
+    def sendall(self, data) -> None:
+        chunk = bytes(data)
+        self.sendall_sizes.append(len(chunk))
+        self.payload.extend(chunk)
+
+
+def _send_file_range_handler(connection: _RecordingLanConnection) -> LocalProxyHandler:
+    handler = LocalProxyHandler.__new__(LocalProxyHandler)
+    handler.wfile = io.BytesIO()
+    handler.connection = connection  # type: ignore[assignment]
+    return handler
+
+
+class LanSendFileRangeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        size = server_module.LAN_FILE_SEND_BUFFER_BYTES + 8192
+        self.payload = bytes((index * 17 + 3) % 256 for index in range(size))
+        self.media = self.root / "lan-send.bin"
+        self.media.write_bytes(self.payload)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_supports_kernel_sendfile_tracks_os_sendfile(self) -> None:
+        with _os_sendfile_support(False):
+            self.assertFalse(hasattr(os, "sendfile"))
+            self.assertFalse(server_module.supports_kernel_sendfile())
+        with _os_sendfile_support(True):
+            self.assertTrue(hasattr(os, "sendfile"))
+            self.assertTrue(server_module.supports_kernel_sendfile())
+
+    def test_send_file_range_uses_large_buffer_without_kernel_sendfile(self) -> None:
+        start = 128
+        length = len(self.payload) - 256
+        connection = _RecordingLanConnection(allow_sendfile=False)
+        handler = _send_file_range_handler(connection)
+        with _os_sendfile_support(False):
+            handler.send_file_range(self.media, start, length)
+        self.assertEqual([], connection.sendfile_calls)
+        self.assertGreaterEqual(len(connection.sendall_sizes), 2)
+        self.assertEqual(server_module.LAN_FILE_SEND_BUFFER_BYTES, connection.sendall_sizes[0])
+        self.assertTrue(all(size <= server_module.LAN_FILE_SEND_BUFFER_BYTES for size in connection.sendall_sizes))
+        self.assertEqual(self.payload[start : start + length], bytes(connection.payload))
+
+    def test_send_file_range_prefers_kernel_sendfile_when_available(self) -> None:
+        start = 64
+        length = len(self.payload) - 128
+        connection = _RecordingLanConnection(allow_sendfile=True)
+        handler = _send_file_range_handler(connection)
+        with _os_sendfile_support(True):
+            handler.send_file_range(self.media, start, length)
+        self.assertTrue(connection.sendfile_calls)
+        self.assertEqual((start, length), connection.sendfile_calls[0])
+        self.assertEqual([], connection.sendall_sizes)
+        self.assertEqual(self.payload[start : start + length], bytes(connection.payload))
 
 
 if __name__ == "__main__":

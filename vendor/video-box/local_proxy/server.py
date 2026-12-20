@@ -500,6 +500,18 @@ TRANSCODE_READ_TIMEOUT = 0.5
 MEDIA_WRITE_TIMEOUT = 10.0
 LAN_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
 LAN_FILE_SEND_BUFFER_BYTES = 2 * 1024 * 1024
+
+
+def supports_kernel_sendfile() -> bool:
+    """Return True when this platform exposes a kernel os.sendfile implementation.
+
+    ``socket.socket.sendfile`` is callable even on Windows, where CPython falls
+    back to an 8 KiB userspace send loop. Gate the zero-copy path on
+    ``os.sendfile`` so platforms without it use the 2 MiB buffered sender.
+    """
+    return hasattr(os, "sendfile")
+
+
 LAN_PUSH_CHUNK_READ_TIMEOUT = 60.0
 REQUEST_BODY_DRAIN_LIMIT = 64 * 1024
 HLS_URL_TTL = 180.0
@@ -2026,7 +2038,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         offset = start
         with path.open("rb") as fp:
             sendfile = getattr(self.connection, "sendfile", None)
-            if callable(sendfile):
+            if supports_kernel_sendfile() and callable(sendfile):
                 try:
                     while remaining > 0:
                         sent = int(sendfile(fp, offset=offset, count=remaining) or 0)

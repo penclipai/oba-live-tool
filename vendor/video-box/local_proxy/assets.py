@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -33,6 +34,11 @@ IGNORED_DIR_NAMES = {"$recycle.bin", "system volume information", "__pycache__"}
 MANAGED_PART_SUFFIX = ".oba.part"
 MANAGED_CONCAT_SUFFIX = ".oba.concat.txt"
 PENDING_SRT_NOTICE = "伴随字幕暂未发布，将在下次扫描或重启时自动补齐"
+AUDIO_ONLY_CONTAINERS = {"mp3", "m4a"}
+LIVE_THUMB_MIN_BYTES = 256 * 1024
+LIVE_THUMB_POLL_SEC = 3.0
+LIVE_THUMB_TIMEOUT_SEC = 6.0
+LIVE_THUMB_BACKOFF_SEC = (5.0, 10.0, 20.0, 30.0)
 
 SRT_TIME_RE = re.compile(
     r"^\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
@@ -481,6 +487,13 @@ class AssetStore:
         self._active_post_procs: dict[str, subprocess.Popen[Any]] = {}
         self._shutdown_requested = False
         self._pending_remux_jobs: list[tuple[str, bool, bool]] = []
+        self._live_thumb_stop = threading.Event()
+        self._live_thumb_done: set[str] = set()
+        self._live_thumb_backoff: dict[str, tuple[int, float]] = {}
+        self._live_thumb_thread: threading.Thread | None = None
+        self._assets_revision: int = 0
+        self._thumb_extract_lock = threading.Lock()
+        self._live_thumb_finalizer = weakref.finalize(self, self._live_thumb_stop.set)
         self._load_directories_locked()
         self._load_temp_registry_locked()
         self._load_delete_journal_locked()
@@ -521,6 +534,9 @@ class AssetStore:
             self._active_post_procs = {}
             self._shutdown_requested = False
             self._pending_remux_jobs = []
+            self._live_thumb_done = set()
+            self._live_thumb_backoff = {}
+            self._assets_revision = 0
             self._load_directories_locked()
             self._load_temp_registry_locked()
             self._load_delete_journal_locked()
@@ -1426,13 +1442,13 @@ class AssetStore:
         asset_id: str,
         *,
         seek_sec: float | None = None,
+        timeout: float = 12,
     ) -> Path | None:
         if not file_path.is_file() or file_path.stat().st_size <= 0:
             return None
         self._thumbs_dir.mkdir(parents=True, exist_ok=True)
         target = self._thumbs_dir / f"{asset_id}.jpg"
         part = self._thumbs_dir / f"{asset_id}.jpg{MANAGED_PART_SUFFIX}"
-        ffmpeg = self._ffmpeg_finder()
         seek_candidates = (
             [f"{max(0.0, seek_sec):.3f}", "1", "0"]
             if seek_sec is not None
@@ -1440,43 +1456,255 @@ class AssetStore:
         )
         self._register_temp_path(part, asset_id)
         try:
-            for seek_val in seek_candidates:
-                command = [
-                    ffmpeg,
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-ss",
-                    seek_val,
-                    "-i",
-                    str(file_path),
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=480:-2",
-                    "-q:v",
-                    "6",
-                    "-f",
-                    "image2",
-                    str(part),
-                ]
-                try:
-                    proc = subprocess.run(
-                        command,
-                        capture_output=True,
-                        timeout=12,
-                        **_hidden_subprocess_kwargs(),
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    proc = None
-                if proc and proc.returncode == 0 and part.is_file() and part.stat().st_size > 0:
-                    os.replace(part, target)
-                    return target
-                part.unlink(missing_ok=True)
-            return None
+            with self._thumb_extract_lock:
+                return self._extract_thumbnail_locked(
+                    file_path, part, target, seek_candidates, timeout
+                )
         finally:
             self._unregister_temp_path(part)
+
+    def _extract_thumbnail_locked(
+        self,
+        file_path: Path,
+        part: Path,
+        target: Path,
+        seek_candidates: list[str],
+        timeout: float,
+    ) -> Path | None:
+        ffmpeg = self._ffmpeg_finder()
+        for seek_val in seek_candidates:
+            command = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                seek_val,
+                "-i",
+                str(file_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=480:-2",
+                "-q:v",
+                "6",
+                "-f",
+                "image2",
+                str(part),
+            ]
+            try:
+                proc = subprocess.run(
+                    command,
+                    capture_output=True,
+                    timeout=timeout,
+                    stdin=subprocess.DEVNULL,
+                    **_hidden_subprocess_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            if proc and proc.returncode == 0 and part.is_file() and part.stat().st_size > 0:
+                os.replace(part, target)
+                return target
+            part.unlink(missing_ok=True)
+        return None
+
+    def extract_thumbnail_live(self, file_path: Path, asset_id: str) -> Path | None:
+        """Extract a cover from an actively written recording with a short timeout."""
+        return self.extract_thumbnail(file_path, asset_id, timeout=LIVE_THUMB_TIMEOUT_SEC)
+
+    def assets_revision(self) -> int:
+        with self._lock:
+            return self._assets_revision
+
+    def stop_background_workers(self) -> None:
+        self._live_thumb_stop.set()
+        thread = self._live_thumb_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    def schedule_writing_thumbnail(self, asset_id: str) -> None:
+        del asset_id
+        if self._live_thumb_stop.is_set():
+            return
+        with self._lock:
+            thread = self._live_thumb_thread
+            if thread is not None and thread.is_alive():
+                return
+            store_ref = weakref.ref(self)
+
+            def _run_live_thumb_loop() -> None:
+                AssetStore._live_thumb_loop(store_ref)
+
+            thread = threading.Thread(
+                target=_run_live_thumb_loop,
+                daemon=True,
+                name="asset-live-thumbs",
+            )
+            self._live_thumb_thread = thread
+        thread.start()
+
+    def _forget_live_thumb_state_locked(self, asset_id: str) -> None:
+        self._live_thumb_done.discard(asset_id)
+        self._live_thumb_backoff.pop(asset_id, None)
+
+    def _thumb_file_for(self, asset_id: str, thumb_path: str = "") -> Path:
+        if thumb_path:
+            return Path(thumb_path)
+        return self._thumbs_dir / f"{asset_id}.jpg"
+
+    def _unlink_thumb_file(self, asset_id: str, thumb_path: str = "") -> None:
+        thumb = self._thumb_file_for(asset_id, thumb_path)
+        try:
+            if thumb.is_file():
+                thumb.unlink(missing_ok=True)
+        except OSError:
+            pass
+        part = self._thumbs_dir / f"{asset_id}.jpg{MANAGED_PART_SUFFIX}"
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _existing_valid_thumb(self, asset: MediaAsset) -> Path | None:
+        if not asset.has_thumb:
+            return None
+        thumb = self._thumb_file_for(asset.id, asset.thumb_path)
+        try:
+            if thumb.is_file() and thumb.stat().st_size > 0:
+                return thumb
+        except OSError:
+            return None
+        return None
+
+    def _apply_extracted_thumb_locked(self, asset: MediaAsset, thumb: Path | None) -> None:
+        if thumb is not None:
+            asset.has_thumb = True
+            asset.thumb_path = str(thumb)
+            return
+        existing = self._existing_valid_thumb(asset)
+        if existing is not None:
+            asset.has_thumb = True
+            asset.thumb_path = str(existing)
+            return
+        asset.has_thumb = False
+        asset.thumb_path = ""
+
+    def _note_live_thumb_failure(self, asset_id: str) -> None:
+        with self._lock:
+            attempts, _next_at = self._live_thumb_backoff.get(asset_id, (0, 0.0))
+            attempts += 1
+            delay = LIVE_THUMB_BACKOFF_SEC[min(attempts, len(LIVE_THUMB_BACKOFF_SEC)) - 1]
+            self._live_thumb_backoff[asset_id] = (attempts, time.monotonic() + delay)
+
+    @staticmethod
+    def _live_thumb_loop(store_ref: weakref.ReferenceType[AssetStore]) -> None:
+        while True:
+            store = store_ref()
+            if store is None or store._live_thumb_stop.is_set():
+                return
+            try:
+                store._run_live_thumb_round()
+            except Exception:
+                pass
+            stop_event = store._live_thumb_stop
+            store = None
+            stop_event.wait(LIVE_THUMB_POLL_SEC)
+
+    def _live_thumb_candidates_locked(self) -> list[str]:
+        now = time.monotonic()
+        candidates: list[str] = []
+        for asset in self._assets.values():
+            if asset.status != "writing":
+                continue
+            if asset.container.lower() in AUDIO_ONLY_CONTAINERS:
+                continue
+            if asset.id in self._live_thumb_done:
+                continue
+            backoff = self._live_thumb_backoff.get(asset.id)
+            if backoff is not None and now < backoff[1]:
+                continue
+            candidates.append(asset.id)
+        return candidates
+
+    def _run_live_thumb_round(self) -> None:
+        with self._lock:
+            candidates = self._live_thumb_candidates_locked()
+        for asset_id in candidates:
+            if self._live_thumb_stop.is_set():
+                return
+            launched = self._try_live_thumb(asset_id)
+            if launched:
+                # One ffmpeg at a time so recording writers are never starved.
+                return
+
+    def _eligible_live_thumb_sources(self, file_path: str) -> list[Path]:
+        eligible: list[Path] = []
+        for source in list_preview_sources(file_path):
+            try:
+                if source.is_file() and source.stat().st_size >= LIVE_THUMB_MIN_BYTES:
+                    eligible.append(source)
+            except OSError:
+                continue
+        return eligible
+
+    def _try_live_thumb(self, asset_id: str) -> bool:
+        with self._lock:
+            asset = self._assets.get(asset_id)
+            if asset is None or asset.status != "writing":
+                return False
+            if asset.container.lower() in AUDIO_ONLY_CONTAINERS:
+                return False
+            if asset.id in self._live_thumb_done:
+                return False
+            file_path = asset.file_path
+        eligible = self._eligible_live_thumb_sources(file_path)
+        if not eligible:
+            return False
+        launched = False
+        thumb: Path | None = None
+        for source in eligible:
+            if self._live_thumb_stop.is_set():
+                return launched
+            launched = True
+            thumb = self.extract_thumbnail_live(source, asset_id)
+            if thumb is not None:
+                break
+        if thumb is None:
+            with self._lock:
+                current = self._assets.get(asset_id)
+                if current is None or current.status != "writing":
+                    self._forget_live_thumb_state_locked(asset_id)
+                    return True
+            self._note_live_thumb_failure(asset_id)
+            return True
+        with self._lock:
+            current = self._assets.get(asset_id)
+            if current is None:
+                self._forget_live_thumb_state_locked(asset_id)
+                orphan = True
+            elif current.status != "writing":
+                self._forget_live_thumb_state_locked(asset_id)
+                orphan = False
+            else:
+                prev = (current.has_thumb, current.thumb_path, current.updated_at, current.version)
+                current.has_thumb = True
+                current.thumb_path = str(thumb)
+                current.updated_at = time.time()
+                current.version += 1
+                try:
+                    self._save_locked()
+                except Exception:
+                    current.has_thumb, current.thumb_path, current.updated_at, current.version = prev
+                    raise
+                self._assets_revision += 1
+                self._live_thumb_done.add(current.id)
+                self._live_thumb_backoff.pop(current.id, None)
+                orphan = False
+                return True
+        if orphan:
+            self._unlink_thumb_file(asset_id, str(thumb))
+        return True
 
     def purge_part_files(self, scan_dirs: list[Path] | None = None) -> int:
         """Delete orphaned temp files registered by this instance plus private thumb temps."""
@@ -1869,8 +2097,8 @@ class AssetStore:
                     existing_asset.status = item_status
                     existing_asset.has_subtitles = final_srt is not None
                     existing_asset.subtitle_path = str(final_srt) if final_srt else ""
-                    existing_asset.has_thumb = thumb is not None
-                    existing_asset.thumb_path = str(thumb) if thumb else ""
+                    self._apply_extracted_thumb_locked(existing_asset, thumb)
+                    self._forget_live_thumb_state_locked(item.asset_id)
                     existing_asset.post_progress = 0
                     if srt_still_pending and final_srt is None:
                         existing_asset.post_error = PENDING_SRT_NOTICE
@@ -2039,6 +2267,7 @@ class AssetStore:
                     thumbs_to_clean.append(thumb)
                     self._assets.pop(entry.asset_id, None)
                     self._missing_ids.discard(entry.asset_id)
+                    self._forget_live_thumb_state_locked(entry.asset_id)
                     self._record_deleted_asset_id_locked(entry.asset_id)
                     result = {
                         "ok": True,
@@ -2235,8 +2464,7 @@ class AssetStore:
                             target_asset.status = item_status
                             target_asset.has_subtitles = final_srt is not None
                             target_asset.subtitle_path = str(final_srt) if final_srt else ""
-                            target_asset.has_thumb = thumb is not None
-                            target_asset.thumb_path = str(thumb) if thumb else ""
+                            self._apply_extracted_thumb_locked(target_asset, thumb)
                             target_asset.post_progress = 0
                             target_asset.updated_at = time.time()
                             target_asset.version += 1
@@ -2306,14 +2534,34 @@ class AssetStore:
                     else:
                         remove_ids.append(asset_id)
                         changed = True
+            discarded_thumbs: list[tuple[str, str]] = []
             for asset_id in remove_ids:
-                self._assets.pop(asset_id, None)
+                removed = self._assets.pop(asset_id, None)
                 self._missing_ids.discard(asset_id)
+                self._forget_live_thumb_state_locked(asset_id)
+                discarded_thumbs.append((asset_id, removed.thumb_path if removed else ""))
+            writing_ids = {
+                aid for aid, item in self._assets.items() if item.status == "writing"
+            }
+            self._live_thumb_done &= writing_ids
+            for aid in list(self._live_thumb_backoff):
+                if aid not in writing_ids:
+                    self._live_thumb_backoff.pop(aid, None)
             if changed:
                 self._save_locked()
             self._pending_remux_jobs = pending_jobs
             total_assets = len(self._assets)
+        for asset_id, thumb_path in discarded_thumbs:
+            self._unlink_thumb_file(asset_id, thumb_path)
         cleaned_parts = self.purge_part_files(scan_dirs)
+
+        with self._lock:
+            pending_live = any(
+                item.status == "writing" and item.container.lower() not in AUDIO_ONLY_CONTAINERS
+                for item in self._assets.values()
+            )
+        if pending_live:
+            self.schedule_writing_thumbnail("")
 
         if total_assets <= 200:
             self.refresh_missing_cache()
@@ -2376,6 +2624,8 @@ class AssetStore:
                 self._assets.pop(asset.id, None)
                 self._dec_ref_locked(asset.id)
                 raise
+        if asset.container.lower() not in AUDIO_ONLY_CONTAINERS:
+            self.schedule_writing_thumbnail(asset.id)
         return asset
 
     def finish_writing_asset(
@@ -2406,12 +2656,15 @@ class AssetStore:
                     self.cleanup_capture_session_dir(session_dir)
                 return []
             if not valid_staged:
+                discarded_thumb = primary.thumb_path
                 self._dec_ref_locked(primary_asset_id)
                 self._assets.pop(primary_asset_id, None)
                 self._missing_ids.discard(primary_asset_id)
+                self._forget_live_thumb_state_locked(primary_asset_id)
                 self._save_locked()
                 if session_dir is not None:
                     self.cleanup_capture_session_dir(session_dir)
+                self._unlink_thumb_file(primary_asset_id, discarded_thumb)
                 return []
 
             primary_snapshot = (
@@ -2585,8 +2838,8 @@ class AssetStore:
                     asset.status = status
                     asset.has_subtitles = has_srt
                     asset.subtitle_path = str(srt_candidate) if (has_srt and srt_candidate is not None) else ""
-                    asset.has_thumb = thumb_path is not None
-                    asset.thumb_path = str(thumb_path) if thumb_path else ""
+                    self._apply_extracted_thumb_locked(asset, thumb_path)
+                    self._forget_live_thumb_state_locked(target_id)
                     if srt_still_pending and not has_srt:
                         asset.post_error = PENDING_SRT_NOTICE
                     asset.updated_at = time.time()
@@ -3333,6 +3586,7 @@ class AssetStore:
         prev_recent = set(self._recently_deleted_ids)
         self._assets.pop(asset_id, None)
         self._missing_ids.discard(asset_id)
+        self._forget_live_thumb_state_locked(asset_id)
         self._record_deleted_asset_id_locked(asset_id)
         try:
             self._save_locked()
@@ -3780,6 +4034,7 @@ class AssetStore:
             for aid in owned_ids:
                 removed = self._assets.pop(aid, None)
                 self._missing_ids.discard(aid)
+                self._forget_live_thumb_state_locked(aid)
                 self._record_deleted_asset_id_locked(aid)
                 if removed:
                     thumb = Path(removed.thumb_path) if removed.thumb_path else self._thumbs_dir / f"{aid}.jpg"
@@ -4138,6 +4393,7 @@ class AssetStore:
                     for aid in remove_ids:
                         removed = self._assets.pop(aid, None)
                         self._missing_ids.discard(aid)
+                        self._forget_live_thumb_state_locked(aid)
                         self._record_deleted_asset_id_locked(aid)
                         if removed:
                             thumbs_to_clean.append(
@@ -4282,6 +4538,7 @@ class AssetStore:
             for aid in primary_affected_ids:
                 removed = self._assets.pop(aid, None)
                 self._missing_ids.discard(aid)
+                self._forget_live_thumb_state_locked(aid)
                 self._record_deleted_asset_id_locked(aid)
                 if removed:
                     thumbs_to_clean.append(
@@ -4781,6 +5038,7 @@ class AssetStore:
             for aid in remove_ids:
                 removed = self._assets.pop(aid, None)
                 self._missing_ids.discard(aid)
+                self._forget_live_thumb_state_locked(aid)
                 self._record_deleted_asset_id_locked(aid)
                 if removed:
                     thumbs_to_clean.append(

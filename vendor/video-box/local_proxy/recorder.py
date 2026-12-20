@@ -591,6 +591,7 @@ class RecorderManager:
                 "active_recordings": active_rec,
                 "active_post_processes": active_post,
                 "asset_count": self._assets.count(),
+                "assets_revision": self._assets.assets_revision(),
                 "directory_count": counts["directory_count"],
                 "missing_asset_count": counts["missing_asset_count"],
                 "disk": disk,
@@ -1867,6 +1868,7 @@ class RecorderManager:
             with self._lock:
                 save_err = self._try_save_tasks_locked()
         if shutdown:
+            self._assets.stop_background_workers()
             with self._lock:
                 executor = self._poll_executor
                 self._poll_executor = None

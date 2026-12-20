@@ -56,9 +56,14 @@ import {
   formatDurationSec,
   formatTimecode,
   isHevcCodec,
+  isWritingPreviewSeekKey,
   parseTimecode,
+  shouldCommitWritingPreviewSeek,
+  shouldResumeWritingPreviewAfterRestart,
+  type WritingPreviewRestartReason,
   writingPreviewDisplayDuration,
   writingPreviewLatestOffset,
+  writingPreviewSeekDisplayTime,
   writingPreviewStatusLabel,
 } from './recorderModel'
 import {
@@ -113,6 +118,8 @@ export function AssetInspectorSheet({
 
   const rate = useRecorderStore(state => state.playbackRate)
   const setRate = useRecorderStore(state => state.setPlaybackRate)
+  const rateRef = useRef(rate)
+  rateRef.current = rate
   const [title, setTitle] = useState('')
   const [tagsText, setTagsText] = useState('')
   const [note, setNote] = useState('')
@@ -141,7 +148,21 @@ export function AssetInspectorSheet({
   const [previewDuration, setPreviewDuration] = useState(0)
   const [recordedDuration, setRecordedDuration] = useState(0)
   const [previewCurrentTime, setPreviewCurrentTime] = useState(0)
+  const [seekDragSec, setSeekDragSec] = useState<number | null>(null)
   const lastSegmentRef = useRef(0)
+  const previewNonceRef = useRef(0)
+  const resumeAfterRestartRef = useRef(false)
+  const ignorePauseRef = useRef(false)
+  const resumedNonceRef = useRef(-1)
+  const appliedPrefsNonceRef = useRef(-1)
+  const mediaPrefsRef = useRef({ rate: 1, muted: false, volume: 1 })
+  const pendingKeyboardSeekRef = useRef(false)
+  const seekDraggingRef = useRef(false)
+  const lastCommittedSeekRef = useRef<number | null>(null)
+  const lastCommittedSeekAtRef = useRef(0)
+  const previewReadyRef = useRef(false)
+  previewReadyRef.current = previewReady
+  previewNonceRef.current = previewNonce
   const onRefreshRef = useRef(onRefresh)
   onRefreshRef.current = onRefresh
   const assetRef = useRef(asset)
@@ -172,7 +193,18 @@ export function AssetInspectorSheet({
     setPreviewDuration(asset.duration_sec || 0)
     setRecordedDuration(asset.duration_sec || 0)
     setPreviewCurrentTime(0)
+    setSeekDragSec(null)
     lastSegmentRef.current = asset.preview_segment_index ?? 0
+    previewNonceRef.current = 0
+    resumeAfterRestartRef.current = false
+    ignorePauseRef.current = false
+    resumedNonceRef.current = -1
+    appliedPrefsNonceRef.current = -1
+    pendingKeyboardSeekRef.current = false
+    seekDraggingRef.current = false
+    lastCommittedSeekRef.current = null
+    lastCommittedSeekAtRef.current = 0
+    mediaPrefsRef.current = { rate: rateRef.current, muted: false, volume: 1 }
 
     if (asset.has_subtitles) {
       void window.ipcRenderer
@@ -242,13 +274,81 @@ export function AssetInspectorSheet({
     setTrimEndText(formatTimecode(t))
   }, [activeMediaEl, asset?.duration_sec])
 
-  const restartWritingPreview = useCallback((startSec: number) => {
-    setPreviewStartSec(Math.max(0, startSec))
-    setPreviewReady(false)
-    setPreviewError('')
-    setPreviewCurrentTime(0)
-    setPreviewNonce(prev => prev + 1)
+  const capturePreviewMediaPrefs = useCallback(() => {
+    const el = videoRef.current ?? audioRef.current
+    if (!el) return
+    mediaPrefsRef.current = {
+      rate: el.playbackRate || 1,
+      muted: el.muted,
+      volume: el.volume,
+    }
+    if (previewReadyRef.current) {
+      resumeAfterRestartRef.current = !el.paused && !el.ended
+    }
   }, [])
+
+  const syncPreviewMediaPrefs = useCallback((el: HTMLMediaElement | null) => {
+    if (!el) return
+    mediaPrefsRef.current = {
+      rate: el.playbackRate || 1,
+      muted: el.muted,
+      volume: el.volume,
+    }
+  }, [])
+
+  const applyPreviewMediaPrefs = useCallback(
+    (el: HTMLMediaElement | null) => {
+      if (!el) return
+      const nonce = previewNonceRef.current
+      if (appliedPrefsNonceRef.current !== nonce) {
+        appliedPrefsNonceRef.current = nonce
+        const prefs = mediaPrefsRef.current
+        el.playbackRate = prefs.rate || rate
+        el.muted = prefs.muted
+        el.volume = prefs.volume
+      }
+      if (Number.isFinite(el.duration)) {
+        setPreviewDuration(previewStartSec + el.duration)
+      }
+    },
+    [previewStartSec, rate],
+  )
+
+  const applyPreviewMediaReady = useCallback(
+    (el: HTMLMediaElement | null) => {
+      if (!el) return
+      applyPreviewMediaPrefs(el)
+      setPreviewReady(true)
+      setPreviewError('')
+      const nonce = previewNonceRef.current
+      if (resumeAfterRestartRef.current && resumedNonceRef.current !== nonce) {
+        resumedNonceRef.current = nonce
+        void el.play().catch(() => {
+          resumedNonceRef.current = -1
+        })
+      }
+      ignorePauseRef.current = false
+    },
+    [applyPreviewMediaPrefs],
+  )
+
+  const restartWritingPreview = useCallback(
+    (startSec: number, reason: WritingPreviewRestartReason = 'seek') => {
+      capturePreviewMediaPrefs()
+      resumeAfterRestartRef.current = shouldResumeWritingPreviewAfterRestart(
+        resumeAfterRestartRef.current,
+        reason,
+      )
+      ignorePauseRef.current = true
+      setPreviewStartSec(Math.max(0, startSec))
+      setPreviewReady(false)
+      setPreviewError('')
+      setPreviewCurrentTime(0)
+      setSeekDragSec(null)
+      setPreviewNonce(prev => prev + 1)
+    },
+    [capturePreviewMediaPrefs],
+  )
 
   const refreshWritingPreviewStatus = useCallback(async () => {
     const current = assetRef.current
@@ -275,7 +375,7 @@ export function AssetInspectorSheet({
       previewDuration,
       assetRef.current?.duration_sec || 0,
     )
-    restartWritingPreview(writingPreviewLatestOffset(duration))
+    restartWritingPreview(writingPreviewLatestOffset(duration), 'jump')
   }, [previewDuration, recordedDuration, refreshWritingPreviewStatus, restartWritingPreview])
 
   useEffect(() => {
@@ -290,7 +390,7 @@ export function AssetInspectorSheet({
 
   useEffect(() => {
     if (!previewError || asset?.status !== 'writing') return
-    const timer = window.setTimeout(() => restartWritingPreview(previewStartSec), 1600)
+    const timer = window.setTimeout(() => restartWritingPreview(previewStartSec, 'retry'), 1600)
     return () => window.clearTimeout(timer)
   }, [previewError, asset?.status, previewStartSec, restartWritingPreview])
 
@@ -299,7 +399,7 @@ export function AssetInspectorSheet({
     const nextIndex = asset.preview_segment_index ?? 0
     if (nextIndex === lastSegmentRef.current) return
     lastSegmentRef.current = nextIndex
-    restartWritingPreview(0)
+    restartWritingPreview(0, 'segment')
   }, [asset, restartWritingPreview])
 
   useEffect(() => {
@@ -333,7 +433,7 @@ export function AssetInspectorSheet({
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault()
         if (asset.status === 'writing') {
-          restartWritingPreview(Math.max(0, previewStartSec + el.currentTime - 5))
+          restartWritingPreview(Math.max(0, previewStartSec + el.currentTime - 5), 'seek')
           return
         }
         el.currentTime = Math.max(0, el.currentTime - 5)
@@ -345,7 +445,7 @@ export function AssetInspectorSheet({
             el.duration || 0,
             previewStartSec + el.currentTime,
           )
-          restartWritingPreview(Math.min(limit, previewStartSec + el.currentTime + 5))
+          restartWritingPreview(Math.min(limit, previewStartSec + el.currentTime + 5), 'seek')
           return
         }
         el.currentTime = Math.min(el.duration || asset.duration_sec || 0, el.currentTime + 5)
@@ -368,19 +468,42 @@ export function AssetInspectorSheet({
 
   const handleRateChange = (nextRate: PlaybackRate) => {
     setRate(nextRate)
+    mediaPrefsRef.current = { ...mediaPrefsRef.current, rate: nextRate }
     const el = activeMediaEl()
     if (el) el.playbackRate = nextRate
   }
 
   const handleSeek = (seconds: number) => {
     if (asset?.status === 'writing') {
-      restartWritingPreview(seconds)
+      restartWritingPreview(seconds, 'seek')
       return
     }
     const el = activeMediaEl()
     if (!el) return
     el.currentTime = Math.max(0, seconds)
     void el.play().catch(() => {})
+  }
+
+  const commitWritingPreviewSeek = (seconds: number) => {
+    const next = Math.max(0, seconds)
+    const now = Date.now()
+    if (
+      !shouldCommitWritingPreviewSeek(
+        next,
+        lastCommittedSeekRef.current,
+        lastCommittedSeekAtRef.current,
+        now,
+      )
+    ) {
+      seekDraggingRef.current = false
+      setSeekDragSec(null)
+      return
+    }
+    lastCommittedSeekRef.current = next
+    lastCommittedSeekAtRef.current = now
+    seekDraggingRef.current = false
+    setSeekDragSec(null)
+    handleSeek(next)
   }
 
   const handleSetCoverFrame = async () => {
@@ -679,15 +802,18 @@ export function AssetInspectorSheet({
                               controls
                               src={previewSrc}
                               data-testid="inspector-preview-audio"
-                              onLoadedMetadata={() => {
-                                if (audioRef.current) {
-                                  audioRef.current.playbackRate = rate
-                                  if (Number.isFinite(audioRef.current.duration)) {
-                                    setPreviewDuration(previewStartSec + audioRef.current.duration)
-                                  }
-                                }
-                                setPreviewReady(true)
-                                setPreviewError('')
+                              onLoadedMetadata={() => applyPreviewMediaPrefs(audioRef.current)}
+                              onLoadedData={() => applyPreviewMediaReady(audioRef.current)}
+                              onCanPlay={() => applyPreviewMediaReady(audioRef.current)}
+                              onVolumeChange={() => syncPreviewMediaPrefs(audioRef.current)}
+                              onRateChange={() => syncPreviewMediaPrefs(audioRef.current)}
+                              onPlay={() => {
+                                resumeAfterRestartRef.current = true
+                                ignorePauseRef.current = false
+                              }}
+                              onPause={() => {
+                                if (ignorePauseRef.current) return
+                                resumeAfterRestartRef.current = false
                               }}
                               onTimeUpdate={() => {
                                 const el = audioRef.current
@@ -716,17 +842,18 @@ export function AssetInspectorSheet({
                             preload="auto"
                             src={previewSrc}
                             data-testid="inspector-preview-video"
-                            onLoadedMetadata={() => {
-                              if (videoRef.current) {
-                                videoRef.current.playbackRate = rate
-                                if (Number.isFinite(videoRef.current.duration)) {
-                                  setPreviewDuration(previewStartSec + videoRef.current.duration)
-                                }
-                              }
+                            onLoadedMetadata={() => applyPreviewMediaPrefs(videoRef.current)}
+                            onLoadedData={() => applyPreviewMediaReady(videoRef.current)}
+                            onCanPlay={() => applyPreviewMediaReady(videoRef.current)}
+                            onVolumeChange={() => syncPreviewMediaPrefs(videoRef.current)}
+                            onRateChange={() => syncPreviewMediaPrefs(videoRef.current)}
+                            onPlay={() => {
+                              resumeAfterRestartRef.current = true
+                              ignorePauseRef.current = false
                             }}
-                            onLoadedData={() => {
-                              setPreviewReady(true)
-                              setPreviewError('')
+                            onPause={() => {
+                              if (ignorePauseRef.current) return
+                              resumeAfterRestartRef.current = false
                             }}
                             onTimeUpdate={() => {
                               const el = videoRef.current
@@ -838,7 +965,7 @@ export function AssetInspectorSheet({
                               variant="ghost"
                               size="sm"
                               className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white"
-                              onClick={() => restartWritingPreview(previewStartSec)}
+                              onClick={() => restartWritingPreview(previewStartSec, 'refresh')}
                               data-testid="inspector-preview-refresh"
                             >
                               刷新预览
@@ -863,12 +990,72 @@ export function AssetInspectorSheet({
                             min={0}
                             max={Math.max(displayDuration, 0.1)}
                             step={0.1}
-                            value={Math.min(displayDuration, previewStartSec + previewCurrentTime)}
-                            onChange={e => handleSeek(Number.parseFloat(e.target.value))}
+                            value={Math.min(
+                              displayDuration,
+                              writingPreviewSeekDisplayTime(
+                                previewStartSec,
+                                previewCurrentTime,
+                                seekDragSec,
+                              ),
+                            )}
+                            onPointerDown={() => {
+                              seekDraggingRef.current = true
+                              capturePreviewMediaPrefs()
+                            }}
+                            onChange={e => {
+                              const next = Number.parseFloat(e.target.value)
+                              if (!Number.isFinite(next)) return
+                              if (seekDraggingRef.current || pendingKeyboardSeekRef.current) {
+                                setSeekDragSec(next)
+                                return
+                              }
+                              commitWritingPreviewSeek(next)
+                            }}
+                            onKeyDown={e => {
+                              if (isWritingPreviewSeekKey(e.key)) {
+                                pendingKeyboardSeekRef.current = true
+                              }
+                            }}
+                            onPointerUp={e => {
+                              const next = Number.parseFloat(e.currentTarget.value)
+                              if (Number.isFinite(next)) commitWritingPreviewSeek(next)
+                            }}
+                            onPointerCancel={e => {
+                              const next = Number.parseFloat(e.currentTarget.value)
+                              if (Number.isFinite(next)) commitWritingPreviewSeek(next)
+                            }}
+                            onBlur={e => {
+                              if (!seekDraggingRef.current && seekDragSec === null) return
+                              const next = Number.parseFloat(e.currentTarget.value)
+                              if (Number.isFinite(next)) commitWritingPreviewSeek(next)
+                            }}
+                            onKeyUp={e => {
+                              if (
+                                !isWritingPreviewSeekKey(e.key) ||
+                                !pendingKeyboardSeekRef.current
+                              ) {
+                                return
+                              }
+                              pendingKeyboardSeekRef.current = false
+                              if (seekDragSec === null) return
+                              const next = Number.parseFloat(e.currentTarget.value)
+                              if (Number.isFinite(next)) commitWritingPreviewSeek(next)
+                            }}
                             className="h-1.5 w-full accent-white"
                             data-testid="inspector-preview-seek"
                           />
-                          <span className="shrink-0 font-mono tabular-nums">
+                          <span
+                            className="shrink-0 font-mono tabular-nums"
+                            data-testid="inspector-preview-seek-time"
+                          >
+                            {formatDurationSec(
+                              writingPreviewSeekDisplayTime(
+                                previewStartSec,
+                                previewCurrentTime,
+                                seekDragSec,
+                              ),
+                            )}
+                            {' / '}
                             {formatDurationSec(displayDuration)}
                           </span>
                         </label>

@@ -98,6 +98,108 @@ def _is_within_dir(target: Path, root: Path) -> bool:
         return False
 
 
+def _is_strictly_within_dir(target: Path, root: Path) -> bool:
+    return _norm_key(target) != _norm_key(root) and _is_within_dir(target, root)
+
+
+GENERIC_DEFAULT_DIR_NAME = "默认录制目录"
+DISK_USAGE_CACHE_TTL_SEC = 10.0
+DISK_LOW_FREE_BYTES = 10 * 1024 * 1024 * 1024
+DISK_CRITICAL_FREE_BYTES = 2 * 1024 * 1024 * 1024
+_UNSAFE_LIBRARY_ROOT_NAMES = {
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "$recycle.bin",
+    "system volume information",
+    "usr",
+    "bin",
+    "sbin",
+    "etc",
+    "var",
+    "boot",
+    "dev",
+    "proc",
+    "sys",
+    "system",
+    "library",
+    "applications",
+    "private",
+    "users",
+    "home",
+}
+
+
+def _is_drive_root(path: Path) -> bool:
+    resolved = Path(path)
+    return resolved.parent == resolved
+
+
+def _is_unsafe_library_root(path: Path) -> bool:
+    resolved = _canonical_path(path)
+    if _is_drive_root(resolved):
+        return True
+    name = resolved.name.strip().lower()
+    if name in _UNSAFE_LIBRARY_ROOT_NAMES:
+        return True
+    key = _norm_key(resolved)
+    unsafe_exact = {
+        _norm_key("/"),
+        _norm_key("/home"),
+        _norm_key("/Users"),
+        _norm_key("/usr"),
+        _norm_key("/bin"),
+        _norm_key("/etc"),
+        _norm_key("/var"),
+        _norm_key("/System"),
+        _norm_key("/Library"),
+    }
+    if sys.platform.startswith("win"):
+        unsafe_exact.update(
+            {
+                _norm_key("C:\\Windows"),
+                _norm_key("C:\\Program Files"),
+                _norm_key("C:\\Program Files (x86)"),
+                _norm_key("C:\\Users"),
+            }
+        )
+    return key in unsafe_exact
+
+
+def _path_disambiguator(path: Path) -> str:
+    resolved = _canonical_path(path)
+    if sys.platform.startswith("win") and resolved.drive:
+        return resolved.drive
+    parent_name = resolved.parent.name.strip()
+    if parent_name:
+        return parent_name
+    return str(resolved.parent)
+
+
+def _nearest_existing_path(path: Path) -> Path | None:
+    probe = Path(path)
+    while True:
+        try:
+            if probe.exists():
+                return probe
+        except OSError:
+            return None
+        if probe.parent == probe:
+            return None
+        probe = probe.parent
+
+
+def _asset_parent_accessible(file_path: str | Path) -> bool:
+    if not file_path:
+        return False
+    parent = Path(file_path).parent
+    try:
+        return parent.is_dir()
+    except OSError:
+        return False
+
+
 def _asset_paths_in_folder(asset: "MediaAsset", target: Path) -> tuple[bool, bool, bool]:
     file_in = bool(asset.file_path and _is_within_dir(Path(asset.file_path).parent, target))
     raw_in = bool(asset.raw_path and _is_within_dir(Path(asset.raw_path).parent, target))
@@ -460,12 +562,15 @@ class AssetStore:
         self._directories: dict[str, AssetDirectory] = {}
         self._default_dir = AssetDirectory(
             id="default",
-            name="默认录制目录",
+            name=GENERIC_DEFAULT_DIR_NAME,
             path=str(_canonical_path(data_dir / "recordings")),
             is_default=True,
             created_at=0.0,
             last_scanned_at=0.0,
         )
+        self._initial_default_path = self._default_dir.path
+        self._directories_loaded_from_disk = False
+        self._disk_usage_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._ref_counts: dict[str, int] = {}
         self._managed_temps: dict[str, dict[str, Any]] = {}
         self._reserved_paths: set[str] = set()
@@ -501,12 +606,15 @@ class AssetStore:
             self._directories = {}
             self._default_dir = AssetDirectory(
                 id="default",
-                name="默认录制目录",
+                name=GENERIC_DEFAULT_DIR_NAME,
                 path=str(_canonical_path(data_dir / "recordings")),
                 is_default=True,
                 created_at=0.0,
                 last_scanned_at=0.0,
             )
+            self._initial_default_path = self._default_dir.path
+            self._directories_loaded_from_disk = False
+            self._disk_usage_cache = {}
             self._ref_counts = {}
             self._managed_temps = {}
             self._reserved_paths = set()
@@ -536,6 +644,7 @@ class AssetStore:
             return
         if not isinstance(raw, list):
             return
+        self._directories_loaded_from_disk = True
         loaded: dict[str, AssetDirectory] = {}
         for item in raw:
             if not isinstance(item, dict) or not item.get("id"):
@@ -544,6 +653,9 @@ class AssetStore:
             if dir_id == "default" or item.get("is_default"):
                 if str(item.get("name", "")).strip():
                     self._default_dir.name = str(item["name"]).strip()
+                raw_default_path = str(item.get("path", "")).strip()
+                if raw_default_path:
+                    self._default_dir.path = str(_canonical_path(raw_default_path))
                 self._default_dir.last_scanned_at = float(item.get("last_scanned_at", 0.0) or 0.0)
                 continue
             raw_path = str(item.get("path", "")).strip()
@@ -570,20 +682,159 @@ class AssetStore:
         tmp_path.write_text(payload, encoding="utf-8")
         os.replace(tmp_path, self._directories_file)
 
-    def set_default_directory(self, save_dir: Path) -> None:
-        canonical = _canonical_path(save_dir)
+    def _existing_directory_names_locked(self) -> set[str]:
+        names = {self._default_dir.name.strip()}
+        names.update(entry.name.strip() for entry in self._directories.values())
+        return {name for name in names if name}
+
+    def _preserved_directory_name_locked(self, path: Path, previous_name: str) -> str:
+        cleaned_previous = (previous_name or "").strip()
+        base = (
+            cleaned_previous
+            if cleaned_previous and cleaned_previous != GENERIC_DEFAULT_DIR_NAME
+            else (path.name or str(path))
+        )
+        existing = self._existing_directory_names_locked()
+        existing.discard(cleaned_previous)
+        if base not in existing:
+            return base[:80]
+        disambiguator = _path_disambiguator(path)
+        candidate = f"{base} ({disambiguator})" if disambiguator else base
+        if candidate not in existing:
+            return candidate[:80]
+        idx = 2
+        while True:
+            numbered = f"{candidate} {idx}"
+            if numbered not in existing:
+                return numbered[:80]
+            idx += 1
+
+    def _has_assets_under_locked(self, root: Path) -> bool:
+        for asset in self._assets.values():
+            for raw in (asset.file_path, asset.raw_path, asset.subtitle_path):
+                if raw and _is_within_dir(Path(raw), root):
+                    return True
+        return False
+
+    def _should_preserve_previous_path_locked(self, old_path: Path) -> bool:
+        if self._directories_loaded_from_disk:
+            return True
+        if _norm_key(old_path) != _norm_key(self._initial_default_path):
+            return True
+        try:
+            if old_path.exists():
+                return True
+        except OSError:
+            return True
+        return self._has_assets_under_locked(old_path)
+
+    def directory_path_by_id(self, dir_id: str) -> str:
         with self._lock:
-            self._default_dir.path = str(canonical)
-            colliding = [
+            if dir_id == "default" or dir_id == self._default_dir.id:
+                return self._default_dir.path
+            entry = self._directories.get(dir_id)
+            if entry is None:
+                raise AssetNotFoundError(f"找不到素材目录：{dir_id}")
+            return entry.path
+
+    def set_default_directory(
+        self,
+        save_dir: Path,
+        *,
+        preserve_previous: bool = True,
+    ) -> dict[str, Any]:
+        canonical = _canonical_path(save_dir)
+        new_key = _norm_key(canonical)
+        with self._lock:
+            old_path = Path(self._default_dir.path)
+            old_key = _norm_key(old_path)
+            if old_key == new_key:
+                self._default_dir.path = str(canonical)
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "preserved_directory": None,
+                    "recording_directory": {
+                        "id": "default",
+                        "name": self._default_dir.name,
+                        "path": self._default_dir.path,
+                    },
+                }
+
+            matching_extra_id = next(
+                (
+                    dir_id
+                    for dir_id, entry in self._directories.items()
+                    if _norm_key(entry.path) == new_key
+                ),
+                None,
+            )
+            promoted_name = ""
+            promoted_created = 0.0
+            promoted_scanned = 0.0
+            if matching_extra_id:
+                promoted = self._directories.pop(matching_extra_id)
+                promoted_name = promoted.name
+                promoted_created = promoted.created_at
+                promoted_scanned = promoted.last_scanned_at
+
+            contained_ids = [
                 dir_id
                 for dir_id, entry in self._directories.items()
-                if _is_within_dir(Path(entry.path), canonical)
-                or _is_within_dir(canonical, Path(entry.path))
+                if _norm_key(entry.path) == new_key or _is_within_dir(Path(entry.path), canonical)
             ]
-            for dir_id in colliding:
+            for dir_id in contained_ids:
                 self._directories.pop(dir_id, None)
-            if colliding:
-                self._save_directories_locked()
+
+            preserved: dict[str, Any] | None = None
+            old_inside_new = _is_strictly_within_dir(old_path, canonical)
+            already_kept = any(_norm_key(entry.path) == old_key for entry in self._directories.values())
+            if (
+                preserve_previous
+                and not old_inside_new
+                and not already_kept
+                and self._should_preserve_previous_path_locked(old_path)
+            ):
+                preserved_name = self._preserved_directory_name_locked(old_path, self._default_dir.name)
+                preserved_id = uuid.uuid4().hex[:10]
+                preserved_entry = AssetDirectory(
+                    id=preserved_id,
+                    name=preserved_name,
+                    path=str(_canonical_path(old_path)),
+                    is_default=False,
+                    created_at=time.time(),
+                    last_scanned_at=self._default_dir.last_scanned_at,
+                )
+                self._directories[preserved_id] = preserved_entry
+                preserved = {
+                    "id": preserved_id,
+                    "name": preserved_name,
+                    "path": preserved_entry.path,
+                }
+
+            self._default_dir.path = str(canonical)
+            if matching_extra_id:
+                if promoted_name.strip() and promoted_name.strip() != GENERIC_DEFAULT_DIR_NAME:
+                    self._default_dir.name = promoted_name.strip()[:80]
+                else:
+                    self._default_dir.name = GENERIC_DEFAULT_DIR_NAME
+                if promoted_created:
+                    self._default_dir.created_at = promoted_created
+                self._default_dir.last_scanned_at = promoted_scanned
+            else:
+                self._default_dir.name = GENERIC_DEFAULT_DIR_NAME
+            self._save_directories_locked()
+            self._directories_loaded_from_disk = True
+            return {
+                "ok": True,
+                "changed": True,
+                "preserved_directory": preserved,
+                "recording_directory": {
+                    "id": "default",
+                    "name": self._default_dir.name,
+                    "path": self._default_dir.path,
+                },
+            }
 
     def all_directory_paths(self) -> list[Path]:
         with self._lock:
@@ -1274,6 +1525,9 @@ class AssetStore:
             if scoped_keys is not None and (
                 matched_root is None or _norm_key(matched_root) not in scoped_keys
             ):
+                continue
+            if matched_root is None and not _asset_parent_accessible(file_path):
+                present_or_ignored.add(aid)
                 continue
             if owner_accessible and not file_path.is_file():
                 computed_missing.add(aid)
@@ -3557,6 +3811,100 @@ class AssetStore:
                     pass
         return {"ok": True, "id": asset_id, "file_paths": file_paths}
 
+    def _directory_disk_info(self, root_path: Path) -> dict[str, Any]:
+        cache_key = _norm_key(root_path)
+        now = time.monotonic()
+        cached = self._disk_usage_cache.get(cache_key)
+        if cached and now - cached[0] < DISK_USAGE_CACHE_TTL_SEC:
+            return dict(cached[1])
+
+        probe = _nearest_existing_path(root_path)
+        if probe is None:
+            info = {
+                "disk_free_bytes": None,
+                "disk_total_bytes": None,
+                "disk_state": "unavailable",
+            }
+            self._disk_usage_cache[cache_key] = (now, info)
+            return dict(info)
+        try:
+            usage = shutil.disk_usage(probe)
+            free_bytes = int(usage.free)
+            total_bytes = int(usage.total)
+            if free_bytes < DISK_CRITICAL_FREE_BYTES:
+                disk_state = "critical"
+            elif free_bytes < DISK_LOW_FREE_BYTES:
+                disk_state = "low"
+            else:
+                disk_state = "ok"
+            info = {
+                "disk_free_bytes": free_bytes,
+                "disk_total_bytes": total_bytes,
+                "disk_state": disk_state,
+            }
+        except OSError:
+            info = {
+                "disk_free_bytes": None,
+                "disk_total_bytes": None,
+                "disk_state": "unavailable",
+            }
+        self._disk_usage_cache[cache_key] = (now, info)
+        return dict(info)
+
+    def unmanaged_assets_summary(self) -> dict[str, Any]:
+        with self._lock:
+            assets_snapshot = list(self._assets.values())
+            roots = list(self._all_roots_locked())
+
+        unmanaged_paths: list[Path] = []
+        for asset in assets_snapshot:
+            if not asset.file_path:
+                continue
+            parent = Path(asset.file_path).parent
+            owner = None
+            best_len = -1
+            for root in roots:
+                root_path = Path(root.path)
+                if _is_within_dir(parent, root_path):
+                    key_len = len(_norm_key(root_path))
+                    if key_len > best_len:
+                        owner = root
+                        best_len = key_len
+            if owner is None:
+                unmanaged_paths.append(Path(asset.file_path))
+
+        grouped: dict[str, list[Path]] = {}
+        for file_path in unmanaged_paths:
+            parent = _canonical_path(file_path.parent)
+            drive_key = parent.drive or parent.anchor or str(parent)
+            grouped.setdefault(drive_key, []).append(parent)
+
+        suggested: list[str] = []
+        seen: set[str] = set()
+        for parents in grouped.values():
+            candidate: Path | None = None
+            try:
+                common = Path(os.path.commonpath([str(item) for item in parents]))
+            except ValueError:
+                common = None
+            if common is not None and not _is_unsafe_library_root(common):
+                candidate = common
+            if candidate is None:
+                for parent in parents:
+                    if _is_unsafe_library_root(parent):
+                        continue
+                    key = _norm_key(parent)
+                    if key not in seen:
+                        seen.add(key)
+                        suggested.append(str(parent))
+                continue
+            key = _norm_key(candidate)
+            if key not in seen:
+                seen.add(key)
+                suggested.append(str(candidate))
+
+        return {"count": len(unmanaged_paths), "suggested_paths": suggested}
+
     def list_directories(self) -> list[dict[str, Any]]:
         with self._lock:
             roots = [
@@ -3675,6 +4023,7 @@ class AssetStore:
                     "total_bytes": sub_bytes,
                 })
 
+            disk_info = self._directory_disk_info(root_path)
             results.append({
                 "id": root.id,
                 "name": root.name,
@@ -3688,6 +4037,9 @@ class AssetStore:
                 "created_at": root.created_at,
                 "last_scanned_at": root.last_scanned_at,
                 "subfolders": subfolder_nodes,
+                "disk_free_bytes": disk_info["disk_free_bytes"],
+                "disk_total_bytes": disk_info["disk_total_bytes"],
+                "disk_state": disk_info["disk_state"],
             })
 
         with self._lock:
@@ -3760,7 +4112,7 @@ class AssetStore:
 
     def remove_directory(self, dir_id: str) -> dict[str, Any]:
         if dir_id == "default":
-            raise ValueError("默认录制目录不可移出，可在录制设置中修改保存路径。")
+            raise ValueError("当前录制目录不可移出，请先将其他路径设为录制目录。")
         with self._lock:
             target = self._directories.get(dir_id)
             if target is None:
@@ -4774,6 +5126,8 @@ class AssetStore:
                 if directory_id and (owner is None or owner.id != directory_id):
                     continue
                 if owner is not None and not Path(owner.path).is_dir():
+                    continue
+                if owner is None and asset.file_path and not _asset_parent_accessible(asset.file_path):
                     continue
                 if not asset.file_path or not Path(asset.file_path).is_file():
                     remove_ids.append(aid)

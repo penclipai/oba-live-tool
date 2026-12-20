@@ -14,7 +14,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn } from '@/lib/utils'
-import { buildFolderPickerNodes } from './recorderModel'
+import {
+  buildFolderPickerNodes,
+  directoryDiskTone,
+  formatDirectoryFreeSpace,
+} from './recorderModel'
 
 interface TextPromptDialogProps {
   open: boolean
@@ -219,6 +223,16 @@ export function MoveAssetsDialog({
                           <Folder className="h-3.5 w-3.5 shrink-0" />
                         )}
                         <span className="truncate font-medium">{node.label}</span>
+                        {node.isRoot && node.isRecordingRoot && (
+                          <span
+                            className={cn(
+                              'shrink-0 text-xs',
+                              selected ? 'text-primary-foreground/80' : 'text-muted-foreground',
+                            )}
+                          >
+                            录制目录
+                          </span>
+                        )}
                         {isCurrent && (
                           <span
                             className={cn(
@@ -230,13 +244,35 @@ export function MoveAssetsDialog({
                           </span>
                         )}
                       </span>
-                      <span
-                        className={cn(
-                          'shrink-0 font-mono text-xs tabular-nums',
-                          selected ? 'text-primary-foreground/80' : 'text-muted-foreground',
+                      <span className="flex shrink-0 items-center gap-2">
+                        {node.isRoot && (
+                          <span
+                            className={cn(
+                              'text-xs',
+                              selected
+                                ? 'text-primary-foreground/80'
+                                : directoryDiskTone(node.diskState) === 'critical'
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : directoryDiskTone(node.diskState) === 'low'
+                                    ? 'text-amber-700 dark:text-amber-300'
+                                    : 'text-muted-foreground',
+                            )}
+                          >
+                            {formatDirectoryFreeSpace({
+                              accessible: true,
+                              disk_free_bytes: node.diskFreeBytes,
+                              disk_state: node.diskState,
+                            })}
+                          </span>
                         )}
-                      >
-                        {node.assetCount}
+                        <span
+                          className={cn(
+                            'font-mono text-xs tabular-nums',
+                            selected ? 'text-primary-foreground/80' : 'text-muted-foreground',
+                          )}
+                        >
+                          {node.assetCount}
+                        </span>
                       </span>
                     </button>
                   )

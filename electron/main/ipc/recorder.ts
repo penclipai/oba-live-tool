@@ -134,6 +134,10 @@ export function setupRecorderIpcHandlers() {
     return videoRecorderService.scanDirectories(payload)
   })
 
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.setRecordingDirectory, (_, directoryId) => {
+    return videoRecorderService.setRecordingDirectory(directoryId)
+  })
+
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.selectDirectory, () => {
     return videoRecorderService.selectDirectory()
   })

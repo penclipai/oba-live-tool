@@ -1,7 +1,8 @@
-import { FolderOpen, Loader2, Save, Trash2 } from 'lucide-react'
+import { FolderOpen, HardDrive, Loader2, Plus, Save, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { RecorderSettings } from 'shared/electron-api'
+import type { AssetDirectoryInfo, RecorderSettings } from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -28,6 +29,12 @@ import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { RELAY_PLATFORMS } from '../Relay/platformMatcher'
 import { NotifySettingsTab } from './NotifySettingsTab'
+import {
+  directoryDiskTone,
+  formatBytes,
+  formatDirectoryFreeSpace,
+  formatRecordingDirectorySwitchToast,
+} from './recorderModel'
 import {
   fieldHintClass,
   fieldLabelClass,
@@ -120,10 +127,14 @@ export function SettingsSheet({
   const setSettingsTab = useRecorderStore(state => state.setSettingsTab)
   const selectedCookiePlatform = useRecorderStore(state => state.selectedCookiePlatform)
   const setSelectedCookiePlatform = useRecorderStore(state => state.setSelectedCookiePlatform)
+  const directories = useRecorderStore(state => state.directories)
+  const refreshDirectories = useRecorderStore(state => state.refreshDirectories)
   const [draft, setDraft] = useState<RecorderSettings | null>(null)
   const [cookieInput, setCookieInput] = useState('')
   const [saving, setSaving] = useState(false)
   const [savingCookie, setSavingCookie] = useState(false)
+  const [pendingLibraryPath, setPendingLibraryPath] = useState<string | null>(null)
+  const [libraryBusy, setLibraryBusy] = useState(false)
 
   useEffect(() => {
     if (!open) {
@@ -138,7 +149,9 @@ export function SettingsSheet({
     hydratedRef.current = true
     setDraft({ ...settings, proxy_platforms: [...settings.proxy_platforms] })
     setCookieInput('')
-  }, [open, settings, onEnsureReady])
+    setPendingLibraryPath(null)
+    void refreshDirectories()
+  }, [open, settings, onEnsureReady, refreshDirectories])
 
   const overseasPlatforms = useMemo(
     () => RELAY_PLATFORMS.filter(p => p.region === 'overseas').map(p => p.name),
@@ -152,18 +165,108 @@ export function SettingsSheet({
   }, [])
 
   const handleBrowseDir = async () => {
-    const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.selectSaveDir)
+    const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.selectDirectory)
     const chosenPath = res.path
     if (res.ok && !res.canceled && chosenPath) {
-      setDraft(prev => (prev ? { ...prev, save_dir: chosenPath } : prev))
+      setPendingLibraryPath(chosenPath)
     } else if (!res.ok && res.error) {
       toast.error(res.error)
     }
   }
 
-  const handleOpenDir = async () => {
+  const handleOpenDir = async (dirPath?: string) => {
+    if (dirPath) {
+      const res = await window.ipcRenderer.invoke(
+        IPC_CHANNELS.tasks.recorder.openDirectory,
+        dirPath,
+      )
+      if (!res.ok && res.error) toast.error(res.error)
+      return
+    }
     const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.openSaveDir)
     if (!res.ok && res.error) toast.error(res.error)
+  }
+
+  const applyRecordingSwitch = async (directoryId: string, fallbackPath: string) => {
+    const res = await window.ipcRenderer.invoke(
+      IPC_CHANNELS.tasks.recorder.setRecordingDirectory,
+      directoryId,
+    )
+    if (!res.ok) {
+      toast.error(res.error || '切换录制目录失败')
+      return false
+    }
+    const nextPath = res.snapshot?.settings.save_dir || fallbackPath
+    setDraft(prev => (prev ? { ...prev, save_dir: nextPath } : prev))
+    await refreshDirectories()
+    toast.success(formatRecordingDirectorySwitchToast(nextPath, res.preserved_directory))
+    await onSaved()
+    return true
+  }
+
+  const handleSetRecordingDirectory = async (dir: AssetDirectoryInfo) => {
+    if (dir.is_default || libraryBusy) return
+    setLibraryBusy(true)
+    try {
+      await applyRecordingSwitch(dir.id, dir.path)
+    } finally {
+      setLibraryBusy(false)
+    }
+  }
+
+  const handleRemoveLibraryDirectory = async (dir: AssetDirectoryInfo) => {
+    if (dir.is_default || libraryBusy) return
+    setLibraryBusy(true)
+    try {
+      const res = await window.ipcRenderer.invoke(
+        IPC_CHANNELS.tasks.recorder.removeDirectory,
+        dir.id,
+      )
+      if (!res.ok) {
+        toast.error(res.error || '移出素材库失败')
+        return
+      }
+      toast.success(`已将「${dir.name}」移出素材库，磁盘文件已保留`)
+      await refreshDirectories()
+      await onSaved()
+    } finally {
+      setLibraryBusy(false)
+    }
+  }
+
+  const handleAddLibraryPath = async (asRecording: boolean) => {
+    if (!pendingLibraryPath || libraryBusy) return
+    setLibraryBusy(true)
+    try {
+      const existing = directories.find(dir => dir.path === pendingLibraryPath)
+      if (existing) {
+        if (asRecording) {
+          await applyRecordingSwitch(existing.id, existing.path)
+        } else {
+          toast.success(`「${existing.name}」已在素材库中`)
+        }
+        setPendingLibraryPath(null)
+        return
+      }
+      const added = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.addDirectory, {
+        path: pendingLibraryPath,
+        auto_scan: true,
+      })
+      if (!added.ok || !added.directory) {
+        toast.error(added.error || '添加素材库路径失败')
+        return
+      }
+      if (asRecording) {
+        await applyRecordingSwitch(added.directory.id, added.directory.path)
+      } else {
+        toast.success(`已添加素材库路径「${added.directory.name}」`)
+        await refreshDirectories()
+        await onSaved()
+      }
+      setPendingLibraryPath(null)
+    } finally {
+      setLibraryBusy(false)
+    }
   }
 
   const handleSaveSettings = async () => {
@@ -175,7 +278,17 @@ export function SettingsSheet({
         toast.error(res?.error || '保存录制设置失败')
         return
       }
-      toast.success('录制设置已保存')
+      const preserved = res.data?.preserved_directory
+      if (preserved?.path) {
+        toast.success(
+          formatRecordingDirectorySwitchToast(
+            res.data?.settings.save_dir || draft.save_dir,
+            preserved,
+          ),
+        )
+      } else {
+        toast.success('录制设置已保存')
+      }
       await onSaved()
       onOpenChange(false)
     } finally {
@@ -295,35 +408,145 @@ export function SettingsSheet({
 
               <div className={cn(sheetBodyClass, settingsTab === 'notify' && 'hidden')}>
                 <TabsContent value="storage" className="mt-0">
-                  <SheetSection title="保存位置">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="save-dir-input" className={fieldLabelClass}>
-                        保存根目录
-                      </Label>
-                      <div className="flex gap-2">
-                        <Input
-                          id="save-dir-input"
-                          value={draft.save_dir}
-                          onChange={e => setDraft({ ...draft, save_dir: e.target.value })}
-                          className={cn('min-w-0 flex-1', monoInputClass)}
-                        />
-                        <Button
-                          variant="outline"
-                          className="shrink-0"
-                          onClick={() => void handleBrowseDir()}
-                        >
-                          选择
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="icon"
-                          className="shrink-0"
-                          aria-label="打开保存目录"
-                          onClick={() => void handleOpenDir()}
-                        >
-                          <FolderOpen />
-                        </Button>
-                      </div>
+                  <SheetSection
+                    title="素材库路径与录制目录"
+                    description="所有已添加路径都会统一浏览、搜索和管理。带「录制目录」标记的路径用于写入新录像。"
+                  >
+                    <div className="space-y-2" data-testid="library-path-manager">
+                      {directories.map(dir => {
+                        const diskTone = directoryDiskTone(
+                          dir.accessible ? dir.disk_state : 'unavailable',
+                        )
+                        return (
+                          <div
+                            key={dir.id}
+                            className="rounded-lg border px-3 py-2"
+                            data-testid={`settings-library-path-${dir.id}`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <HardDrive className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                  <span className="truncate text-sm font-medium">{dir.name}</span>
+                                  {dir.is_default && (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-5 shrink-0 px-1.5 text-xs font-normal"
+                                    >
+                                      录制目录
+                                    </Badge>
+                                  )}
+                                  {!dir.accessible && (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-5 shrink-0 px-1.5 text-xs font-normal text-muted-foreground"
+                                    >
+                                      离线
+                                    </Badge>
+                                  )}
+                                </div>
+                                <div className={cn('truncate', monoInputClass)}>{dir.path}</div>
+                                <div
+                                  className={cn(
+                                    'text-xs',
+                                    diskTone === 'critical'
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : diskTone === 'low'
+                                        ? 'text-amber-700 dark:text-amber-300'
+                                        : 'text-muted-foreground',
+                                  )}
+                                >
+                                  {formatDirectoryFreeSpace(dir)}
+                                  {typeof dir.disk_total_bytes === 'number'
+                                    ? ` / ${formatBytes(dir.disk_total_bytes)}`
+                                    : ''}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 flex-col items-end gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-7 w-7"
+                                  aria-label={`打开 ${dir.name}`}
+                                  onClick={() => void handleOpenDir(dir.path)}
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                </Button>
+                                {!dir.is_default && (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs"
+                                    disabled={libraryBusy}
+                                    onClick={() => void handleSetRecordingDirectory(dir)}
+                                  >
+                                    设为录制目录
+                                  </Button>
+                                )}
+                                {!dir.is_default && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs text-muted-foreground"
+                                    disabled={libraryBusy}
+                                    onClick={() => void handleRemoveLibraryDirectory(dir)}
+                                  >
+                                    移除（不删文件）
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )
+                      })}
+
+                      {pendingLibraryPath && (
+                        <div className="space-y-2 rounded-lg border border-dashed px-3 py-2">
+                          <div className="text-xs text-muted-foreground">已选择新路径</div>
+                          <div className={cn('truncate', monoInputClass)}>{pendingLibraryPath}</div>
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              disabled={libraryBusy}
+                              onClick={() => void handleAddLibraryPath(true)}
+                            >
+                              添加并设为录制目录
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              disabled={libraryBusy}
+                              onClick={() => void handleAddLibraryPath(false)}
+                            >
+                              仅添加到素材库
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => setPendingLibraryPath(null)}
+                            >
+                              取消
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      <Button
+                        variant="outline"
+                        className="w-full"
+                        disabled={libraryBusy}
+                        onClick={() => void handleBrowseDir()}
+                        data-testid="settings-add-library-path"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        添加新路径…
+                      </Button>
+                      <p className="text-xs leading-5 text-muted-foreground">
+                        切换录制目录后，原路径会自动保留在素材库中，旧素材仍可统一管理；正在录制的任务将继续写入原路径。
+                      </p>
                     </div>
                   </SheetSection>
 

@@ -5,6 +5,7 @@ import type {
   AssetDirectoryInfo,
   AssetScanSummary,
   MediaAsset,
+  PreservedDirectoryInfo,
   PushHistoryEntry,
   PushPlusConfig,
   PushPlusSummary,
@@ -18,6 +19,7 @@ import type {
   RecorderSnapshot,
   RecorderUpdateTaskInput,
   SubtitleCue,
+  UnmanagedAssetsInfo,
 } from 'shared/electron-api'
 import { videoRelayService } from './VideoRelayService'
 
@@ -1129,6 +1131,7 @@ export class VideoRecorderService {
       return await videoRelayService.requestSidecarJson<{
         ok: boolean
         directories: AssetDirectoryInfo[]
+        unmanaged_assets?: UnmanagedAssetsInfo
         error?: string
       }>('api/recorder/directories', { timeoutMs: 5000 })
     } catch (error) {
@@ -1219,6 +1222,29 @@ export class VideoRecorderService {
       return {
         ok: false,
         error: error instanceof Error ? error.message : '移出素材目录失败。',
+      }
+    }
+  }
+
+  async setRecordingDirectory(directoryId: string) {
+    const failure = await this.ensureRunning()
+    if (failure) return { ok: false, error: failure.error ?? '录制服务未运行。' }
+    try {
+      return await videoRelayService.requestSidecarJson<{
+        ok: boolean
+        snapshot: RecorderSnapshot
+        directories: AssetDirectoryInfo[]
+        preserved_directory?: PreservedDirectoryInfo | null
+        unmanaged_assets?: UnmanagedAssetsInfo
+      }>('api/recorder/directories/set-recording', {
+        method: 'POST',
+        body: JSON.stringify({ directory_id: directoryId }),
+        timeoutMs: 15000,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : '切换录制目录失败。',
       }
     }
   }

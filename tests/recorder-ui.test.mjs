@@ -14,10 +14,12 @@ import {
   buildFolderPickerNodes,
   buildWritingPreviewSrc,
   buildWritingPreviewStatusUrl,
+  canRemoveLibraryDirectory,
   clampAssetGridSize,
   deriveMonitorHealth,
   deriveRecorderSummary,
   deriveRoomMode,
+  directoryDiskTone,
   formatAssetDate,
   formatAssetDateFull,
   formatAssetGridSizeLabel,
@@ -25,7 +27,9 @@ import {
   formatAssetSubtitleShort,
   formatBitrate,
   formatBytes,
+  formatDirectoryFreeSpace,
   formatDurationSec,
+  formatRecordingDirectorySwitchToast,
   formatResolutionLabel,
   formatScanSummaryToast,
   formatTimecode,
@@ -37,8 +41,10 @@ import {
   roomWriteHealthLabel,
   shouldCommitWritingPreviewSeek,
   shouldResumeWritingPreviewAfterRestart,
+  shouldShowUnmanagedAssetsBanner,
   summarizeAssets,
   toggleAssetColumnSort,
+  unmanagedAssetsBannerKey,
   updateAssetSelection,
   writingPreviewDisplayDuration,
   writingPreviewLatestOffset,
@@ -400,6 +406,38 @@ test('asset breadcrumbs, folder picker nodes, scan toast, and store directory fa
   const nodes = buildFolderPickerNodes(dirs)
   assert.equal(nodes.length, 3)
   assert.equal(nodes[2].depth, 2)
+  assert.equal(nodes[0].isRecordingRoot, true)
+  assert.equal(canRemoveLibraryDirectory(dirs[0]), false)
+  assert.equal(canRemoveLibraryDirectory(dirs[1]), true)
+  assert.equal(formatDirectoryFreeSpace({ accessible: false, disk_state: 'unavailable' }), '离线')
+  assert.equal(
+    formatDirectoryFreeSpace({
+      accessible: true,
+      disk_free_bytes: 120 * 1024 ** 3,
+      disk_state: 'ok',
+    }),
+    '剩余 120 GB',
+  )
+  assert.equal(directoryDiskTone('critical'), 'critical')
+  assert.equal(
+    shouldShowUnmanagedAssetsBanner({ count: 3, suggested_paths: ['D:\\\\old'] }, null),
+    true,
+  )
+  assert.equal(
+    shouldShowUnmanagedAssetsBanner(
+      { count: 3, suggested_paths: ['D:\\\\old'] },
+      unmanagedAssetsBannerKey({ count: 3, suggested_paths: ['D:\\\\old'] }),
+    ),
+    false,
+  )
+  assert.equal(
+    formatRecordingDirectorySwitchToast('E:\\\\recordings', {
+      id: 'abc',
+      name: 'recordings (D:)',
+      path: 'D:\\\\recordings',
+    }),
+    '已将录制目录切换为 E:\\\\recordings，原路径「recordings (D:)」已保留在素材库中',
+  )
 
   assert.equal(
     formatScanSummaryToast({
@@ -927,6 +965,10 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   const settingsSrc = fs.readFileSync(path.join(recorderDir, 'SettingsSheet.tsx'), 'utf8')
   assert.ok(settingsSrc.includes('同步生成北京时间轴标记（.srt）'))
   assert.ok(settingsSrc.includes("settingsTab === 'cookies'"))
+  assert.ok(settingsSrc.includes('素材库路径与录制目录'))
+  assert.ok(settingsSrc.includes('添加并设为录制目录'))
+  assert.ok(settingsSrc.includes('仅添加到素材库'))
+  assert.ok(settingsSrc.includes('切换录制目录后，原路径会自动保留在素材库中'))
 
   const inspectorSrc = fs.readFileSync(path.join(recorderDir, 'AssetInspectorSheet.tsx'), 'utf8')
   assert.ok(inspectorSrc.includes('bg-white font-medium text-zinc-950'))
@@ -944,11 +986,19 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   assert.ok(assetLibSrc.includes('<fieldset') && assetLibSrc.includes('切换素材视图'))
   assert.ok(assetLibSrc.includes('<kbd') && assetLibSrc.includes('/'))
   assert.ok(assetLibSrc.includes('aria-label={`选择 '))
+  assert.ok(assetLibSrc.includes('unmanaged-assets-banner'))
+  assert.ok(assetLibSrc.includes('加入素材库'))
+  assert.ok(assetLibSrc.includes('setRecordingDirectory'))
 
   const railSrc = fs.readFileSync(path.join(recorderDir, 'DirectoryRail.tsx'), 'utf8')
   assert.ok(railSrc.includes('TooltipProvider'))
   assert.ok(railSrc.includes('prune_missing: true'))
   assert.ok(railSrc.includes('data-testid="asset-directory-scroll"'))
+  assert.ok(railSrc.includes('录制目录'))
+  assert.ok(railSrc.includes('设为录制目录'))
+  assert.ok(railSrc.includes('添加素材库路径'))
+  assert.ok(railSrc.includes('formatDirectoryFreeSpace'))
+  assert.ok(railSrc.includes('录制目录不可移出'))
   assert.ok(railSrc.includes('overflow-y-auto'))
   assert.ok(railSrc.includes('overscroll-contain'))
   assert.ok(assetLibSrc.includes('data-testid="asset-results-pane"'))

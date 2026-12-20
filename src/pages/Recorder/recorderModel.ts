@@ -4,11 +4,13 @@ import type {
   AssetScanSummary,
   AssetSortKey,
   MediaAsset,
+  PreservedDirectoryInfo,
   RecorderAddTaskInput,
   RecorderRoomState,
   RecorderRoomTask,
   RecorderServiceStatus,
   RecorderSnapshot,
+  UnmanagedAssetsInfo,
 } from 'shared/electron-api'
 import { detectRelayPlatform } from '../Relay/platformMatcher'
 
@@ -525,6 +527,10 @@ export interface FolderPickerNode {
   directoryId: string
   isRoot: boolean
   assetCount: number
+  isRecordingRoot?: boolean
+  diskFreeBytes?: number | null
+  diskTotalBytes?: number | null
+  diskState?: AssetDirectoryInfo['disk_state']
 }
 
 export function buildFolderPickerNodes(directories: AssetDirectoryInfo[]): FolderPickerNode[] {
@@ -538,6 +544,10 @@ export function buildFolderPickerNodes(directories: AssetDirectoryInfo[]): Folde
       directoryId: dir.id,
       isRoot: true,
       assetCount: dir.direct_count,
+      isRecordingRoot: dir.is_default,
+      diskFreeBytes: dir.disk_free_bytes,
+      diskTotalBytes: dir.disk_total_bytes,
+      diskState: dir.disk_state,
     })
     for (const sub of dir.subfolders) {
       nodes.push({
@@ -551,6 +561,72 @@ export function buildFolderPickerNodes(directories: AssetDirectoryInfo[]): Folde
     }
   }
   return nodes
+}
+
+export function formatDirectoryFreeSpace(dir: {
+  accessible?: boolean
+  disk_free_bytes?: number | null
+  disk_state?: AssetDirectoryInfo['disk_state']
+}): string {
+  if (dir.accessible === false || dir.disk_state === 'unavailable') return '离线'
+  if (typeof dir.disk_free_bytes !== 'number' || !Number.isFinite(dir.disk_free_bytes)) {
+    return '空间未知'
+  }
+  return `剩余 ${formatBytes(dir.disk_free_bytes)}`
+}
+
+export function directoryDiskTone(
+  diskState?: AssetDirectoryInfo['disk_state'],
+): 'ok' | 'low' | 'critical' | 'unavailable' {
+  if (diskState === 'low' || diskState === 'critical' || diskState === 'unavailable') {
+    return diskState
+  }
+  return 'ok'
+}
+
+export function formatDirectoryDiskTooltip(dir: AssetDirectoryInfo): string {
+  const free = typeof dir.disk_free_bytes === 'number' ? formatBytes(dir.disk_free_bytes) : '未知'
+  const total =
+    typeof dir.disk_total_bytes === 'number' ? formatBytes(dir.disk_total_bytes) : '未知'
+  const stateLabel =
+    dir.accessible === false || dir.disk_state === 'unavailable'
+      ? '离线或无法读取磁盘空间'
+      : dir.disk_state === 'critical'
+        ? '剩余空间严重不足'
+        : dir.disk_state === 'low'
+          ? '剩余空间偏低'
+          : '空间充足'
+  return `${dir.path}\n剩余 ${free} / 共 ${total}\n${stateLabel}`
+}
+
+export function canRemoveLibraryDirectory(dir: Pick<AssetDirectoryInfo, 'is_default'>): boolean {
+  return !dir.is_default
+}
+
+export function shouldShowUnmanagedAssetsBanner(
+  unmanaged: UnmanagedAssetsInfo | null | undefined,
+  dismissedKey: string | null,
+): boolean {
+  if (!unmanaged || unmanaged.count <= 0 || unmanaged.suggested_paths.length === 0) return false
+  const key = `${unmanaged.count}:${unmanaged.suggested_paths.join('|')}`
+  return dismissedKey !== key
+}
+
+export function unmanagedAssetsBannerKey(
+  unmanaged: UnmanagedAssetsInfo | null | undefined,
+): string {
+  if (!unmanaged) return ''
+  return `${unmanaged.count}:${unmanaged.suggested_paths.join('|')}`
+}
+
+export function formatRecordingDirectorySwitchToast(
+  recordingPath: string,
+  preserved?: PreservedDirectoryInfo | null,
+): string {
+  if (preserved?.path) {
+    return `已将录制目录切换为 ${recordingPath}，原路径「${preserved.name || preserved.path}」已保留在素材库中`
+  }
+  return `已将录制目录切换为 ${recordingPath}`
 }
 
 export function formatScanSummaryToast(scan: AssetScanSummary): string {

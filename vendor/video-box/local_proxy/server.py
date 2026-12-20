@@ -2017,6 +2017,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_recorder_directories_remove()
         elif parsed.path == "/api/recorder/directories/scan":
             self.handle_recorder_directories_scan()
+        elif parsed.path == "/api/recorder/directories/set-recording":
+            self.handle_recorder_directories_set_recording()
         elif parsed.path == "/api/recorder/folders/create":
             self.handle_recorder_folders_create()
         elif parsed.path == "/api/recorder/folders/rename":
@@ -2420,7 +2422,11 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
     def handle_recorder_directories_list(self) -> None:
         if not self.require_local_control():
             return
-        self.send_json({"ok": True, "directories": ASSET_STORE.list_directories()})
+        self.send_json({
+            "ok": True,
+            "directories": ASSET_STORE.list_directories(),
+            "unmanaged_assets": ASSET_STORE.unmanaged_assets_summary(),
+        })
 
     def handle_recorder_directories_add(self) -> None:
         data = self._parse_json_post()
@@ -2470,6 +2476,38 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc), "error_code": "lease_expired"}, HTTPStatus.CONFLICT)
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_directories_set_recording(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        directory_id = str(data.get("directory_id", "")).strip()
+        if not directory_id:
+            self.send_json({"error": "缺少目录 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            snapshot = RECORDER.set_recording_directory(directory_id)
+            preserved = snapshot.get("preserved_directory") or {}
+            preserved_path = str(preserved.get("path", "")).strip()
+            recording_path = str((snapshot.get("settings") or {}).get("save_dir", "")).strip()
+            if preserved_path:
+                RECORDER.log(
+                    "info",
+                    f"已切换录制目录至 {recording_path}，原路径已保留在素材库：{preserved_path}",
+                )
+            else:
+                RECORDER.log("info", f"已切换录制目录至 {recording_path}")
+            self.send_json({
+                "ok": True,
+                "snapshot": snapshot,
+                "directories": snapshot.get("directories") or ASSET_STORE.list_directories(),
+                "preserved_directory": snapshot.get("preserved_directory"),
+                "unmanaged_assets": snapshot.get("unmanaged_assets") or ASSET_STORE.unmanaged_assets_summary(),
+            })
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 

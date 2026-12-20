@@ -5,6 +5,7 @@ import type {
   MediaAsset,
   RecorderAssetFilter,
   RecorderServiceStatus,
+  UnmanagedAssetsInfo,
 } from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { create } from 'zustand'
@@ -47,6 +48,7 @@ interface RecorderStoreState {
   status: RecorderServiceStatus | null
   assets: MediaAsset[]
   directories: AssetDirectoryInfo[]
+  unmanagedAssets: UnmanagedAssetsInfo
   assetFacets: AssetListFacets
   scanning: boolean
   mediaBaseUrl: string
@@ -67,7 +69,7 @@ interface RecorderStoreState {
   selectedCookiePlatform: string
   setStatus: (status: RecorderServiceStatus | null) => void
   setAssets: (assets: MediaAsset[], mediaBaseUrl?: string, facets?: AssetListFacets) => void
-  setDirectories: (directories: AssetDirectoryInfo[]) => void
+  setDirectories: (directories: AssetDirectoryInfo[], unmanagedAssets?: UnmanagedAssetsInfo) => void
   setAssetFilter: (filter: RecorderAssetFilter) => void
   setActiveTab: (tab: RecorderMainTab) => void
   setMonitorFilterTab: (tab: MonitorFilterTab) => void
@@ -161,6 +163,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
       status: null,
       assets: [],
       directories: [],
+      unmanagedAssets: { count: 0, suggested_paths: [] },
       assetFacets: EMPTY_FACETS,
       scanning: false,
       mediaBaseUrl: 'http://127.0.0.1:5000/',
@@ -195,7 +198,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
           assetFacets: facets ?? state.assetFacets,
         }))
       },
-      setDirectories: directories => {
+      setDirectories: (directories, unmanagedAssets) => {
         const currentFilter = get().assetFilter
         let nextFilter: RecorderAssetFilter | null = null
         if (directories.length > 0) {
@@ -219,11 +222,12 @@ export const useRecorderStore = create<RecorderStoreState>()(
             }
           }
         }
+        const nextUnmanaged = unmanagedAssets ?? get().unmanagedAssets
         if (nextFilter) {
-          set({ directories, assetFilter: nextFilter })
+          set({ directories, unmanagedAssets: nextUnmanaged, assetFilter: nextFilter })
           void get().refreshAssets(nextFilter)
         } else {
-          set({ directories })
+          set({ directories, unmanagedAssets: nextUnmanaged })
         }
       },
       setAssetFilter: filter => {
@@ -267,7 +271,7 @@ export const useRecorderStore = create<RecorderStoreState>()(
         try {
           const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.listDirectories)
           if (res.ok) {
-            get().setDirectories(res.directories)
+            get().setDirectories(res.directories, res.unmanaged_assets)
             return res.directories
           }
         } catch {}

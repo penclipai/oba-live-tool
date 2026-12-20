@@ -850,6 +850,9 @@ export interface MediaAsset {
   subtitle_path: string
   has_subtitles: boolean
   media_url: string
+  preview_url: string
+  preview_segment_index: number
+  preview_segment_count: number
   file_exists: boolean
   directory_id: string
   folder_path: string

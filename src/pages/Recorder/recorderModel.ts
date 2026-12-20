@@ -611,3 +611,27 @@ export function formatAssetSubtitleShort(
   if (!anchor || anchor === asset.title?.trim()) return assetPlatformLabel(asset)
   return anchor
 }
+
+export function buildWritingPreviewSrc(
+  mediaBaseUrl: string,
+  previewUrl: string,
+  startSec = 0,
+  nonce = 0,
+): string {
+  if (!previewUrl) return ''
+  const base = `${mediaBaseUrl}${previewUrl.replace(/^\//, '')}`
+  const params = new URLSearchParams()
+  if (startSec > 0.05) params.set('t', startSec.toFixed(2))
+  params.set('r', String(nonce))
+  return `${base}?${params.toString()}`
+}
+
+export function writingPreviewStatusLabel(
+  asset: Pick<MediaAsset, 'status' | 'preview_segment_count' | 'preview_segment_index'>,
+): string {
+  if (asset.status !== 'writing') return ''
+  if ((asset.preview_segment_count ?? 0) > 1) {
+    return `录制中 · 分段 ${(asset.preview_segment_index ?? 0) + 1}/${asset.preview_segment_count}`
+  }
+  return '录制中 · 边录边看'
+}

@@ -50,6 +50,7 @@ export function setupLanLibraryIpcHandlers() {
         ok: false,
         assets: [],
         directories: [],
+        can_manage: false,
         error: errorMessage(error, '读取远程素材库失败。'),
       }
     }
@@ -61,6 +62,36 @@ export function setupLanLibraryIpcHandlers() {
       return { ok: true, jobs }
     } catch (error) {
       return { ok: false, error: errorMessage(error, '创建复制任务失败。') }
+    }
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.lanLibrary.pushAssets, async (_, payload) => {
+    try {
+      const jobs = await lanLibraryService.pushAssets(payload)
+      return { ok: true, jobs }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error, '创建推送任务失败。') }
+    }
+  })
+
+  typedIpcMainHandle(
+    IPC_CHANNELS.tasks.lanLibrary.updatePeerAssetMetadata,
+    async (_, peerId, assetId, patch) => {
+      try {
+        const asset = await lanLibraryService.updatePeerAssetMetadata(peerId, assetId, patch)
+        return { ok: true, asset }
+      } catch (error) {
+        return { ok: false, error: errorMessage(error, '更新远程素材失败。') }
+      }
+    },
+  )
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.lanLibrary.deletePeerAsset, async (_, peerId, assetId) => {
+    try {
+      const result = await lanLibraryService.deletePeerAsset(peerId, assetId)
+      return { ok: true, id: result.id }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error, '删除远程素材失败。') }
     }
   })
 
@@ -113,6 +144,15 @@ export function setupLanLibraryIpcHandlers() {
       return { ok: true, config }
     } catch (error) {
       return { ok: false, error: errorMessage(error, '移除信任设备失败。') }
+    }
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.tasks.lanLibrary.setClientPermission, async (_, payload) => {
+    try {
+      const config = await lanLibraryService.setLocalClientPermission(payload)
+      return { ok: true, config }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error, '更新设备权限失败。') }
     }
   })
 }

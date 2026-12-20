@@ -74,5 +74,6 @@ export type LanPeerAssetsResult = {
   ok: boolean
   assets: LanRemoteAsset[]
   directories: LanRemoteDirectory[]
+  can_manage?: boolean
   error?: string
 }

@@ -26,6 +26,7 @@ import {
   Search,
   SearchCheck,
   SearchX,
+  Send,
   SlidersHorizontal,
   Star,
   Tag,
@@ -95,6 +96,7 @@ import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
 import { AssetPoster } from './AssetPoster'
 import { DirectoryRail } from './DirectoryRail'
+import { LanPushDialog } from './LanPushDialog'
 import { RemoteAssetLibrary } from './RemoteAssetLibrary'
 import {
   ASSET_DATE_RANGE_OPTIONS,
@@ -152,6 +154,7 @@ interface AssetLibraryProps {
   remoteAssets?: LanRemoteAsset[]
   remoteLoading?: boolean
   remoteError?: string
+  remoteCanManage?: boolean
   defaultDirectoryId?: string
   onRefreshLanPeers?: () => void
   onAddManualLanPeer?: () => void
@@ -159,6 +162,16 @@ interface AssetLibraryProps {
   onRefreshRemoteAssets?: () => void
   onBackToLocalLibrary?: () => void
   onCopyRemoteAssets?: (assetIds: string[], targetDirectoryId: string) => Promise<void>
+  onUpdateRemoteAsset?: (
+    assetId: string,
+    patch: { title?: string; starred?: boolean; tags?: string[]; note?: string },
+  ) => Promise<void>
+  onDeleteRemoteAsset?: (assetId: string) => Promise<void>
+  onPushLocalAssets?: (
+    assetIds: string[],
+    peerId: string,
+    targetDirectoryId?: string,
+  ) => Promise<void>
 }
 
 type PromptModalState =
@@ -252,6 +265,7 @@ function buildAssetActions(
     onRegenThumb: (asset: MediaAsset) => void
     onReprobe: (asset: MediaAsset) => void
     onDelete: (asset: MediaAsset) => void
+    onSendLan?: (asset: MediaAsset) => void
   },
 ): AssetActionEntry[] {
   const isBusy = asset.status === 'writing' || asset.status === 'processing'
@@ -317,6 +331,13 @@ function buildAssetActions(
       onClick: () => handlers.onReprobe(asset),
     },
     {
+      key: 'send-lan',
+      label: '发送到局域网设备',
+      icon: Send,
+      disabled: isBusy || !asset.file_exists,
+      onClick: () => handlers.onSendLan?.(asset),
+    },
+    {
       key: 'delete',
       label: '移至回收站',
       icon: Trash2,
@@ -347,6 +368,7 @@ export function AssetLibrary({
   remoteAssets = [],
   remoteLoading = false,
   remoteError,
+  remoteCanManage = false,
   defaultDirectoryId = 'default',
   onRefreshLanPeers,
   onAddManualLanPeer,
@@ -354,6 +376,9 @@ export function AssetLibrary({
   onRefreshRemoteAssets,
   onBackToLocalLibrary,
   onCopyRemoteAssets,
+  onUpdateRemoteAsset,
+  onDeleteRemoteAsset,
+  onPushLocalAssets,
 }: AssetLibraryProps) {
   const { toast } = useToast()
   const unmanagedAssets = useRecorderStore(state => state.unmanagedAssets)
@@ -363,6 +388,8 @@ export function AssetLibrary({
   const setAssetGridSize = useRecorderStore(state => state.setAssetGridSize)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [draggingAssetIds, setDraggingAssetIds] = useState<string[]>([])
+  const [draggingRemoteAssetIds, setDraggingRemoteAssetIds] = useState<string[]>([])
+  const [pushDialogIds, setPushDialogIds] = useState<string[] | null>(null)
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false)
   const [tagPopoverOpen, setTagPopoverOpen] = useState(false)
   const [batchTagInput, setBatchTagInput] = useState('')
@@ -1220,6 +1247,7 @@ export function AssetLibrary({
           void onRefresh()
         }),
     onDelete: (asset: MediaAsset) => setSingleDeleteTarget(asset),
+    onSendLan: (asset: MediaAsset) => setPushDialogIds([asset.id]),
   }
 
   const promptDefaults = useMemo(() => {
@@ -1357,6 +1385,7 @@ export function AssetLibrary({
         filter={filter}
         scanning={scanning}
         draggingCount={draggingAssetIds.length}
+        draggingRemoteCount={draggingRemoteAssetIds.length}
         onSelectFilter={onFilterChange}
         onAddDirectory={() => void handleAddDirectory()}
         onScan={payload => void handleScan(payload)}
@@ -1369,6 +1398,26 @@ export function AssetLibrary({
         onDeleteSubfolder={folder => setDeleteSubTarget(folder)}
         onPruneMissing={() => void handlePruneMissing()}
         onDropAssets={targetPath => void handleDropToFolder(targetPath)}
+        onDropRemoteAssets={directoryId => {
+          const ids = draggingRemoteAssetIds
+          setDraggingRemoteAssetIds([])
+          if (ids.length === 0) return
+          void onCopyRemoteAssets?.(ids, directoryId)
+        }}
+        onDropLocalAssetsToPeer={peer => {
+          const ids = draggingAssetIds
+          setDraggingAssetIds([])
+          if (ids.length === 0) return
+          if (!peer.online) {
+            toast.error('该设备当前离线，无法推送。')
+            return
+          }
+          if (!peer.paired) {
+            toast.error('请先与该设备配对。')
+            return
+          }
+          void onPushLocalAssets?.(ids, peer.id)
+        }}
         lanPeers={lanPeers}
         selectedLanPeerId={selectedLanPeer?.id ?? null}
         onRefreshLanPeers={onRefreshLanPeers}
@@ -1382,6 +1431,7 @@ export function AssetLibrary({
           assets={remoteAssets}
           loading={remoteLoading}
           error={remoteError}
+          canManage={remoteCanManage}
           localDirectories={directories}
           defaultDirectoryId={defaultDirectoryId}
           onRefresh={() => onRefreshRemoteAssets?.()}
@@ -1389,6 +1439,14 @@ export function AssetLibrary({
           onCopy={async (assetIds, targetDirectoryId) => {
             await onCopyRemoteAssets?.(assetIds, targetDirectoryId)
           }}
+          onUpdateMetadata={async (assetId, patch) => {
+            await onUpdateRemoteAsset?.(assetId, patch)
+          }}
+          onDelete={async assetId => {
+            await onDeleteRemoteAsset?.(assetId)
+          }}
+          onDragStart={ids => setDraggingRemoteAssetIds(ids)}
+          onDragEnd={() => setDraggingRemoteAssetIds([])}
         />
       ) : null}
 
@@ -2046,6 +2104,17 @@ export function AssetLibrary({
                 type="button"
                 className={selectionActionClass}
                 disabled={batchBusy}
+                aria-label="发送到局域网设备"
+                onClick={() => setPushDialogIds(selectedIds)}
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span className={selectionLabelClass}>发送到局域网设备</span>
+              </button>
+
+              <button
+                type="button"
+                className={selectionActionClass}
+                disabled={batchBusy}
                 aria-label="移动到..."
                 onClick={() => setMoveTargetIds(selectedIds)}
               >
@@ -2327,6 +2396,21 @@ export function AssetLibrary({
                             >
                               <span className="line-clamp-2 wrap-anywhere">{displayTitle}</span>
                             </button>
+
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="mt-1 h-7 px-2 text-xs shadow-none"
+                              disabled={
+                                asset.status === 'writing' ||
+                                asset.status === 'processing' ||
+                                !asset.file_exists
+                              }
+                              onClick={() => setPushDialogIds([asset.id])}
+                            >
+                              <Send className="mr-1 h-3 w-3" />
+                              发送到局域网设备
+                            </Button>
 
                             <div className="hidden truncate text-xs leading-4 text-muted-foreground @[104px]:block">
                               {shortSubtitle === subtitle ? (
@@ -2667,6 +2751,19 @@ export function AssetLibrary({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <LanPushDialog
+        open={pushDialogIds !== null}
+        assetIds={pushDialogIds ?? []}
+        peers={lanPeers}
+        onOpenChange={open => {
+          if (!open) setPushDialogIds(null)
+        }}
+        onConfirm={async (peerId, targetDirectoryId) => {
+          await onPushLocalAssets?.(pushDialogIds ?? [], peerId, targetDirectoryId)
+          setSelectedIds([])
+        }}
+      />
 
       <AlertDialog
         open={singleDeleteTarget !== null}

@@ -434,6 +434,7 @@ export interface IpcChannels {
     assets: LanRemoteAsset[]
     directories: LanRemoteDirectory[]
     assets_revision?: number
+    can_manage?: boolean
     error?: string
   }>
   [IPC_CHANNELS.tasks.lanLibrary.pullAssets]: (payload: {
@@ -441,6 +442,20 @@ export interface IpcChannels {
     assetIds: string[]
     targetDirectoryId: string
   }) => Promise<{ ok: boolean; jobs?: LanTransferJob[]; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.pushAssets]: (payload: {
+    peerId: string
+    assetIds: string[]
+    targetDirectoryId?: string
+  }) => Promise<{ ok: boolean; jobs?: LanTransferJob[]; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.updatePeerAssetMetadata]: (
+    peerId: string,
+    assetId: string,
+    patch: { title?: string; starred?: boolean; tags?: string[]; note?: string },
+  ) => Promise<{ ok: boolean; asset?: LanRemoteAsset; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.deletePeerAsset]: (
+    peerId: string,
+    assetId: string,
+  ) => Promise<{ ok: boolean; id?: string; error?: string }>
   [IPC_CHANNELS.tasks.lanLibrary.listTransfers]: () => Promise<LanTransferJob[]>
   [IPC_CHANNELS.tasks.lanLibrary.cancelTransfer]: (jobId: string) => Promise<LanTransferJob | null>
   [IPC_CHANNELS.tasks.lanLibrary.retryTransfer]: (jobId: string) => Promise<LanTransferJob | null>
@@ -453,6 +468,7 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.lanLibrary.updateSharingConfig]: (patch: {
     enabled?: boolean
     device_name?: string
+    allow_remote_manage?: boolean
   }) => Promise<{ ok: boolean; config?: LanSharingConfigPublic; error?: string }>
   [IPC_CHANNELS.tasks.lanLibrary.rotatePairingCode]: () => Promise<{
     ok: boolean
@@ -462,6 +478,10 @@ export interface IpcChannels {
   [IPC_CHANNELS.tasks.lanLibrary.revokeClients]: (payload: {
     client_id?: string
     all?: boolean
+  }) => Promise<{ ok: boolean; config?: LanSharingConfigPublic; error?: string }>
+  [IPC_CHANNELS.tasks.lanLibrary.setClientPermission]: (payload: {
+    client_id: string
+    permission: 'read' | 'manage'
   }) => Promise<{ ok: boolean; config?: LanSharingConfigPublic; error?: string }>
   [IPC_CHANNELS.tasks.lanLibrary.peersUpdated]: (peers: LanPeerPublic[]) => void
   [IPC_CHANNELS.tasks.lanLibrary.transferProgress]: (job: LanTransferJob) => void
@@ -1023,16 +1043,19 @@ export interface LanRemoteDirectory {
   id: string
   name: string
   is_recording_target: boolean
+  accessible?: boolean
 }
 
 export interface LanTransferJob {
   jobId: string
+  direction: 'pull' | 'push'
   peerId: string
   peerName: string
   assetId: string
   title: string
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
   bytesDownloaded: number
+  bytesTransferred: number
   totalBytes: number
   speedBps: number
   error?: string
@@ -1044,11 +1067,13 @@ export interface LanSharingConfigPublic {
   device_id: string
   device_name: string
   pairing_code: string
+  allow_remote_manage: boolean
   port: number
   lan_urls: string[]
   paired_clients: Array<{
     client_id: string
     client_name: string
+    permission: 'read' | 'manage'
     created_at: number
     last_seen_at: number
   }>

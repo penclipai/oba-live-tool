@@ -4065,6 +4065,60 @@ class AssetStore:
                     pass
         return {"ok": True, "id": asset_id, "file_paths": file_paths}
 
+    def trash_asset(self, asset_id: str) -> dict[str, Any]:
+        """Safely trash an asset using the existing delete lease flow."""
+        prepared = self.prepare_delete_asset(asset_id)
+        lease_id = str(prepared.get("lease_id") or "")
+        file_paths = [str(path) for path in (prepared.get("file_paths") or []) if path]
+        try:
+            self.mark_delete_trashing(asset_id, lease_id=lease_id)
+            trashed: list[str] = []
+            failed: list[str] = []
+            for file_path in file_paths:
+                try:
+                    self._move_path_to_trash(file_path)
+                    trashed.append(file_path)
+                except OSError:
+                    failed.append(file_path)
+            if failed:
+                if trashed:
+                    self.commit_delete_asset(
+                        asset_id,
+                        lease_id=lease_id,
+                        permanent=False,
+                        trashed_paths=trashed,
+                        failed_paths=failed,
+                    )
+                else:
+                    self.abort_delete_asset(asset_id, lease_id=lease_id)
+                raise RuntimeError("部分素材文件无法移至回收站。")
+            return self.commit_delete_asset(
+                asset_id,
+                lease_id=lease_id,
+                permanent=False,
+                trashed_paths=trashed,
+                failed_paths=[],
+            )
+        except (AssetBusyError, AssetLeaseError, AssetNotFoundError):
+            try:
+                self.abort_delete_asset(asset_id, lease_id=lease_id)
+            except Exception:
+                pass
+            raise
+
+    def _move_path_to_trash(self, file_path: str) -> None:
+        path = Path(file_path)
+        if not path.exists():
+            return
+        trash_root = self._data_dir / "recorder" / "trash"
+        trash_root.mkdir(parents=True, exist_ok=True)
+        dest = trash_root / f"{int(time.time() * 1000)}-{path.name}"
+        index = 1
+        while dest.exists():
+            dest = trash_root / f"{int(time.time() * 1000)}-{index}-{path.name}"
+            index += 1
+        shutil.move(str(path), str(dest))
+
     def _directory_disk_info(self, root_path: Path) -> dict[str, Any]:
         cache_key = _norm_key(root_path)
         now = time.monotonic()
@@ -5311,6 +5365,7 @@ class AssetStore:
         *,
         directory_id: str = "",
         metadata: dict[str, Any] | None = None,
+        source: str = "pulled",
     ) -> dict[str, Any]:
         """Index a file already moved into a managed library directory without copying it."""
         dest_path = _canonical_path(file_path)
@@ -5406,7 +5461,7 @@ class AssetStore:
             tags=tags,
             note=str(extra.get("note") or ""),
             file_mtime_ns=mtime_ns,
-            source="pulled",
+            source=str(source or "pulled"),
             created_at=now,
             updated_at=now,
         )

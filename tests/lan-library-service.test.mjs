@@ -27,6 +27,7 @@ function createService(storePath, extra = {}) {
     clientName: '测试客户端',
     getLocalBaseUrl: () => extra.localBase ?? null,
     listLocalDirectories: async () => extra.directories ?? [],
+    getLocalAsset: extra.getLocalAsset,
     registerPulled: extra.registerPulled ?? (async () => ({ ok: true })),
     createBonjour: () => null,
     fetchFn: extra.fetchFn,
@@ -326,3 +327,333 @@ test('pullAssets reuses an active job for the same peer asset and directory', as
     tmp.cleanup()
   }
 })
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function remoteAsset(overrides = {}) {
+  return {
+    id: 'asset1',
+    title: '片段',
+    anchor_name: '主播',
+    platform: '抖音直播',
+    status: 'ready',
+    size_bytes: 10,
+    duration_sec: 1,
+    created_at: 1,
+    updated_at: 1,
+    starred: false,
+    tags: [],
+    note: '',
+    directory_id: 'default',
+    directory_name: '默认',
+    media_ext: 'mp4',
+    has_thumb: false,
+    width: 0,
+    height: 0,
+    container: 'mp4',
+    codec: '',
+    lan_thumb_url: '',
+    lan_media_url: '/api/lan/media/asset1',
+    lan_preview_url: '',
+    ...overrides,
+  }
+}
+
+test('updatePeerAssetMetadata and deletePeerAsset call remote manage APIs', async () => {
+  const tmp = tmpStore()
+  const calls = []
+  const service = createService(tmp.storePath, {
+    fetchFn: async (url, init = {}) => {
+      const href = String(url)
+      calls.push({ href, method: init.method || 'GET', body: init.body })
+      if (href.includes('/api/lan/ping')) {
+        return jsonResponse({ ok: true, device_id: 'peer-1', device_name: '书房' })
+      }
+      if (href.includes('/api/lan/pair')) {
+        return jsonResponse({ ok: true, token: 'tok', device_id: 'peer-1', device_name: '书房' })
+      }
+      if (href.includes('/metadata')) {
+        return jsonResponse({
+          ok: true,
+          asset: remoteAsset({ title: '新标题', starred: true, tags: ['LAN'], note: '备注' }),
+        })
+      }
+      if (href.includes('/delete')) {
+        return jsonResponse({ ok: true, id: 'asset1' })
+      }
+      return jsonResponse({}, 404)
+    },
+  })
+  try {
+    const peer = await service.addManualPeer('192.168.1.8', 5000)
+    await service.pairPeer(peer.id, '123456')
+    const updated = await service.updatePeerAssetMetadata(peer.id, 'asset1', {
+      title: '新标题',
+      starred: true,
+      tags: ['LAN'],
+      note: '备注',
+    })
+    assert.equal(updated.title, '新标题')
+    assert.equal(updated.starred, true)
+    const deleted = await service.deletePeerAsset(peer.id, 'asset1')
+    assert.equal(deleted.ok, true)
+    assert.ok(calls.some(item => item.href.includes('/api/lan/assets/asset1/metadata')))
+    assert.ok(calls.some(item => item.href.includes('/api/lan/assets/asset1/delete')))
+  } finally {
+    tmp.cleanup()
+  }
+})
+
+test('pushAssets chunks uploads, resumes after 409, and deduplicates active jobs', async () => {
+  const tmp = tmpStore()
+  const filePath = path.join(tmp.dir, 'local-clip.mp4')
+  const payload = Buffer.alloc(LAN_PUSH_TEST_BYTES, 7)
+  fs.writeFileSync(filePath, payload)
+  let uploaded = 0
+  let sawMismatch = false
+  let releaseFirstChunk
+  const firstChunkGate = new Promise(resolve => {
+    releaseFirstChunk = resolve
+  })
+  const service = createService(tmp.storePath, {
+    getLocalAsset: async id =>
+      id === 'local1'
+        ? {
+            id: 'local1',
+            title: '本机片段',
+            anchor_name: '主播',
+            platform: '抖音直播',
+            file_path: filePath,
+            file_name: 'local-clip.mp4',
+            status: 'ready',
+            size_bytes: payload.length,
+            starred: true,
+            tags: ['推送'],
+            note: '备注',
+            file_exists: true,
+          }
+        : null,
+    fetchFn: async (url, init = {}) => {
+      const href = String(url)
+      if (href.includes('/api/lan/ping')) {
+        return jsonResponse({ ok: true, device_id: 'peer-1', device_name: '书房' })
+      }
+      if (href.includes('/api/lan/pair')) {
+        return jsonResponse({ ok: true, token: 'tok', device_id: 'peer-1', device_name: '书房' })
+      }
+      if (
+        href.includes('/api/lan/assets') &&
+        !href.includes('/metadata') &&
+        !href.includes('/delete')
+      ) {
+        return jsonResponse({
+          ok: true,
+          can_manage: true,
+          assets: [],
+          directories: [{ id: 'default', name: '默认', is_recording_target: true }],
+          assets_revision: 1,
+        })
+      }
+      if (href.includes('/api/lan/push/init')) {
+        uploaded = 0
+        return jsonResponse({
+          ok: true,
+          session_id: 'sess-1',
+          chunk_size: 4,
+          uploaded_bytes: 0,
+        })
+      }
+      if (href.includes('/chunk')) {
+        await firstChunkGate
+        const headers = init.headers
+        const offset = Number(
+          (typeof headers?.get === 'function'
+            ? headers.get('X-Upload-Offset')
+            : headers?.['X-Upload-Offset'] || headers?.['x-upload-offset']) || 0,
+        )
+        if (!sawMismatch) {
+          sawMismatch = true
+          return jsonResponse({ error: 'offset', uploaded_bytes: uploaded }, 409)
+        }
+        if (offset !== uploaded) {
+          return jsonResponse({ error: 'offset', uploaded_bytes: uploaded }, 409)
+        }
+        const chunk = Buffer.from(init.body)
+        uploaded += chunk.length
+        return jsonResponse({ ok: true, uploaded_bytes: uploaded })
+      }
+      if (href.includes('/commit')) {
+        assert.equal(uploaded, payload.length)
+        return jsonResponse({ ok: true, asset: remoteAsset({ id: 'pushed1' }) })
+      }
+      return jsonResponse({}, 404)
+    },
+  })
+  try {
+    const peer = await service.addManualPeer('192.168.1.8', 5000)
+    await service.pairPeer(peer.id, '123456')
+    const first = await service.pushAssets({
+      peerId: peer.id,
+      assetIds: ['local1'],
+      targetDirectoryId: 'default',
+    })
+    const second = await service.pushAssets({
+      peerId: peer.id,
+      assetIds: ['local1'],
+      targetDirectoryId: 'default',
+    })
+    assert.equal(first[0].jobId, second[0].jobId)
+    assert.equal(first[0].direction, 'push')
+    releaseFirstChunk()
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline && service.listTransfers()[0]?.status !== 'completed') {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(service.listTransfers()[0]?.status, 'completed')
+    assert.equal(service.listTransfers()[0]?.bytesTransferred, payload.length)
+  } finally {
+    releaseFirstChunk?.()
+    tmp.cleanup()
+  }
+})
+
+test('push cancel deletes remote session and retry can restart', async () => {
+  const tmp = tmpStore()
+  const filePath = path.join(tmp.dir, 'cancel-clip.mp4')
+  fs.writeFileSync(filePath, Buffer.from('abcdefghij'))
+  const deleted = []
+  let releaseChunk
+  const chunkGate = new Promise(resolve => {
+    releaseChunk = resolve
+  })
+  const service = createService(tmp.storePath, {
+    getLocalAsset: async () => ({
+      id: 'local1',
+      title: '取消片段',
+      anchor_name: '主播',
+      platform: '抖音直播',
+      file_path: filePath,
+      file_name: 'cancel-clip.mp4',
+      status: 'ready',
+      size_bytes: 10,
+      starred: false,
+      tags: [],
+      note: '',
+      file_exists: true,
+    }),
+    fetchFn: async (url, init = {}) => {
+      const href = String(url)
+      if (href.includes('/api/lan/ping')) {
+        return jsonResponse({ ok: true, device_id: 'peer-1', device_name: '书房' })
+      }
+      if (href.includes('/api/lan/pair')) {
+        return jsonResponse({ ok: true, token: 'tok', device_id: 'peer-1', device_name: '书房' })
+      }
+      if (href.includes('/api/lan/assets')) {
+        return jsonResponse({
+          ok: true,
+          can_manage: true,
+          assets: [],
+          directories: [{ id: 'default', name: '默认', is_recording_target: true }],
+        })
+      }
+      if (href.includes('/api/lan/push/init')) {
+        return jsonResponse({
+          ok: true,
+          session_id: 'sess-cancel',
+          chunk_size: 4,
+          uploaded_bytes: 0,
+        })
+      }
+      if (href.includes('/chunk')) {
+        await chunkGate
+        return jsonResponse({ ok: true, uploaded_bytes: 10 })
+      }
+      if (init.method === 'DELETE' && href.includes('/api/lan/push/')) {
+        deleted.push(href)
+        return jsonResponse({ ok: true, session_id: 'sess-cancel' })
+      }
+      return jsonResponse({}, 404)
+    },
+  })
+  try {
+    const peer = await service.addManualPeer('192.168.1.8', 5000)
+    await service.pairPeer(peer.id, '123456')
+    const created = await service.pushAssets({ peerId: peer.id, assetIds: ['local1'] })
+    const deadline = Date.now() + 1000
+    while (Date.now() < deadline && service.listTransfers()[0]?.status !== 'running') {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    const cancelled = service.cancelTransfer(created[0].jobId)
+    assert.equal(cancelled?.status, 'cancelled')
+    releaseChunk()
+    const waitDelete = Date.now() + 1000
+    while (Date.now() < waitDelete && deleted.length === 0) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.ok(deleted.length >= 1)
+  } finally {
+    releaseChunk?.()
+    tmp.cleanup()
+  }
+})
+
+test('uploadWithResume recovers from commit 404 by re-init and re-upload', async () => {
+  const tmp = tmpStore()
+  const filePath = path.join(tmp.dir, 'commit-404.mp4')
+  const payload = Buffer.from('abcdefghijkl')
+  fs.writeFileSync(filePath, payload)
+  let uploaded = 0
+  let initCount = 0
+  let commitCount = 0
+  const service = createService(tmp.storePath, {
+    fetchFn: async (url, init = {}) => {
+      const href = String(url)
+      if (href.includes('/api/lan/push/init')) {
+        initCount += 1
+        uploaded = 0
+        return jsonResponse({
+          ok: true,
+          session_id: `sess-${initCount}`,
+          chunk_size: 4,
+          uploaded_bytes: 0,
+        })
+      }
+      if (href.includes('/chunk')) {
+        const chunk = Buffer.from(init.body)
+        uploaded += chunk.length
+        return jsonResponse({ ok: true, uploaded_bytes: uploaded })
+      }
+      if (href.includes('/commit')) {
+        commitCount += 1
+        if (commitCount === 1) {
+          return jsonResponse({ error: '推送会话不存在或已过期。' }, 404)
+        }
+        assert.equal(uploaded, payload.length)
+        return jsonResponse({ ok: true, asset: remoteAsset({ id: 'pushed-404' }) })
+      }
+      return jsonResponse({}, 404)
+    },
+  })
+  try {
+    await service.uploadWithResume({
+      peer: { host: '192.168.1.8', port: 5000 },
+      token: 'tok',
+      filePath,
+      filename: 'commit-404.mp4',
+      totalBytes: payload.length,
+      targetDirectoryId: 'default',
+    })
+    assert.equal(initCount, 2)
+    assert.equal(commitCount, 2)
+  } finally {
+    tmp.cleanup()
+  }
+})
+
+const LAN_PUSH_TEST_BYTES = 12

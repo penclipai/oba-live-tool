@@ -36,6 +36,7 @@ import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { AssetInspectorSheet } from './AssetInspectorSheet'
 import { AssetLibrary } from './AssetLibrary'
+import { LanPushDialog } from './LanPushDialog'
 import { LanTransferQueue } from './LanTransferQueue'
 import { MonitorPanel } from './MonitorPanel'
 import { RoomInspectorSheet } from './RoomInspectorSheet'
@@ -255,8 +256,10 @@ export default function Recorder() {
   const lan = useLanLibrary(true)
   const [selectedLanPeerId, setSelectedLanPeerId] = useState<string | null>(null)
   const [remoteAssets, setRemoteAssets] = useState<LanRemoteAsset[]>([])
+  const [remoteCanManage, setRemoteCanManage] = useState(false)
   const [remoteLoading, setRemoteLoading] = useState(false)
   const [remoteError, setRemoteError] = useState('')
+  const [inspectorPushAssetId, setInspectorPushAssetId] = useState<string | null>(null)
   const [pairPeerTarget, setPairPeerTarget] = useState<LanPeerPublic | null>(null)
   const [pairingCodeInput, setPairingCodeInput] = useState('')
   const [pairingBusy, setPairingBusy] = useState(false)
@@ -308,10 +311,12 @@ export default function Recorder() {
       const result = await lan.loadPeerAssets(peerId)
       if (!result.ok) {
         setRemoteAssets([])
+        setRemoteCanManage(false)
         setRemoteError(result.error || '读取远程素材库失败。')
         return
       }
       setRemoteAssets(result.assets)
+      setRemoteCanManage(Boolean(result.can_manage))
     } finally {
       setRemoteLoading(false)
     }
@@ -703,6 +708,7 @@ export default function Recorder() {
               remoteAssets={remoteAssets}
               remoteLoading={remoteLoading}
               remoteError={remoteError}
+              remoteCanManage={remoteCanManage}
               defaultDirectoryId={defaultDirectoryId}
               onRefreshLanPeers={() => void lan.refreshPeers()}
               onAddManualLanPeer={() => setManualPeerOpen(true)}
@@ -713,6 +719,7 @@ export default function Recorder() {
               onBackToLocalLibrary={() => {
                 setSelectedLanPeerId(null)
                 setRemoteAssets([])
+                setRemoteCanManage(false)
                 setRemoteError('')
               }}
               onCopyRemoteAssets={async (assetIds, targetDirectoryId) => {
@@ -730,6 +737,50 @@ export default function Recorder() {
                   return
                 }
                 toast.success('已加入复制队列')
+                await lan.refreshJobs()
+              }}
+              onUpdateRemoteAsset={async (assetId, patch) => {
+                if (!selectedLanPeerId) return
+                const result = await window.ipcRenderer.invoke(
+                  IPC_CHANNELS.tasks.lanLibrary.updatePeerAssetMetadata,
+                  selectedLanPeerId,
+                  assetId,
+                  patch,
+                )
+                if (!result.ok) {
+                  toast.error(result.error || '更新远程素材失败。')
+                  return
+                }
+                await loadRemoteAssets(selectedLanPeerId)
+              }}
+              onDeleteRemoteAsset={async assetId => {
+                if (!selectedLanPeerId) return
+                const result = await window.ipcRenderer.invoke(
+                  IPC_CHANNELS.tasks.lanLibrary.deletePeerAsset,
+                  selectedLanPeerId,
+                  assetId,
+                )
+                if (!result.ok) {
+                  toast.error(result.error || '删除远程素材失败。')
+                  return
+                }
+                toast.success('已删除远程素材')
+                await loadRemoteAssets(selectedLanPeerId)
+              }}
+              onPushLocalAssets={async (assetIds, peerId, targetDirectoryId) => {
+                const result = await window.ipcRenderer.invoke(
+                  IPC_CHANNELS.tasks.lanLibrary.pushAssets,
+                  {
+                    peerId,
+                    assetIds,
+                    targetDirectoryId,
+                  },
+                )
+                if (!result.ok) {
+                  toast.error(result.error || '创建推送任务失败。')
+                  return
+                }
+                toast.success('已加入推送队列')
                 await lan.refreshJobs()
               }}
             />
@@ -772,6 +823,30 @@ export default function Recorder() {
           } else if (next) {
             setInspectedAssetId(next.id)
           }
+        }}
+        onSendToLan={asset => setInspectorPushAssetId(asset.id)}
+      />
+
+      <LanPushDialog
+        open={inspectorPushAssetId !== null}
+        assetIds={inspectorPushAssetId ? [inspectorPushAssetId] : []}
+        peers={lan.peers}
+        onOpenChange={open => {
+          if (!open) setInspectorPushAssetId(null)
+        }}
+        onConfirm={async (peerId, targetDirectoryId) => {
+          if (!inspectorPushAssetId) return
+          const result = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.lanLibrary.pushAssets, {
+            peerId,
+            assetIds: [inspectorPushAssetId],
+            targetDirectoryId,
+          })
+          if (!result.ok) {
+            toast.error(result.error || '创建推送任务失败。')
+            return
+          }
+          toast.success('已加入推送队列')
+          await lan.refreshJobs()
         }}
       />
 

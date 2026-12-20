@@ -34,6 +34,13 @@ import requests
 
 from local_proxy.assets import AssetBusyError, AssetLeaseError, AssetNotFoundError, AssetStore
 from local_proxy.cookies import PlatformCookieStore
+from local_proxy.lan_push import (
+    MAX_PUSH_CHUNK_BYTES,
+    LanPushConflict,
+    LanPushError,
+    LanPushNotFound,
+    LanPushStore,
+)
 from local_proxy.lan_sharing import LanSharingStore
 from local_proxy.notifier import PushPlusNotifier
 from local_proxy.preview import MAX_LAN_PREVIEW_SESSIONS, PreviewManager
@@ -559,6 +566,14 @@ def configure_data_dir(value: str) -> None:
     NOTIFIER.rebind(PROJECT_ROOT, CONFIG_DIR)
     RECORDER.rebind(PROJECT_ROOT)
     LAN_SHARING.rebind(PROJECT_ROOT)
+    LAN_PUSH.rebind(
+        PROJECT_ROOT,
+        list_library_dirs=lambda: [
+            Path(str(item.get("path") or ""))
+            for item in ASSET_STORE.list_directories()
+            if item.get("path")
+        ],
+    )
     PREVIEW.stop_all()
     LAN_PREVIEW.stop_all()
 
@@ -1775,6 +1790,7 @@ LAN_PREVIEW = PreviewManager(
     max_sessions=MAX_LAN_PREVIEW_SESSIONS,
 )
 LAN_SHARING = LanSharingStore(PROJECT_ROOT)
+LAN_PUSH = LanPushStore(PROJECT_ROOT)
 
 
 def terminate_process(process: subprocess.Popen[bytes]) -> None:
@@ -2025,6 +2041,23 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
         self.end_headers()
 
+    def do_PUT(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/lan/push/") and parsed.path.endswith("/chunk"):
+            session_id = parsed.path[len("/api/lan/push/") : -len("/chunk")].strip("/")
+            self.handle_lan_push_chunk(session_id, parsed)
+            return
+        self.send_json({"error": "未找到对应的服务接口。"}, HTTPStatus.NOT_FOUND)
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/lan/push/"):
+            session_id = parsed.path[len("/api/lan/push/") :].strip("/")
+            if session_id and "/" not in session_id:
+                self.handle_lan_push_cancel(session_id, parsed)
+                return
+        self.send_json({"error": "未找到对应的服务接口。"}, HTTPStatus.NOT_FOUND)
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/settings":
@@ -2039,10 +2072,23 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_recorder_lan_pairing_rotate()
         elif parsed.path == "/api/recorder/lan/clients/revoke":
             self.handle_recorder_lan_clients_revoke()
+        elif parsed.path == "/api/recorder/lan/clients/permission":
+            self.handle_recorder_lan_clients_permission()
         elif parsed.path == "/api/recorder/assets/register-pulled":
             self.handle_recorder_asset_register_pulled()
         elif parsed.path == "/api/lan/pair":
             self.handle_lan_pair()
+        elif parsed.path == "/api/lan/push/init":
+            self.handle_lan_push_init()
+        elif parsed.path.startswith("/api/lan/push/") and parsed.path.endswith("/commit"):
+            session_id = parsed.path[len("/api/lan/push/") : -len("/commit")].strip("/")
+            self.handle_lan_push_commit(session_id)
+        elif parsed.path.startswith("/api/lan/assets/") and parsed.path.endswith("/metadata"):
+            asset_id = parsed.path[len("/api/lan/assets/") : -len("/metadata")].strip("/")
+            self.handle_lan_asset_metadata(asset_id)
+        elif parsed.path.startswith("/api/lan/assets/") and parsed.path.endswith("/delete"):
+            asset_id = parsed.path[len("/api/lan/assets/") : -len("/delete")].strip("/")
+            self.handle_lan_asset_delete(asset_id)
         elif parsed.path == "/api/recorder/monitor":
             self.handle_recorder_monitor()
         elif parsed.path == "/api/recorder/stop-all":
@@ -3186,6 +3232,28 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def require_lan_client(self, parsed: Any) -> dict[str, Any] | None:
+        if not self.require_lan_enabled():
+            return None
+        token = self._lan_request_token(parsed)
+        client = LAN_SHARING.authenticate(token)
+        if client is None:
+            self.send_json({"error": "局域网访问令牌无效或已失效。"}, HTTPStatus.UNAUTHORIZED)
+            return None
+        return client
+
+    def require_lan_manage(self, parsed: Any) -> dict[str, Any] | None:
+        client = self.require_lan_client(parsed)
+        if client is None:
+            return None
+        if not LAN_SHARING.client_can_manage(client):
+            self.send_json(
+                {"error": "对方未授权该设备进行远端管理与推送。"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return None
+        return client
+
     def _lan_public_config(self) -> dict[str, Any]:
         port = int(self.server.server_address[1])
         payload = LAN_SHARING.public_config(port=port, lan_urls=get_lan_base_urls(port))
@@ -3203,10 +3271,12 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             return
         enabled = data["enabled"] if "enabled" in data else None
         device_name = data["device_name"] if "device_name" in data else None
+        allow_remote_manage = data["allow_remote_manage"] if "allow_remote_manage" in data else None
         try:
             LAN_SHARING.update_config(
                 enabled=None if enabled is None else bool(enabled),
                 device_name=None if device_name is None else str(device_name),
+                allow_remote_manage=None if allow_remote_manage is None else bool(allow_remote_manage),
             )
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -3239,6 +3309,20 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         payload = self._lan_public_config()
         payload["removed"] = removed
         self.send_json(payload)
+
+    def handle_recorder_lan_clients_permission(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        try:
+            LAN_SHARING.set_client_permission(
+                str(data.get("client_id") or ""),
+                str(data.get("permission") or ""),
+            )
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json(self._lan_public_config())
 
     def handle_recorder_asset_register_pulled(self) -> None:
         data = self._parse_json_post()
@@ -3350,7 +3434,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
 
     def handle_lan_assets(self) -> None:
         parsed = urlparse(self.path)
-        if not self.require_lan_auth(parsed):
+        client = self.require_lan_client(parsed)
+        if client is None:
             return
         listed = ASSET_STORE.list_assets_with_facets()
         directories = ASSET_STORE.list_directories()
@@ -3358,6 +3443,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         directory_names = {str(item.get("id") or ""): str(item.get("name") or "") for item in directories}
         self.send_json({
             "ok": True,
+            "can_manage": LAN_SHARING.client_can_manage(client),
             "assets": [
                 self._sanitize_lan_asset(asset, directory_names)
                 for asset in listed.get("assets") or []
@@ -3367,11 +3453,274 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                     "id": str(item.get("id") or ""),
                     "name": str(item.get("name") or ""),
                     "is_recording_target": str(item.get("id") or "") == recording_id,
+                    "accessible": self._lan_directory_accessible(item, recording_id),
                 }
                 for item in directories
             ],
             "assets_revision": ASSET_STORE.assets_revision(),
         })
+
+    def _lan_directory_maps(self) -> tuple[dict[str, str], str]:
+        directories = ASSET_STORE.list_directories()
+        recording_id = self._recording_directory_id()
+        names = {str(item.get("id") or ""): str(item.get("name") or "") for item in directories}
+        return names, recording_id
+
+    def _parse_lan_json(self) -> dict[str, Any] | None:
+        if not self.require_json_content_type():
+            return None
+        try:
+            body = self.read_json_body()
+            data = json.loads(body.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("请求 JSON 必须是对象。")
+            return data
+        except PayloadTooLarge:
+            self.send_json({"error": "请求内容过大，请减少配置内容后重试。"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return None
+        except (ValueError, OSError) as exc:
+            self.send_json({"error": f"请求格式不正确：{exc}"}, HTTPStatus.BAD_REQUEST)
+            return None
+
+    def handle_lan_asset_metadata(self, asset_id: str) -> None:
+        parsed = urlparse(self.path)
+        if self.require_lan_manage(parsed) is None:
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        data = self._parse_lan_json()
+        if data is None:
+            return
+        try:
+            asset = ASSET_STORE.update_asset(
+                asset_id,
+                title=data["title"] if "title" in data else None,
+                starred=data["starred"] if "starred" in data else None,
+                tags=data["tags"] if "tags" in data and isinstance(data["tags"], list) else None,
+                note=data["note"] if "note" in data else None,
+            )
+        except AssetNotFoundError:
+            self.send_json({"error": "找不到素材。"}, HTTPStatus.NOT_FOUND)
+            return
+        names, _recording_id = self._lan_directory_maps()
+        self.send_json({"ok": True, "asset": self._sanitize_lan_asset(asset, names)})
+
+    def handle_lan_asset_delete(self, asset_id: str) -> None:
+        parsed = urlparse(self.path)
+        if self.require_lan_manage(parsed) is None:
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            asset = ASSET_STORE.get_asset(asset_id)
+        except AssetNotFoundError:
+            self.send_json({"error": "找不到素材。"}, HTTPStatus.NOT_FOUND)
+            return
+        if str(asset.get("status") or "") == "writing":
+            self.send_json({"error": "素材仍在录制写入中，暂不可删除。"}, HTTPStatus.CONFLICT)
+            return
+        try:
+            ASSET_STORE.trash_asset(asset_id)
+        except AssetNotFoundError:
+            self.send_json({"error": "找不到素材。"}, HTTPStatus.NOT_FOUND)
+            return
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+            return
+        except (AssetLeaseError, RuntimeError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json({"ok": True, "id": asset_id})
+
+    def _path_is_creatable(self, path: Path) -> bool:
+        if path.is_dir():
+            return True
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        return probe.is_dir()
+
+    def _lan_directory_accessible(self, item: dict[str, Any], recording_id: str) -> bool:
+        path = Path(str(item.get("path") or ""))
+        if path.is_dir():
+            return True
+        directory_id = str(item.get("id") or "")
+        is_recording = directory_id == recording_id or directory_id == "default" or bool(item.get("is_default"))
+        return bool(is_recording and self._path_is_creatable(path))
+
+    def _ensure_lan_push_directory(self, item: dict[str, Any], recording_id: str) -> Path:
+        path = Path(str(item.get("path") or ""))
+        if path.is_dir():
+            return path
+        directory_id = str(item.get("id") or "")
+        is_recording = directory_id == recording_id or directory_id == "default" or bool(item.get("is_default"))
+        if is_recording and self._path_is_creatable(path):
+            path.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                return path
+        raise LanPushError("目标素材目录当前不可用。")
+
+    def _resolve_lan_push_directory(self, directory_id: str) -> tuple[str, Path]:
+        requested = str(directory_id or "").strip()
+        recording_id = self._recording_directory_id()
+        wanted = requested or recording_id
+        directories = ASSET_STORE.list_directories()
+        matched = next((item for item in directories if str(item.get("id") or "") == wanted), None)
+        if matched is None:
+            raise AssetNotFoundError("找不到目标素材目录。")
+        try:
+            return wanted, self._ensure_lan_push_directory(matched, recording_id)
+        except LanPushError:
+            if requested:
+                raise
+        for item in directories:
+            if not self._lan_directory_accessible(item, recording_id):
+                continue
+            try:
+                return str(item.get("id") or ""), self._ensure_lan_push_directory(item, recording_id)
+            except LanPushError:
+                continue
+        raise LanPushError("目标素材目录当前不可用。")
+
+    def handle_lan_push_init(self) -> None:
+        parsed = urlparse(self.path)
+        client = self.require_lan_manage(parsed)
+        if client is None:
+            return
+        data = self._parse_lan_json()
+        if data is None:
+            return
+        metadata_raw = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        metadata = {
+            "title": metadata_raw.get("title"),
+            "anchor_name": metadata_raw.get("anchor_name"),
+            "platform": metadata_raw.get("platform"),
+            "starred": metadata_raw.get("starred"),
+            "tags": metadata_raw.get("tags"),
+            "note": metadata_raw.get("note"),
+        }
+        try:
+            directory_id, target_dir = self._resolve_lan_push_directory(
+                str(data.get("target_directory_id") or "")
+            )
+            result = LAN_PUSH.init_session(
+                client_id=str(client.get("client_id") or ""),
+                filename=str(data.get("filename") or ""),
+                total_bytes=int(data.get("total_bytes") or 0),
+                target_dir=target_dir,
+                directory_id=directory_id,
+                metadata=metadata,
+            )
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
+        except (LanPushError, ValueError, TypeError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json(result)
+
+    def handle_lan_push_chunk(self, session_id: str, parsed: Any) -> None:
+        client = self.require_lan_manage(parsed)
+        if client is None:
+            return
+        if not session_id:
+            self.send_json({"error": "缺少推送会话 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        raw_offset = str(self.headers.get("X-Upload-Offset") or "").strip()
+        try:
+            offset = int(raw_offset)
+        except (TypeError, ValueError):
+            self.send_json({"error": "缺少有效的上传偏移。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError):
+            self.send_json({"error": "缺少有效的分片大小。"}, HTTPStatus.BAD_REQUEST)
+            return
+        if content_length < 0 or content_length > MAX_PUSH_CHUNK_BYTES:
+            self.send_json({"error": "单个分片过大。"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        try:
+            data = self.rfile.read(content_length)
+        except OSError as exc:
+            self.send_json({"error": f"读取分片失败：{exc}"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            result = LAN_PUSH.append_chunk(
+                session_id,
+                client_id=str(client.get("client_id") or ""),
+                offset=offset,
+                data=data,
+            )
+        except LanPushNotFound as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
+        except LanPushConflict as exc:
+            self.send_json(
+                {"error": str(exc), "uploaded_bytes": exc.uploaded_bytes},
+                HTTPStatus.CONFLICT,
+            )
+            return
+        except LanPushError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json(result)
+
+    def handle_lan_push_commit(self, session_id: str) -> None:
+        parsed = urlparse(self.path)
+        client = self.require_lan_manage(parsed)
+        if client is None:
+            return
+        if not session_id:
+            self.send_json({"error": "缺少推送会话 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        if self.headers.get("Content-Length") and self._parse_lan_json() is None:
+            return
+        try:
+            committed = LAN_PUSH.commit_session(
+                session_id,
+                client_id=str(client.get("client_id") or ""),
+            )
+            registered = ASSET_STORE.register_pulled_asset(
+                committed["file_path"],
+                directory_id=str(committed.get("directory_id") or ""),
+                metadata=committed.get("metadata") if isinstance(committed.get("metadata"), dict) else {},
+                source="pushed",
+            )
+        except LanPushNotFound as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
+        except LanPushConflict as exc:
+            self.send_json(
+                {"error": str(exc), "uploaded_bytes": exc.uploaded_bytes},
+                HTTPStatus.CONFLICT,
+            )
+            return
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
+        except (LanPushError, ValueError, RuntimeError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        names, _recording_id = self._lan_directory_maps()
+        asset = registered.get("asset") if isinstance(registered.get("asset"), dict) else {}
+        self.send_json({"ok": True, "asset": self._sanitize_lan_asset(asset, names)})
+
+    def handle_lan_push_cancel(self, session_id: str, parsed: Any) -> None:
+        client = self.require_lan_manage(parsed)
+        if client is None:
+            return
+        try:
+            result = LAN_PUSH.cancel_session(
+                session_id,
+                client_id=str(client.get("client_id") or ""),
+            )
+        except LanPushNotFound as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
+        self.send_json(result)
 
     def handle_lan_thumb(self, asset_id: str, parsed: Any) -> None:
         if not self.require_lan_auth(parsed):

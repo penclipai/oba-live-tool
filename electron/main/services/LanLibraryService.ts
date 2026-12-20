@@ -34,8 +34,13 @@ type BonjourInstance = {
 
 export const LAN_PROTOCOL_VERSION = 1
 export const LAN_PULL_CONCURRENCY = 2
+export const LAN_TRANSFER_CONCURRENCY = 2
+export const LAN_PUSH_CHUNK_SIZE = 4 * 1024 * 1024
 export const LAN_PING_INTERVAL_MS = 8000
 export const LAN_PROGRESS_THROTTLE_MS = 200
+
+export type LanTransferDirection = 'pull' | 'push'
+export type LanClientPermission = 'read' | 'manage'
 
 export type LanPeerSource = 'mdns' | 'manual'
 
@@ -84,18 +89,21 @@ export interface LanRemoteDirectory {
   id: string
   name: string
   is_recording_target: boolean
+  accessible?: boolean
 }
 
 export type LanTransferStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
 
 export interface LanTransferJob {
   jobId: string
+  direction: LanTransferDirection
   peerId: string
   peerName: string
   assetId: string
   title: string
   status: LanTransferStatus
   bytesDownloaded: number
+  bytesTransferred: number
   totalBytes: number
   speedBps: number
   error?: string
@@ -109,12 +117,29 @@ export interface LanSharingConfigPublic {
   pairing_code: string
   port: number
   lan_urls: string[]
+  allow_remote_manage: boolean
   paired_clients: Array<{
     client_id: string
     client_name: string
+    permission: LanClientPermission
     created_at: number
     last_seen_at: number
   }>
+}
+
+export interface LanLocalAssetSnapshot {
+  id: string
+  title: string
+  anchor_name: string
+  platform: string
+  file_path: string
+  file_name: string
+  status: string
+  size_bytes: number
+  starred: boolean
+  tags: string[]
+  note: string
+  file_exists?: boolean
 }
 
 interface StoredManualPeer {
@@ -156,6 +181,7 @@ interface InternalJob extends LanTransferJob {
   lastEmitAt: number
   lastBytes: number
   lastSpeedAt: number
+  pushSessionId?: string
 }
 
 export interface LanLibraryDeps {
@@ -165,6 +191,7 @@ export interface LanLibraryDeps {
   clientName?: string
   getLocalBaseUrl: () => string | null
   listLocalDirectories: () => Promise<Array<{ id: string; path: string }>>
+  getLocalAsset?: (assetId: string) => Promise<LanLocalAssetSnapshot | null>
   registerPulled: (payload: {
     file_path: string
     directory_id: string
@@ -249,14 +276,17 @@ function txtValue(txt: unknown, key: string): string {
 }
 
 function publicJob(job: InternalJob): LanTransferJob {
+  const transferred = job.bytesTransferred || job.bytesDownloaded || 0
   return {
     jobId: job.jobId,
+    direction: job.direction || 'pull',
     peerId: job.peerId,
     peerName: job.peerName,
     assetId: job.assetId,
     title: job.title,
     status: job.status,
-    bytesDownloaded: job.bytesDownloaded,
+    bytesDownloaded: transferred,
+    bytesTransferred: transferred,
     totalBytes: job.totalBytes,
     speedBps: job.speedBps,
     ...(job.error ? { error: job.error } : {}),
@@ -445,6 +475,7 @@ export class LanLibraryService {
     assets: LanRemoteAsset[]
     directories: LanRemoteDirectory[]
     assets_revision: number
+    can_manage: boolean
   }> {
     const peer = this.requirePeer(peerId)
     const token = this.requireToken(peer)
@@ -457,6 +488,7 @@ export class LanLibraryService {
       assets?: LanRemoteAsset[]
       directories?: LanRemoteDirectory[]
       assets_revision?: number
+      can_manage?: boolean
     }
     if (!response.ok)
       throw new Error(body.error || `无法读取远程素材库（HTTP ${response.status}）。`)
@@ -465,7 +497,62 @@ export class LanLibraryService {
       assets,
       directories: body.directories ?? [],
       assets_revision: Number(body.assets_revision || 0),
+      can_manage: Boolean(body.can_manage),
     }
+  }
+
+  async updatePeerAssetMetadata(
+    peerId: string,
+    assetId: string,
+    patch: { title?: string; starred?: boolean; tags?: string[]; note?: string },
+  ): Promise<LanRemoteAsset> {
+    const peer = this.requirePeer(peerId)
+    const token = this.requireToken(peer)
+    const response = await this.fetchFn(
+      `http://${peer.host}:${peer.port}/api/lan/assets/${encodeURIComponent(assetId)}/metadata`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(patch),
+      },
+    )
+    const body = (await response.json().catch(() => ({}))) as {
+      ok?: boolean
+      error?: string
+      asset?: LanRemoteAsset
+    }
+    if (!response.ok || !body.asset) {
+      throw new Error(body.error || `更新远程素材失败（HTTP ${response.status}）。`)
+    }
+    return this.withAbsoluteUrls(peer, token, body.asset)
+  }
+
+  async deletePeerAsset(peerId: string, assetId: string): Promise<{ ok: boolean; id: string }> {
+    const peer = this.requirePeer(peerId)
+    const token = this.requireToken(peer)
+    const response = await this.fetchFn(
+      `http://${peer.host}:${peer.port}/api/lan/assets/${encodeURIComponent(assetId)}/delete`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      },
+    )
+    const body = (await response.json().catch(() => ({}))) as {
+      ok?: boolean
+      id?: string
+      error?: string
+    }
+    if (!response.ok) {
+      throw new Error(body.error || `删除远程素材失败（HTTP ${response.status}）。`)
+    }
+    return { ok: true, id: body.id || assetId }
   }
 
   async pullAssets(payload: {
@@ -480,13 +567,13 @@ export class LanLibraryService {
     const created: LanTransferJob[] = []
     for (const asset of remote.assets) {
       if (!wanted.has(asset.id)) continue
-      const active = this.findActiveTransfer(peer.id, asset.id, payload.targetDirectoryId)
+      const active = this.findActiveTransfer('pull', peer.id, asset.id, payload.targetDirectoryId)
       if (active) {
         created.push(publicJob(active))
         continue
       }
       if (asset.status === 'writing') {
-        const job = this.createJob(peer, asset, payload.targetDirectoryId)
+        const job = this.createJob(peer, asset, payload.targetDirectoryId, 'pull')
         job.status = 'failed'
         job.error = '素材仍在录制写入中，暂不可复制。'
         this.jobs.set(job.jobId, job)
@@ -494,7 +581,61 @@ export class LanLibraryService {
         created.push(publicJob(job))
         continue
       }
-      const job = this.createJob(peer, asset, payload.targetDirectoryId)
+      const job = this.createJob(peer, asset, payload.targetDirectoryId, 'pull')
+      this.jobs.set(job.jobId, job)
+      this.queue.push(job.jobId)
+      this.emitTransfer(job, true)
+      created.push(publicJob(job))
+    }
+    this.pumpQueue()
+    return created
+  }
+
+  async pushAssets(payload: {
+    peerId: string
+    assetIds: string[]
+    targetDirectoryId?: string
+  }): Promise<LanTransferJob[]> {
+    const peer = this.requirePeer(payload.peerId)
+    this.requireToken(peer)
+    if (!peer.online) throw new Error('该设备当前离线，无法推送。')
+    const remote = await this.getPeerAssets(payload.peerId)
+    if (!remote.can_manage) {
+      throw new Error('对方尚未授权本机进行远端管理与推送。')
+    }
+    const accessibleDirs = remote.directories.filter(item => item.accessible !== false)
+    const recordingDir =
+      accessibleDirs.find(item => item.is_recording_target)?.id ||
+      accessibleDirs[0]?.id ||
+      remote.directories.find(item => item.is_recording_target)?.id ||
+      remote.directories[0]?.id ||
+      'default'
+    const targetDirectoryId = payload.targetDirectoryId || recordingDir
+    const created: LanTransferJob[] = []
+    for (const assetId of payload.assetIds) {
+      const local = await this.requireLocalAsset(assetId)
+      const active = this.findActiveTransfer('push', peer.id, assetId, targetDirectoryId)
+      if (active) {
+        created.push(publicJob(active))
+        continue
+      }
+      const job = this.createPushJob(peer, local, targetDirectoryId)
+      if (local.status === 'writing' || local.status === 'processing') {
+        job.status = 'failed'
+        job.error = '素材仍在录制或处理中，暂不可推送。'
+        this.jobs.set(job.jobId, job)
+        this.emitTransfer(job, true)
+        created.push(publicJob(job))
+        continue
+      }
+      if (!local.file_path || local.file_exists === false || !fs.existsSync(local.file_path)) {
+        job.status = 'failed'
+        job.error = '本机素材文件不存在，无法推送。'
+        this.jobs.set(job.jobId, job)
+        this.emitTransfer(job, true)
+        created.push(publicJob(job))
+        continue
+      }
       this.jobs.set(job.jobId, job)
       this.queue.push(job.jobId)
       this.emitTransfer(job, true)
@@ -517,6 +658,9 @@ export class LanLibraryService {
       job.abort?.abort()
       job.status = 'cancelled'
       this.emitTransfer(job, true)
+      if (job.direction === 'push' && job.pushSessionId) {
+        void this.cancelPushSession(job).catch(() => undefined)
+      }
     }
     return publicJob(job)
   }
@@ -525,7 +669,12 @@ export class LanLibraryService {
     const job = this.jobs.get(jobId)
     if (!job) return null
     if (job.status !== 'failed' && job.status !== 'cancelled') return publicJob(job)
-    const active = this.findActiveTransfer(job.peerId, job.assetId, job.targetDirectoryId)
+    const active = this.findActiveTransfer(
+      job.direction,
+      job.peerId,
+      job.assetId,
+      job.targetDirectoryId,
+    )
     if (active) return publicJob(active)
     job.status = 'queued'
     job.error = undefined
@@ -552,6 +701,7 @@ export class LanLibraryService {
   async updateLocalSharingConfig(patch: {
     enabled?: boolean
     device_name?: string
+    allow_remote_manage?: boolean
   }): Promise<LanSharingConfigPublic> {
     const result = await this.localJson<LanSharingConfigPublic>('api/recorder/lan/config', {
       method: 'POST',
@@ -578,17 +728,29 @@ export class LanLibraryService {
     })
   }
 
+  async setLocalClientPermission(payload: {
+    client_id: string
+    permission: LanClientPermission
+  }): Promise<LanSharingConfigPublic> {
+    return this.localJson<LanSharingConfigPublic>('api/recorder/lan/clients/permission', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  }
+
   private jobStatus(job: InternalJob): LanTransferStatus {
     return job.status
   }
 
   private findActiveTransfer(
+    direction: LanTransferDirection,
     peerId: string,
     assetId: string,
     targetDirectoryId: string,
   ): InternalJob | undefined {
     return [...this.jobs.values()].find(
       job =>
+        job.direction === direction &&
         job.peerId === peerId &&
         job.assetId === assetId &&
         job.targetDirectoryId === targetDirectoryId &&
@@ -600,15 +762,18 @@ export class LanLibraryService {
     peer: InternalPeer,
     asset: LanRemoteAsset,
     targetDirectoryId: string,
+    direction: LanTransferDirection = 'pull',
   ): InternalJob {
     return {
       jobId: randomUUID(),
+      direction,
       peerId: peer.id,
       peerName: peer.deviceName,
       assetId: asset.id,
       title: asset.title || asset.anchor_name || asset.id,
       status: 'queued',
       bytesDownloaded: 0,
+      bytesTransferred: 0,
       totalBytes: asset.size_bytes || 0,
       speedBps: 0,
       targetDirectoryId,
@@ -618,8 +783,39 @@ export class LanLibraryService {
     }
   }
 
+  private createPushJob(
+    peer: InternalPeer,
+    asset: LanLocalAssetSnapshot,
+    targetDirectoryId: string,
+  ): InternalJob {
+    return {
+      jobId: randomUUID(),
+      direction: 'push',
+      peerId: peer.id,
+      peerName: peer.deviceName,
+      assetId: asset.id,
+      title: asset.title || asset.anchor_name || asset.id,
+      status: 'queued',
+      bytesDownloaded: 0,
+      bytesTransferred: 0,
+      totalBytes: asset.size_bytes || 0,
+      speedBps: 0,
+      targetDirectoryId,
+      lastEmitAt: 0,
+      lastBytes: 0,
+      lastSpeedAt: this.now(),
+    }
+  }
+
+  private async requireLocalAsset(assetId: string): Promise<LanLocalAssetSnapshot> {
+    if (!this.deps.getLocalAsset) throw new Error('本机素材接口不可用。')
+    const asset = await this.deps.getLocalAsset(assetId)
+    if (!asset) throw new Error('找不到本机素材。')
+    return asset
+  }
+
   private pumpQueue(): void {
-    while (this.running < LAN_PULL_CONCURRENCY && this.queue.length > 0) {
+    while (this.running < LAN_TRANSFER_CONCURRENCY && this.queue.length > 0) {
       const jobId = this.queue.shift()
       if (!jobId) break
       const job = this.jobs.get(jobId)
@@ -638,6 +834,10 @@ export class LanLibraryService {
     job.abort = new AbortController()
     this.emitTransfer(job, true)
     try {
+      if (job.direction === 'push') {
+        await this.runPushJob(job)
+        return
+      }
       const peer = this.requirePeer(job.peerId)
       const token = this.requireToken(peer)
       const directories = await this.deps.listLocalDirectories()
@@ -674,7 +874,8 @@ export class LanLibraryService {
       })
       if (!registered.ok) throw new Error(registered.error || '登记拉取素材失败。')
       job.status = 'completed'
-      job.bytesDownloaded = job.totalBytes || job.bytesDownloaded
+      job.bytesTransferred = job.totalBytes || job.bytesTransferred
+      job.bytesDownloaded = job.bytesTransferred
       job.speedBps = 0
       this.emitTransfer(job, true)
     } catch (error) {
@@ -685,12 +886,273 @@ export class LanLibraryService {
         job.status = 'cancelled'
         job.speedBps = 0
         this.emitTransfer(job, true)
+        if (job.direction === 'push') {
+          await this.cancelPushSession(job).catch(() => undefined)
+        }
         return
       }
       job.status = 'failed'
       job.speedBps = 0
       job.error = error instanceof Error ? error.message : String(error)
       this.emitTransfer(job, true)
+    }
+  }
+
+  private async runPushJob(job: InternalJob): Promise<void> {
+    const peer = this.requirePeer(job.peerId)
+    const token = this.requireToken(peer)
+    const local = await this.requireLocalAsset(job.assetId)
+    if (local.status === 'writing' || local.status === 'processing') {
+      throw new Error('素材仍在录制或处理中，暂不可推送。')
+    }
+    if (!local.file_path || !fs.existsSync(local.file_path)) {
+      throw new Error('本机素材文件不存在，无法推送。')
+    }
+    const remote = await this.getPeerAssets(job.peerId)
+    if (!remote.can_manage) throw new Error('对方尚未授权本机进行远端管理与推送。')
+    const stat = fs.statSync(local.file_path)
+    job.totalBytes = stat.size
+    const filename =
+      local.file_name ||
+      path.basename(local.file_path) ||
+      `${sanitizeFileStem(local.title || local.anchor_name || local.id)}.mp4`
+    await this.uploadWithResume({
+      peer,
+      token,
+      filePath: local.file_path,
+      filename,
+      totalBytes: stat.size,
+      targetDirectoryId: job.targetDirectoryId,
+      metadata: {
+        title: local.title,
+        anchor_name: local.anchor_name,
+        platform: local.platform,
+        starred: local.starred,
+        tags: local.tags,
+        note: local.note,
+      },
+      job,
+    })
+    if (this.jobStatus(job) === 'cancelled') {
+      await this.cancelPushSession(job).catch(() => undefined)
+      return
+    }
+    job.status = 'completed'
+    job.bytesTransferred = job.totalBytes || job.bytesTransferred
+    job.bytesDownloaded = job.bytesTransferred
+    job.speedBps = 0
+    job.pushSessionId = undefined
+    this.emitTransfer(job, true)
+  }
+
+  async uploadWithResume(options: {
+    peer: { host: string; port: number }
+    token: string
+    filePath: string
+    filename: string
+    totalBytes: number
+    targetDirectoryId?: string
+    metadata?: Record<string, unknown>
+    job?: InternalJob
+    signal?: AbortSignal
+  }): Promise<void> {
+    const signal = options.signal ?? options.job?.abort?.signal
+    let sessionId = options.job?.pushSessionId || ''
+    let offset = 0
+    let commitRecoveries = 0
+    const resetUploadState = () => {
+      sessionId = ''
+      offset = 0
+      if (options.job) {
+        options.job.pushSessionId = undefined
+        options.job.bytesTransferred = 0
+        options.job.bytesDownloaded = 0
+      }
+    }
+    const ensureSession = async () => {
+      if (sessionId) {
+        offset = options.job?.bytesTransferred || offset
+        return
+      }
+      const init = await this.initPushSession(options, signal)
+      sessionId = init.session_id
+      offset = init.uploaded_bytes
+      if (options.job) options.job.pushSessionId = sessionId
+    }
+    await ensureSession()
+    if (options.job) {
+      options.job.bytesTransferred = offset
+      options.job.bytesDownloaded = offset
+      options.job.totalBytes = options.totalBytes
+    }
+    const handle = fs.openSync(options.filePath, 'r')
+    try {
+      while (true) {
+        while (offset < options.totalBytes) {
+          if (signal?.aborted) {
+            const abortError = new Error('Aborted')
+            abortError.name = 'AbortError'
+            throw abortError
+          }
+          const length = Math.min(LAN_PUSH_CHUNK_SIZE, options.totalBytes - offset)
+          const chunk = Buffer.alloc(length)
+          fs.readSync(handle, chunk, 0, length, offset)
+          const put = await this.putPushChunk({
+            peer: options.peer,
+            token: options.token,
+            sessionId,
+            offset,
+            chunk,
+            signal,
+          })
+          if (put.status === 404) {
+            resetUploadState()
+            await ensureSession()
+            continue
+          }
+          if (put.status === 409) {
+            offset = put.uploaded_bytes
+            if (options.job) {
+              options.job.bytesTransferred = offset
+              options.job.bytesDownloaded = offset
+            }
+            continue
+          }
+          if (put.status < 200 || put.status >= 300) {
+            throw new Error(put.error || `推送分片失败（HTTP ${put.status}）。`)
+          }
+          offset = put.uploaded_bytes
+          if (options.job) {
+            options.job.bytesTransferred = offset
+            options.job.bytesDownloaded = offset
+            this.updateSpeed(options.job)
+            this.emitTransfer(options.job, false)
+          }
+        }
+        const commit = await this.fetchFn(
+          `http://${options.peer.host}:${options.peer.port}/api/lan/push/${sessionId}/commit`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${options.token}`,
+              'Content-Type': 'application/json',
+            },
+            body: '{}',
+            signal,
+          },
+        )
+        const commitBody = (await commit.json().catch(() => ({}))) as {
+          ok?: boolean
+          error?: string
+        }
+        if (commit.status === 404 && commitRecoveries < 1) {
+          commitRecoveries += 1
+          resetUploadState()
+          await ensureSession()
+          if (options.job) {
+            options.job.bytesTransferred = offset
+            options.job.bytesDownloaded = offset
+          }
+          continue
+        }
+        if (!commit.ok) {
+          throw new Error(commitBody.error || `提交推送失败（HTTP ${commit.status}）。`)
+        }
+        return
+      }
+    } finally {
+      fs.closeSync(handle)
+    }
+  }
+
+  private async initPushSession(
+    options: {
+      peer: { host: string; port: number }
+      token: string
+      filename: string
+      totalBytes: number
+      targetDirectoryId?: string
+      metadata?: Record<string, unknown>
+    },
+    signal?: AbortSignal,
+  ): Promise<{ session_id: string; uploaded_bytes: number; chunk_size: number }> {
+    const response = await this.fetchFn(
+      `http://${options.peer.host}:${options.peer.port}/api/lan/push/init`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${options.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          filename: options.filename,
+          total_bytes: options.totalBytes,
+          target_directory_id: options.targetDirectoryId,
+          metadata: options.metadata,
+        }),
+        signal,
+      },
+    )
+    const body = (await response.json().catch(() => ({}))) as {
+      ok?: boolean
+      session_id?: string
+      uploaded_bytes?: number
+      chunk_size?: number
+      error?: string
+    }
+    if (!response.ok || !body.session_id) {
+      throw new Error(body.error || `初始化推送失败（HTTP ${response.status}）。`)
+    }
+    return {
+      session_id: body.session_id,
+      uploaded_bytes: Number(body.uploaded_bytes || 0),
+      chunk_size: Number(body.chunk_size || LAN_PUSH_CHUNK_SIZE),
+    }
+  }
+
+  private async putPushChunk(options: {
+    peer: { host: string; port: number }
+    token: string
+    sessionId: string
+    offset: number
+    chunk: Buffer
+    signal?: AbortSignal
+  }): Promise<{ status: number; uploaded_bytes: number; error?: string }> {
+    const response = await this.fetchFn(
+      `http://${options.peer.host}:${options.peer.port}/api/lan/push/${options.sessionId}/chunk`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${options.token}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Upload-Offset': String(options.offset),
+        },
+        body: new Uint8Array(options.chunk),
+        signal: options.signal,
+      },
+    )
+    const body = (await response.json().catch(() => ({}))) as {
+      uploaded_bytes?: number
+      error?: string
+    }
+    return {
+      status: response.status,
+      uploaded_bytes: Number(body.uploaded_bytes || 0),
+      error: body.error,
+    }
+  }
+
+  private async cancelPushSession(job: InternalJob): Promise<void> {
+    if (!job.pushSessionId) return
+    try {
+      const peer = this.requirePeer(job.peerId)
+      const token = this.requireToken(peer)
+      await this.fetchFn(`http://${peer.host}:${peer.port}/api/lan/push/${job.pushSessionId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    } finally {
+      job.pushSessionId = undefined
     }
   }
 
@@ -724,7 +1186,8 @@ export class LanLibraryService {
       } else {
         options.job.totalBytes = existing + contentLength
       }
-      options.job.bytesDownloaded = plan === 'append' ? existing : 0
+      options.job.bytesTransferred = plan === 'append' ? existing : 0
+      options.job.bytesDownloaded = options.job.bytesTransferred
     }
     if (plan === 'restart' && existing > 0) {
       fs.writeFileSync(options.partPath, Buffer.alloc(0))
@@ -740,7 +1203,8 @@ export class LanLibraryService {
           file.write(Buffer.from(value), err => (err ? reject(err) : resolve()))
         })
         if (options.job) {
-          options.job.bytesDownloaded += value.byteLength
+          options.job.bytesTransferred += value.byteLength
+          options.job.bytesDownloaded = options.job.bytesTransferred
           this.updateSpeed(options.job)
           this.emitTransfer(options.job, false)
         }
@@ -754,7 +1218,7 @@ export class LanLibraryService {
     const now = this.now()
     const elapsed = Math.max(1, now - job.lastSpeedAt)
     if (elapsed >= 400) {
-      job.speedBps = Math.round(((job.bytesDownloaded - job.lastBytes) * 1000) / elapsed)
+      job.speedBps = Math.round(((job.bytesTransferred - job.lastBytes) * 1000) / elapsed)
       job.lastBytes = job.bytesDownloaded
       job.lastSpeedAt = now
     }

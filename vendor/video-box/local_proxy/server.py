@@ -34,8 +34,9 @@ import requests
 
 from local_proxy.assets import AssetBusyError, AssetLeaseError, AssetNotFoundError, AssetStore
 from local_proxy.cookies import PlatformCookieStore
+from local_proxy.lan_sharing import LanSharingStore
 from local_proxy.notifier import PushPlusNotifier
-from local_proxy.preview import PreviewManager
+from local_proxy.preview import MAX_LAN_PREVIEW_SESSIONS, PreviewManager
 from local_proxy.recorder import RecorderManager
 
 if sys.stdout is None:
@@ -502,6 +503,23 @@ HLS_REQUESTS = threading.BoundedSemaphore(MAX_HLS_REQUESTS)
 PREVIEW_SEMAPHORE = threading.BoundedSemaphore(1)
 
 
+def content_disposition_inline(filename: str) -> str:
+    """Build a Latin-1-safe Content-Disposition value for Unicode filenames."""
+    cleaned = (filename or "download").replace('"', "").replace("\r", "").replace("\n", "")
+    ascii_fallback = cleaned.encode("ascii", "ignore").decode("ascii").strip() or "download"
+    encoded = quote(cleaned, safe="")
+    return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
+def get_lan_base_urls(port: int) -> list[str]:
+    urls: list[str] = []
+    for live_url in get_lan_urls(port):
+        base = live_url[: -len("/live")] if live_url.endswith("/live") else live_url
+        if base not in urls:
+            urls.append(base)
+    return urls
+
+
 def get_lan_urls(port: int) -> list[str]:
     urls: list[str] = []
     try:
@@ -540,7 +558,9 @@ def configure_data_dir(value: str) -> None:
     ASSET_STORE.rebind(PROJECT_ROOT)
     NOTIFIER.rebind(PROJECT_ROOT, CONFIG_DIR)
     RECORDER.rebind(PROJECT_ROOT)
+    LAN_SHARING.rebind(PROJECT_ROOT)
     PREVIEW.stop_all()
+    LAN_PREVIEW.stop_all()
 
 
 def is_local_client(host: str) -> bool:
@@ -1748,6 +1768,13 @@ RECORDER = RecorderManager(
     notifier=NOTIFIER,
 )
 PREVIEW = PreviewManager(lambda: ASSET_STORE, find_ffmpeg, find_ffprobe)
+LAN_PREVIEW = PreviewManager(
+    lambda: ASSET_STORE,
+    find_ffmpeg,
+    find_ffprobe,
+    max_sessions=MAX_LAN_PREVIEW_SESSIONS,
+)
+LAN_SHARING = LanSharingStore(PROJECT_ROOT)
 
 
 def terminate_process(process: subprocess.Popen[bytes]) -> None:
@@ -1882,6 +1909,10 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             "GET /api/recorder/directories",
             "GET /api/recorder/thumb/",
             "GET /api/recorder/preview/",
+            "GET /api/lan/ping",
+            "GET /api/lan/assets",
+            "GET /api/lan/thumb/",
+            "GET /api/lan/preview/",
         )):
             return
         STATE.log("http", format % args, category="http")
@@ -1913,6 +1944,21 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_hls_proxy(parsed, playlist=True)
         elif parsed.path == "/hls/segment":
             self.handle_hls_proxy(parsed, playlist=False)
+        elif parsed.path == "/api/recorder/lan/config":
+            self.handle_recorder_lan_config_get()
+        elif parsed.path == "/api/lan/ping":
+            self.handle_lan_ping()
+        elif parsed.path == "/api/lan/assets":
+            self.handle_lan_assets()
+        elif parsed.path.startswith("/api/lan/thumb/"):
+            asset_id = parsed.path[len("/api/lan/thumb/") :].strip("/")
+            self.handle_lan_thumb(asset_id, parsed)
+        elif parsed.path.startswith("/api/lan/media/"):
+            asset_id = parsed.path[len("/api/lan/media/") :].strip("/")
+            self.handle_lan_media(asset_id, parsed, send_body=True)
+        elif parsed.path.startswith("/api/lan/preview/"):
+            asset_id = parsed.path[len("/api/lan/preview/") :].strip("/")
+            self.handle_lan_preview(asset_id, parsed, send_body=True)
         elif parsed.path == "/api/recorder/status":
             if not self.require_local_control():
                 return
@@ -1960,6 +2006,10 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/lan/media/"):
+            asset_id = parsed.path[len("/api/lan/media/") :].strip("/")
+            self.handle_lan_media(asset_id, parsed, send_body=False)
+            return
         if parsed.path.startswith("/api/recorder/media/"):
             asset_id = parsed.path[len("/api/recorder/media/") :].strip("/")
             self.handle_recorder_media(asset_id, send_body=False)
@@ -1983,6 +2033,16 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_control()
         elif parsed.path == "/api/shutdown":
             self.handle_shutdown()
+        elif parsed.path == "/api/recorder/lan/config":
+            self.handle_recorder_lan_config_post()
+        elif parsed.path == "/api/recorder/lan/pairing-code/rotate":
+            self.handle_recorder_lan_pairing_rotate()
+        elif parsed.path == "/api/recorder/lan/clients/revoke":
+            self.handle_recorder_lan_clients_revoke()
+        elif parsed.path == "/api/recorder/assets/register-pulled":
+            self.handle_recorder_asset_register_pulled()
+        elif parsed.path == "/api/lan/pair":
+            self.handle_lan_pair()
         elif parsed.path == "/api/recorder/monitor":
             self.handle_recorder_monitor()
         elif parsed.path == "/api/recorder/stop-all":
@@ -2192,6 +2252,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
 
         STATE.stop_stream()
         PREVIEW.stop_all()
+        LAN_PREVIEW.stop_all()
         RECORDER.stop_all(wait=True, timeout=4.0, shutdown=True)
         STATE.log("info", "已收到本机关闭请求。")
         self.send_json({"ok": True, "message": "转播助手正在关闭。"})
@@ -3084,6 +3145,403 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    def _parse_json_object(self) -> dict[str, Any] | None:
+        if not self.require_json_content_type():
+            return None
+        try:
+            body = self.read_json_body()
+            data = json.loads(body.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("请求 JSON 必须是对象。")
+            return data
+        except PayloadTooLarge:
+            self.send_json({"error": "请求内容过大，请减少配置内容后重试。"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return None
+        except (ValueError, OSError) as exc:
+            self.send_json({"error": f"请求格式不正确：{exc}"}, HTTPStatus.BAD_REQUEST)
+            return None
+
+    def _lan_client_ip(self) -> str:
+        return self.client_address[0] if self.client_address else ""
+
+    def _lan_request_token(self, parsed: Any) -> str:
+        auth = str(self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        query = parse_qs(parsed.query)
+        return str((query.get("token") or [""])[0] or "").strip()
+
+    def require_lan_enabled(self) -> bool:
+        if LAN_SHARING.is_enabled():
+            return True
+        self.send_json({"error": "局域网素材库共享未开启。"}, HTTPStatus.FORBIDDEN)
+        return False
+
+    def require_lan_auth(self, parsed: Any) -> bool:
+        if not self.require_lan_enabled():
+            return False
+        token = self._lan_request_token(parsed)
+        if LAN_SHARING.authenticate(token) is None:
+            self.send_json({"error": "局域网访问令牌无效或已失效。"}, HTTPStatus.UNAUTHORIZED)
+            return False
+        return True
+
+    def _lan_public_config(self) -> dict[str, Any]:
+        port = int(self.server.server_address[1])
+        payload = LAN_SHARING.public_config(port=port, lan_urls=get_lan_base_urls(port))
+        payload["ok"] = True
+        return payload
+
+    def handle_recorder_lan_config_get(self) -> None:
+        if not self.require_local_control():
+            return
+        self.send_json(self._lan_public_config())
+
+    def handle_recorder_lan_config_post(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        enabled = data["enabled"] if "enabled" in data else None
+        device_name = data["device_name"] if "device_name" in data else None
+        try:
+            LAN_SHARING.update_config(
+                enabled=None if enabled is None else bool(enabled),
+                device_name=None if device_name is None else str(device_name),
+            )
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        if not LAN_SHARING.is_enabled():
+            LAN_PREVIEW.stop_all()
+        self.send_json(self._lan_public_config())
+
+    def handle_recorder_lan_pairing_rotate(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        LAN_SHARING.rotate_pairing_code()
+        self.send_json(self._lan_public_config())
+
+    def handle_recorder_lan_clients_revoke(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        revoke_all = bool(data.get("all"))
+        client_id = str(data.get("client_id") or "").strip()
+        if not revoke_all and not client_id:
+            self.send_json({"error": "请指定要移除的设备，或选择移除全部。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            removed = LAN_SHARING.revoke_clients(client_id or None, revoke_all=revoke_all)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        payload = self._lan_public_config()
+        payload["removed"] = removed
+        self.send_json(payload)
+
+    def handle_recorder_asset_register_pulled(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        file_path = str(data.get("file_path") or "").strip()
+        directory_id = str(data.get("directory_id") or "").strip()
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {
+            "title": data.get("title"),
+            "anchor_name": data.get("anchor_name"),
+            "platform": data.get("platform"),
+            "starred": data.get("starred"),
+            "tags": data.get("tags"),
+            "note": data.get("note"),
+        }
+        if not file_path:
+            self.send_json({"error": "缺少已落盘的素材路径。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            self.send_json(
+                ASSET_STORE.register_pulled_asset(
+                    file_path,
+                    directory_id=directory_id,
+                    metadata=metadata,
+                )
+            )
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_lan_ping(self) -> None:
+        if not self.require_lan_enabled():
+            return
+        self.send_json(LAN_SHARING.ping_payload())
+
+    def handle_lan_pair(self) -> None:
+        if not self.require_lan_enabled():
+            return
+        client_ip = self._lan_client_ip()
+        if LAN_SHARING.pairing_rate_limited(client_ip):
+            self.send_json({"error": "配对尝试过于频繁，请稍后再试。"}, HTTPStatus.TOO_MANY_REQUESTS)
+            return
+        data = self._parse_json_object()
+        if data is None:
+            return
+        try:
+            result = LAN_SHARING.pair_client(
+                pairing_code=str(data.get("pairing_code") or ""),
+                client_id=str(data.get("client_id") or ""),
+                client_name=str(data.get("client_name") or ""),
+            )
+        except PermissionError as exc:
+            LAN_SHARING.record_pair_failure(client_ip)
+            status = (
+                HTTPStatus.TOO_MANY_REQUESTS
+                if LAN_SHARING.pairing_rate_limited(client_ip)
+                else HTTPStatus.FORBIDDEN
+            )
+            self.send_json({"error": str(exc)}, status)
+            return
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json(result)
+
+    def _recording_directory_id(self) -> str:
+        save_dir = str((RECORDER.snapshot().get("settings") or {}).get("save_dir") or "")
+        if not save_dir:
+            return "default"
+        save_key = os.path.normcase(os.path.normpath(save_dir))
+        for item in ASSET_STORE.list_directories():
+            path = str(item.get("path") or "")
+            if path and os.path.normcase(os.path.normpath(path)) == save_key:
+                return str(item.get("id") or "default")
+        return "default"
+
+    def _sanitize_lan_asset(self, asset: dict[str, Any], directory_names: dict[str, str]) -> dict[str, Any]:
+        asset_id = str(asset.get("id") or "")
+        directory_id = str(asset.get("directory_id") or "")
+        container = str(asset.get("container") or "").lstrip(".").lower()
+        status = str(asset.get("status") or "")
+        has_thumb = bool(asset.get("has_thumb"))
+        return {
+            "id": asset_id,
+            "title": str(asset.get("title") or ""),
+            "anchor_name": str(asset.get("anchor_name") or ""),
+            "platform": str(asset.get("platform") or ""),
+            "status": status,
+            "size_bytes": int(asset.get("size_bytes") or 0),
+            "duration_sec": float(asset.get("duration_sec") or 0.0),
+            "created_at": float(asset.get("created_at") or 0.0),
+            "updated_at": float(asset.get("updated_at") or 0.0),
+            "starred": bool(asset.get("starred")),
+            "tags": list(asset.get("tags") or []),
+            "note": str(asset.get("note") or ""),
+            "directory_id": directory_id,
+            "directory_name": directory_names.get(directory_id, ""),
+            "media_ext": container,
+            "has_thumb": has_thumb,
+            "width": int(asset.get("width") or 0),
+            "height": int(asset.get("height") or 0),
+            "container": container,
+            "codec": str(asset.get("codec") or ""),
+            "lan_thumb_url": f"/api/lan/thumb/{asset_id}" if has_thumb else "",
+            "lan_media_url": f"/api/lan/media/{asset_id}" if status == "ready" else "",
+            "lan_preview_url": f"/api/lan/preview/{asset_id}" if status == "writing" else "",
+        }
+
+    def handle_lan_assets(self) -> None:
+        parsed = urlparse(self.path)
+        if not self.require_lan_auth(parsed):
+            return
+        listed = ASSET_STORE.list_assets_with_facets()
+        directories = ASSET_STORE.list_directories()
+        recording_id = self._recording_directory_id()
+        directory_names = {str(item.get("id") or ""): str(item.get("name") or "") for item in directories}
+        self.send_json({
+            "ok": True,
+            "assets": [
+                self._sanitize_lan_asset(asset, directory_names)
+                for asset in listed.get("assets") or []
+            ],
+            "directories": [
+                {
+                    "id": str(item.get("id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "is_recording_target": str(item.get("id") or "") == recording_id,
+                }
+                for item in directories
+            ],
+            "assets_revision": ASSET_STORE.assets_revision(),
+        })
+
+    def handle_lan_thumb(self, asset_id: str, parsed: Any) -> None:
+        if not self.require_lan_auth(parsed):
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            path = ASSET_STORE.resolve_thumb_path(asset_id)
+            data = path.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=60")
+            self.end_headers()
+            self.wfile.write(data)
+        except (AssetNotFoundError, OSError):
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.end_headers()
+
+    def handle_lan_media(self, asset_id: str, parsed: Any, send_body: bool = True) -> None:
+        if not self.require_lan_auth(parsed):
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            asset = ASSET_STORE.get_asset(asset_id)
+        except AssetNotFoundError:
+            self.send_json({"error": "找不到媒体文件。"}, HTTPStatus.NOT_FOUND)
+            return
+        if str(asset.get("status") or "") == "writing":
+            self.send_json({"error": "素材仍在录制写入中，暂不可下载。"}, HTTPStatus.CONFLICT)
+            return
+        try:
+            path = ASSET_STORE.resolve_media_path(asset_id)
+        except AssetNotFoundError:
+            self.send_json({"error": "找不到媒体文件。"}, HTTPStatus.NOT_FOUND)
+            return
+
+        size = path.stat().st_size
+        mime = MEDIA_MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
+        range_header = self.headers.get("Range", "").strip()
+        start = 0
+        end = max(0, size - 1)
+        status = HTTPStatus.OK
+
+        if range_header and size > 0:
+            match = re.match(r"^bytes=(\d*)-(\d*)$", range_header)
+            if not match or (not match.group(1) and not match.group(2)):
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            if match.group(1):
+                start = int(match.group(1))
+                end = int(match.group(2)) if match.group(2) else size - 1
+            else:
+                suffix = int(match.group(2))
+                start = max(0, size - suffix)
+                end = size - 1
+            if start >= size or end < start:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            status = HTTPStatus.PARTIAL_CONTENT
+
+        length = (end - start + 1) if size > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition", content_disposition_inline(path.name))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+
+        if not send_body or length == 0:
+            return
+        try:
+            with path.open("rb") as fp:
+                fp.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fp.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def handle_lan_preview(self, asset_id: str, parsed: Any, send_body: bool = True) -> None:
+        if not self.require_lan_auth(parsed):
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        query = parse_qs(parsed.query)
+        start_sec = 0.0
+        raw_start = (query.get("t") or ["0"])[0]
+        try:
+            start_sec = max(0.0, float(raw_start))
+        except (TypeError, ValueError):
+            start_sec = 0.0
+
+        if not send_body:
+            try:
+                info = LAN_PREVIEW.describe_asset(asset_id)
+            except AssetNotFoundError:
+                self.send_json({"error": "找不到媒体文件。"}, HTTPStatus.NOT_FOUND)
+                return
+            if info.get("status") != "writing":
+                self.send_json({"error": "当前素材不在录制写入中。"}, HTTPStatus.CONFLICT)
+                return
+            mime = "audio/mpeg" if info.get("container") == "mp3" else "video/mp4"
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+
+        headers_sent = False
+
+        def send_headers(mime: str) -> None:
+            nonlocal headers_sent
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            headers_sent = True
+
+        def write_chunk(chunk: bytes) -> None:
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        def client_connected() -> bool:
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return True
+                peeked = self.connection.recv(1, socket.MSG_PEEK)
+                return peeked != b""
+            except (BlockingIOError, InterruptedError):
+                return True
+            except OSError:
+                return False
+
+        try:
+            LAN_PREVIEW.stream_preview(
+                asset_id,
+                write_chunk,
+                start_sec=start_sec,
+                send_headers=send_headers,
+                should_continue=client_connected,
+            )
+        except AssetNotFoundError:
+            if not headers_sent:
+                self.send_json({"error": "找不到媒体文件。"}, HTTPStatus.NOT_FOUND)
+        except RuntimeError as exc:
+            if not headers_sent:
+                self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def require_local_control(self, message: str = "控制接口仅允许本机访问。") -> bool:
         client_host = self.client_address[0] if self.client_address else ""
         if not is_local_client(client_host):
@@ -3494,6 +3952,7 @@ def run(host: str | None = None, port: int | None = None, open_browser: bool = T
         safe_print("\nStopping local proxy.")
     finally:
         PREVIEW.stop_all()
+        LAN_PREVIEW.stop_all()
         RECORDER.stop_all(wait=True, timeout=4.0, shutdown=True)
         server.server_close()
         release_instance_lock()

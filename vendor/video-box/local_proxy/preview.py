@@ -31,6 +31,7 @@ INPUT_FORMAT = {
 MIN_PREVIEW_BYTES = 8 * 1024
 WAIT_FOR_DATA_SEC = 20.0
 MAX_PREVIEW_SESSIONS = 4
+MAX_LAN_PREVIEW_SESSIONS = 2
 
 
 def _open_shared_read(path: Path):
@@ -53,10 +54,12 @@ class PreviewManager:
         asset_store_fn: Callable[[], AssetStore],
         ffmpeg_finder: Callable[[], str],
         ffprobe_finder: Callable[[], str] | None = None,
+        max_sessions: int = MAX_PREVIEW_SESSIONS,
     ) -> None:
         self._asset_store_fn = asset_store_fn
         self._ffmpeg_finder = ffmpeg_finder
         self._ffprobe_finder = ffprobe_finder
+        self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.Lock()
         self._sessions: dict[str, PreviewSession] = {}
         self._asset_sessions: dict[str, set[str]] = {}
@@ -159,7 +162,7 @@ class PreviewManager:
     def _begin_session(self, asset_id: str) -> PreviewSession:
         self.stop_asset(asset_id)
         with self._lock:
-            if len(self._sessions) >= MAX_PREVIEW_SESSIONS:
+            if len(self._sessions) >= self._max_sessions:
                 oldest_id = min(self._sessions, key=lambda sid: self._sessions[sid].started_at)
             else:
                 oldest_id = ""

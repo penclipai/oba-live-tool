@@ -28,6 +28,7 @@ import { type RecorderSettingsTab, useRecorderStore } from '@/hooks/useRecorderS
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { RELAY_PLATFORMS } from '../Relay/platformMatcher'
+import { LanSharingSettings } from './LanSharingSettings'
 import { NotifySettingsTab } from './NotifySettingsTab'
 import {
   directoryDiskTone,
@@ -412,6 +413,13 @@ export function SettingsSheet({
                   <TabsTrigger value="network" className={tabTriggerClass}>
                     网络与监控
                   </TabsTrigger>
+                  <TabsTrigger
+                    value="lan"
+                    className={tabTriggerClass}
+                    data-testid="recorder-settings-tab-lan"
+                  >
+                    局域网
+                  </TabsTrigger>
                   <TabsTrigger value="cookies" className={tabTriggerClass}>
                     平台 Cookie
                   </TabsTrigger>
@@ -425,7 +433,12 @@ export function SettingsSheet({
                 </TabsList>
               </div>
 
-              <div className={cn(sheetBodyClass, settingsTab === 'notify' && 'hidden')}>
+              <div
+                className={cn(
+                  sheetBodyClass,
+                  (settingsTab === 'notify' || settingsTab === 'lan') && 'hidden',
+                )}
+              >
                 <TabsContent value="storage" className="mt-0">
                   <SheetSection
                     title="素材库路径与录制目录"
@@ -1010,6 +1023,15 @@ export function SettingsSheet({
               </div>
 
               <TabsContent
+                value="lan"
+                className="mt-0 flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"
+              >
+                <div className={sheetBodyClass}>
+                  <LanSharingSettings active={open && settingsTab === 'lan'} />
+                </div>
+              </TabsContent>
+
+              <TabsContent
                 value="notify"
                 className="mt-0 flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"
               >
@@ -1017,7 +1039,7 @@ export function SettingsSheet({
               </TabsContent>
             </Tabs>
 
-            {settingsTab !== 'notify' && (
+            {settingsTab !== 'notify' && settingsTab !== 'lan' && (
               <div className={sheetFooterClass}>
                 <Button variant="outline" onClick={() => onOpenChange(false)}>
                   {settingsTab === 'cookies' ? '关闭' : '取消'}

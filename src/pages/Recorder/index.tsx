@@ -1,6 +1,8 @@
 import { ChevronDown, HardDrive, MonitorX, Settings, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type {
+  LanPeerPublic,
+  LanRemoteAsset,
   RecorderAddTaskInput,
   RecorderLogEntry,
   RecorderRoomTask,
@@ -11,9 +13,20 @@ import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useLanLibrary } from '@/hooks/useLanLibrary'
 import {
   type RecorderLogCategoryFilter,
   type RecorderMainTab,
@@ -23,6 +36,7 @@ import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { AssetInspectorSheet } from './AssetInspectorSheet'
 import { AssetLibrary } from './AssetLibrary'
+import { LanTransferQueue } from './LanTransferQueue'
 import { MonitorPanel } from './MonitorPanel'
 import { RoomInspectorSheet } from './RoomInspectorSheet'
 import {
@@ -238,6 +252,18 @@ export default function Recorder() {
   const busyRoomIdsRef = useRef<Record<string, boolean>>({})
   const [inspectedRoomId, setInspectedRoomId] = useState<string | null>(null)
   const [inspectedAssetId, setInspectedAssetId] = useState<string | null>(null)
+  const lan = useLanLibrary(true)
+  const [selectedLanPeerId, setSelectedLanPeerId] = useState<string | null>(null)
+  const [remoteAssets, setRemoteAssets] = useState<LanRemoteAsset[]>([])
+  const [remoteLoading, setRemoteLoading] = useState(false)
+  const [remoteError, setRemoteError] = useState('')
+  const [pairPeerTarget, setPairPeerTarget] = useState<LanPeerPublic | null>(null)
+  const [pairingCodeInput, setPairingCodeInput] = useState('')
+  const [pairingBusy, setPairingBusy] = useState(false)
+  const [manualPeerOpen, setManualPeerOpen] = useState(false)
+  const [manualHost, setManualHost] = useState('')
+  const [manualPort, setManualPort] = useState('5000')
+  const [manualBusy, setManualBusy] = useState(false)
 
   useEffect(() => {
     acquirePolling()
@@ -265,6 +291,47 @@ export default function Recorder() {
     () => (inspectedRoomId ? (data?.tasks.find(t => t.id === inspectedRoomId) ?? null) : null),
     [data?.tasks, inspectedRoomId],
   )
+  const selectedLanPeer = useMemo(
+    () => lan.peers.find(peer => peer.id === selectedLanPeerId) ?? null,
+    [lan.peers, selectedLanPeerId],
+  )
+  const defaultDirectoryId = useMemo(() => {
+    const saveDir = data?.settings.save_dir
+    const matched = directories.find(dir => dir.path === saveDir)
+    return matched?.id ?? directories[0]?.id ?? 'default'
+  }, [data?.settings.save_dir, directories])
+
+  const loadRemoteAssets = async (peerId: string) => {
+    setRemoteLoading(true)
+    setRemoteError('')
+    try {
+      const result = await lan.loadPeerAssets(peerId)
+      if (!result.ok) {
+        setRemoteAssets([])
+        setRemoteError(result.error || '读取远程素材库失败。')
+        return
+      }
+      setRemoteAssets(result.assets)
+    } finally {
+      setRemoteLoading(false)
+    }
+  }
+
+  const handleSelectLanPeer = (peer: LanPeerPublic) => {
+    if (!peer.online) {
+      toast.error('该设备当前离线，请确认对方已开启局域网共享。')
+      return
+    }
+    if (!peer.paired) {
+      setPairPeerTarget(peer)
+      setPairingCodeInput('')
+      return
+    }
+    setSelectedLanPeerId(peer.id)
+    setActiveTab('assets')
+    void loadRemoteAssets(peer.id)
+  }
+
   const inspectedAsset = useMemo(
     () => (inspectedAssetId ? (assets.find(a => a.id === inspectedAssetId) ?? null) : null),
     [assets, inspectedAssetId],
@@ -631,6 +698,40 @@ export default function Recorder() {
                 await Promise.all([refreshAssets(), refreshDirectories(), pollOnce()])
               }}
               onScan={scanDirectories}
+              lanPeers={lan.peers}
+              selectedLanPeer={selectedLanPeer}
+              remoteAssets={remoteAssets}
+              remoteLoading={remoteLoading}
+              remoteError={remoteError}
+              defaultDirectoryId={defaultDirectoryId}
+              onRefreshLanPeers={() => void lan.refreshPeers()}
+              onAddManualLanPeer={() => setManualPeerOpen(true)}
+              onSelectLanPeer={handleSelectLanPeer}
+              onRefreshRemoteAssets={() => {
+                if (selectedLanPeerId) void loadRemoteAssets(selectedLanPeerId)
+              }}
+              onBackToLocalLibrary={() => {
+                setSelectedLanPeerId(null)
+                setRemoteAssets([])
+                setRemoteError('')
+              }}
+              onCopyRemoteAssets={async (assetIds, targetDirectoryId) => {
+                if (!selectedLanPeerId) return
+                const result = await window.ipcRenderer.invoke(
+                  IPC_CHANNELS.tasks.lanLibrary.pullAssets,
+                  {
+                    peerId: selectedLanPeerId,
+                    assetIds,
+                    targetDirectoryId,
+                  },
+                )
+                if (!result.ok) {
+                  toast.error(result.error || '创建复制任务失败。')
+                  return
+                }
+                toast.success('已加入复制队列')
+                await lan.refreshJobs()
+              }}
             />
           </TabsContent>
         </Tabs>
@@ -673,6 +774,130 @@ export default function Recorder() {
           }
         }}
       />
+
+      <LanTransferQueue
+        jobs={lan.jobs}
+        onCancel={jobId => {
+          void window.ipcRenderer.invoke(IPC_CHANNELS.tasks.lanLibrary.cancelTransfer, jobId)
+        }}
+        onRetry={jobId => {
+          void window.ipcRenderer.invoke(IPC_CHANNELS.tasks.lanLibrary.retryTransfer, jobId)
+        }}
+        onClearFinished={() => {
+          void window.ipcRenderer
+            .invoke(IPC_CHANNELS.tasks.lanLibrary.clearFinishedTransfers)
+            .then(next => lan.setJobs(next))
+        }}
+      />
+
+      <Dialog open={manualPeerOpen} onOpenChange={setManualPeerOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>手动添加局域网设备</DialogTitle>
+            <DialogDescription>输入对方设备的 IP 与端口，默认端口为 5000。</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="lan-manual-host">IP 或主机名</Label>
+              <Input
+                id="lan-manual-host"
+                value={manualHost}
+                onChange={e => setManualHost(e.target.value)}
+                placeholder="192.168.1.20"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="lan-manual-port">端口</Label>
+              <Input
+                id="lan-manual-port"
+                value={manualPort}
+                onChange={e => setManualPort(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setManualPeerOpen(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={manualBusy}
+              onClick={async () => {
+                setManualBusy(true)
+                try {
+                  const result = await window.ipcRenderer.invoke(
+                    IPC_CHANNELS.tasks.lanLibrary.addManualPeer,
+                    manualHost,
+                    Number.parseInt(manualPort, 10) || 5000,
+                  )
+                  if (!result.ok) {
+                    toast.error(result.error || '添加设备失败。')
+                    return
+                  }
+                  setManualPeerOpen(false)
+                  await lan.refreshPeers()
+                  toast.success('已添加局域网设备')
+                } finally {
+                  setManualBusy(false)
+                }
+              }}
+            >
+              添加
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={pairPeerTarget !== null}
+        onOpenChange={open => !open && setPairPeerTarget(null)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>配对 {pairPeerTarget?.deviceName}</DialogTitle>
+            <DialogDescription>请输入对方设备上显示的 6 位配对码。</DialogDescription>
+          </DialogHeader>
+          <Input
+            value={pairingCodeInput}
+            onChange={e => setPairingCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            placeholder="6 位配对码"
+            inputMode="numeric"
+            className="font-mono tracking-[0.3em]"
+          />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPairPeerTarget(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={pairingBusy || pairingCodeInput.length !== 6}
+              onClick={async () => {
+                if (!pairPeerTarget) return
+                setPairingBusy(true)
+                try {
+                  const result = await window.ipcRenderer.invoke(
+                    IPC_CHANNELS.tasks.lanLibrary.pairPeer,
+                    pairPeerTarget.id,
+                    pairingCodeInput,
+                  )
+                  if (!result.ok || !result.peer) {
+                    toast.error(result.error || '配对失败。')
+                    return
+                  }
+                  setPairPeerTarget(null)
+                  setSelectedLanPeerId(result.peer.id)
+                  setActiveTab('assets')
+                  await lan.refreshPeers()
+                  void loadRemoteAssets(result.peer.id)
+                  toast.success('配对成功')
+                } finally {
+                  setPairingBusy(false)
+                }
+              }}
+            >
+              配对
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <SettingsSheet
         open={settingsOpen}

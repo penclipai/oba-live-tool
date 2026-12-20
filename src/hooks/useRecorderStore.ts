@@ -40,7 +40,7 @@ export function migrateRecorderUiState(persisted: unknown, version: number): unk
 export type RecorderMainTab = 'monitor' | 'assets'
 export type MonitorFilterTab = 'all' | 'recording' | 'monitoring' | 'paused' | 'error'
 export type AssetViewMode = 'grid' | 'table'
-export type RecorderSettingsTab = 'storage' | 'format' | 'network' | 'cookies' | 'notify'
+export type RecorderSettingsTab = 'storage' | 'format' | 'network' | 'lan' | 'cookies' | 'notify'
 export type RecorderLogCategoryFilter = 'all' | 'recorder' | 'notify'
 export type PlaybackRate = 0.5 | 1 | 1.5 | 2
 

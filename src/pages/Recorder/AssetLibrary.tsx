@@ -50,6 +50,8 @@ import type {
   AssetScanSummary,
   AssetSortKey,
   AssetSubfolderNode,
+  LanPeerPublic,
+  LanRemoteAsset,
   MediaAsset,
   RecorderAssetFilter,
 } from 'shared/electron-api'
@@ -93,6 +95,7 @@ import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
 import { AssetPoster } from './AssetPoster'
 import { DirectoryRail } from './DirectoryRail'
+import { RemoteAssetLibrary } from './RemoteAssetLibrary'
 import {
   ASSET_DATE_RANGE_OPTIONS,
   ASSET_GRID_SIZE_DEFAULT,
@@ -144,6 +147,18 @@ interface AssetLibraryProps {
     folder_path?: string
     prune_missing?: boolean
   }) => Promise<AssetScanSummary | null>
+  lanPeers?: LanPeerPublic[]
+  selectedLanPeer?: LanPeerPublic | null
+  remoteAssets?: LanRemoteAsset[]
+  remoteLoading?: boolean
+  remoteError?: string
+  defaultDirectoryId?: string
+  onRefreshLanPeers?: () => void
+  onAddManualLanPeer?: () => void
+  onSelectLanPeer?: (peer: LanPeerPublic) => void
+  onRefreshRemoteAssets?: () => void
+  onBackToLocalLibrary?: () => void
+  onCopyRemoteAssets?: (assetIds: string[], targetDirectoryId: string) => Promise<void>
 }
 
 type PromptModalState =
@@ -327,6 +342,18 @@ export function AssetLibrary({
   onSelectAsset,
   onRefresh,
   onScan,
+  lanPeers = [],
+  selectedLanPeer = null,
+  remoteAssets = [],
+  remoteLoading = false,
+  remoteError,
+  defaultDirectoryId = 'default',
+  onRefreshLanPeers,
+  onAddManualLanPeer,
+  onSelectLanPeer,
+  onRefreshRemoteAssets,
+  onBackToLocalLibrary,
+  onCopyRemoteAssets,
 }: AssetLibraryProps) {
   const { toast } = useToast()
   const unmanagedAssets = useRecorderStore(state => state.unmanagedAssets)
@@ -1342,12 +1369,34 @@ export function AssetLibrary({
         onDeleteSubfolder={folder => setDeleteSubTarget(folder)}
         onPruneMissing={() => void handlePruneMissing()}
         onDropAssets={targetPath => void handleDropToFolder(targetPath)}
+        lanPeers={lanPeers}
+        selectedLanPeerId={selectedLanPeer?.id ?? null}
+        onRefreshLanPeers={onRefreshLanPeers}
+        onAddManualLanPeer={onAddManualLanPeer}
+        onSelectLanPeer={onSelectLanPeer}
       />
+
+      {selectedLanPeer ? (
+        <RemoteAssetLibrary
+          peer={selectedLanPeer}
+          assets={remoteAssets}
+          loading={remoteLoading}
+          error={remoteError}
+          localDirectories={directories}
+          defaultDirectoryId={defaultDirectoryId}
+          onRefresh={() => onRefreshRemoteAssets?.()}
+          onBack={() => onBackToLocalLibrary?.()}
+          onCopy={async (assetIds, targetDirectoryId) => {
+            await onCopyRemoteAssets?.(assetIds, targetDirectoryId)
+          }}
+        />
+      ) : null}
 
       <div
         className={cn(
           panelClass,
           '@container/results relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden',
+          selectedLanPeer && 'hidden',
         )}
         data-testid="asset-results-panel"
       >

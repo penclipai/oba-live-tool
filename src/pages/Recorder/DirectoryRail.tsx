@@ -7,6 +7,7 @@ import {
   FolderPlus,
   HardDrive,
   Library,
+  MonitorSmartphone,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -20,6 +21,7 @@ import { type DragEvent, useEffect, useState } from 'react'
 import type {
   AssetDirectoryInfo,
   AssetSubfolderNode,
+  LanPeerPublic,
   RecorderAssetFilter,
 } from 'shared/electron-api'
 import { Badge } from '@/components/ui/badge'
@@ -71,6 +73,11 @@ interface DirectoryRailProps {
   onDeleteSubfolder: (folder: AssetSubfolderNode) => void
   onPruneMissing: () => void
   onDropAssets?: (targetPath: string) => void
+  lanPeers?: LanPeerPublic[]
+  selectedLanPeerId?: string | null
+  onRefreshLanPeers?: () => void
+  onAddManualLanPeer?: () => void
+  onSelectLanPeer?: (peer: LanPeerPublic) => void
 }
 
 export function DirectoryRail({
@@ -91,6 +98,11 @@ export function DirectoryRail({
   onDeleteSubfolder,
   onPruneMissing,
   onDropAssets,
+  lanPeers = [],
+  selectedLanPeerId = null,
+  onRefreshLanPeers,
+  onAddManualLanPeer,
+  onSelectLanPeer,
 }: DirectoryRailProps) {
   const collapsedDirs = useRecorderStore(state => state.collapsedDirs)
   const toggleExpand = useRecorderStore(state => state.toggleDirectoryCollapsed)
@@ -674,6 +686,68 @@ export function DirectoryRail({
             )
           })}
         </div>
+      </div>
+
+      <div className="mt-3 border-t pt-2" data-testid="lan-device-rail">
+        <div className="mb-1 flex items-center justify-between pr-0.5 pl-2">
+          <span className="text-xs font-medium text-muted-foreground">局域网设备</span>
+          <div className="flex items-center gap-0.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs text-muted-foreground"
+              onClick={onRefreshLanPeers}
+              data-testid="lan-refresh-peers-btn"
+            >
+              刷新
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs text-muted-foreground"
+              onClick={onAddManualLanPeer}
+              data-testid="lan-add-manual-peer-btn"
+            >
+              + 手动添加
+            </Button>
+          </div>
+        </div>
+        {lanPeers.length === 0 ? (
+          <div className="px-2 py-1.5 text-xs text-muted-foreground">暂未发现局域网设备</div>
+        ) : (
+          <div className="space-y-0.5">
+            {lanPeers.map(peer => {
+              const active = selectedLanPeerId === peer.id
+              return (
+                <button
+                  key={peer.id}
+                  type="button"
+                  onClick={() => onSelectLanPeer?.(peer)}
+                  data-testid={`lan-peer-${peer.id}`}
+                  className={cn(
+                    railItemClass,
+                    'justify-between px-2',
+                    active ? railItemActiveClass : railItemIdleClass,
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={cn(
+                        'h-2 w-2 shrink-0 rounded-full',
+                        peer.online ? 'bg-emerald-500' : 'bg-slate-400',
+                      )}
+                    />
+                    <MonitorSmartphone className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate">{peer.deviceName || peer.host}</span>
+                  </span>
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {peer.paired ? '已配对' : '未配对'}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
       </div>
 
       {totalMissing > 0 && (

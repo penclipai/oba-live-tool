@@ -5,6 +5,7 @@ import { setupAutoPopUpIpcHandlers } from './autoPopUp'
 import { setupBrowserIpcHandlers } from './browser'
 import { setupAutoReplyIpcHandlers } from './commentListener'
 import { setupLiveControlIpcHandlers } from './connection'
+import { setupLanLibraryIpcHandlers } from './lanLibrary'
 import { setupPinCommentIpcHandler } from './pinComment'
 import { setupRecorderIpcHandlers } from './recorder'
 import { setupRedPacketIpcHandlers } from './redPacket'
@@ -23,3 +24,4 @@ setupPinCommentIpcHandler()
 setupRedPacketIpcHandlers()
 setupRelayIpcHandlers()
 setupRecorderIpcHandlers()
+setupLanLibraryIpcHandlers()

@@ -49,18 +49,24 @@ import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
 import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
 import {
+  buildWritingPreviewSrc,
+  buildWritingPreviewStatusUrl,
   formatAssetDateFull,
   formatBytes,
   formatDurationSec,
   formatTimecode,
   isHevcCodec,
   parseTimecode,
+  writingPreviewDisplayDuration,
+  writingPreviewLatestOffset,
+  writingPreviewStatusLabel,
 } from './recorderModel'
 import {
   ConfirmIcon,
   destructiveActionClass,
   fieldLabelClass,
   SheetSection,
+  StatusDot,
   sheetContentClass,
   sheetFooterClass,
   sheetHeaderClass,
@@ -74,6 +80,7 @@ interface AssetInspectorSheetProps {
   onOpenChange: (open: boolean) => void
   onSelectAsset: (asset: MediaAsset) => void
   onChanged: (nextAsset?: MediaAsset | null) => Promise<void>
+  onRefresh?: () => Promise<void>
 }
 
 const playbackRates: readonly PlaybackRate[] = [0.5, 1, 1.5, 2]
@@ -97,6 +104,7 @@ export function AssetInspectorSheet({
   onOpenChange,
   onSelectAsset,
   onChanged,
+  onRefresh,
 }: AssetInspectorSheetProps) {
   const { toast } = useToast()
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -126,6 +134,20 @@ export function AssetInspectorSheet({
   const [permanentDeleteOpen, setPermanentDeleteOpen] = useState(false)
   const [renameOpen, setRenameOpen] = useState(false)
   const [moveOpen, setMoveOpen] = useState(false)
+  const [previewNonce, setPreviewNonce] = useState(0)
+  const [previewStartSec, setPreviewStartSec] = useState(0)
+  const [previewReady, setPreviewReady] = useState(false)
+  const [previewError, setPreviewError] = useState('')
+  const [previewDuration, setPreviewDuration] = useState(0)
+  const [recordedDuration, setRecordedDuration] = useState(0)
+  const [previewCurrentTime, setPreviewCurrentTime] = useState(0)
+  const lastSegmentRef = useRef(0)
+  const onRefreshRef = useRef(onRefresh)
+  onRefreshRef.current = onRefresh
+  const assetRef = useRef(asset)
+  assetRef.current = asset
+  const mediaBaseUrlRef = useRef(mediaBaseUrl)
+  mediaBaseUrlRef.current = mediaBaseUrl
 
   useEffect(() => {
     if (!asset) {
@@ -143,6 +165,14 @@ export function AssetInspectorSheet({
     setTrimTitle('')
     setCues([])
     setPendingDeleteCommit(null)
+    setPreviewNonce(0)
+    setPreviewStartSec(0)
+    setPreviewReady(false)
+    setPreviewError('')
+    setPreviewDuration(asset.duration_sec || 0)
+    setRecordedDuration(asset.duration_sec || 0)
+    setPreviewCurrentTime(0)
+    lastSegmentRef.current = asset.preview_segment_index ?? 0
 
     if (asset.has_subtitles) {
       void window.ipcRenderer
@@ -180,6 +210,27 @@ export function AssetInspectorSheet({
 
   const activeMediaEl = useCallback(() => videoRef.current ?? audioRef.current, [])
 
+  useEffect(() => {
+    return () => {
+      const el = videoRef.current ?? audioRef.current
+      if (!el) return
+      el.pause()
+      el.removeAttribute('src')
+      el.load()
+    }
+  }, [])
+
+  useEffect(() => {
+    const assetId = asset?.id
+    const previewUrl = asset?.preview_url
+    const writing = asset?.status === 'writing'
+    return () => {
+      if (!writing || !assetId) return
+      const stopPath = `${(previewUrl || `/api/recorder/preview/${assetId}`).replace(/^\//, '')}/stop`
+      void fetch(`${mediaBaseUrl}${stopPath}`, { method: 'POST' }).catch(() => {})
+    }
+  }, [asset?.id, asset?.preview_url, asset?.status, mediaBaseUrl])
+
   const markInPoint = useCallback(() => {
     const el = activeMediaEl()
     setTrimStartText(formatTimecode(el?.currentTime ?? 0))
@@ -191,8 +242,71 @@ export function AssetInspectorSheet({
     setTrimEndText(formatTimecode(t))
   }, [activeMediaEl, asset?.duration_sec])
 
+  const restartWritingPreview = useCallback((startSec: number) => {
+    setPreviewStartSec(Math.max(0, startSec))
+    setPreviewReady(false)
+    setPreviewError('')
+    setPreviewCurrentTime(0)
+    setPreviewNonce(prev => prev + 1)
+  }, [])
+
+  const refreshWritingPreviewStatus = useCallback(async () => {
+    const current = assetRef.current
+    if (current?.status !== 'writing') return 0
+    try {
+      const res = await fetch(buildWritingPreviewStatusUrl(mediaBaseUrlRef.current, current.id))
+      if (!res.ok) return 0
+      const payload = (await res.json()) as { duration_sec?: number; status?: string }
+      const duration = Number(payload.duration_sec)
+      if (Number.isFinite(duration) && duration > 0) {
+        setRecordedDuration(prev => Math.max(prev, duration))
+        return duration
+      }
+    } catch {
+      return 0
+    }
+    return 0
+  }, [])
+
+  const jumpWritingPreviewToLatest = useCallback(async () => {
+    const probed = await refreshWritingPreviewStatus()
+    const duration = writingPreviewDisplayDuration(
+      Math.max(probed, recordedDuration),
+      previewDuration,
+      assetRef.current?.duration_sec || 0,
+    )
+    restartWritingPreview(writingPreviewLatestOffset(duration))
+  }, [previewDuration, recordedDuration, refreshWritingPreviewStatus, restartWritingPreview])
+
   useEffect(() => {
-    if (!asset || asset.status !== 'ready' || !asset.file_exists) return
+    if (asset?.status !== 'writing') return
+    void refreshWritingPreviewStatus()
+    const timer = window.setInterval(() => {
+      void refreshWritingPreviewStatus()
+      void onRefreshRef.current?.()
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [asset, refreshWritingPreviewStatus])
+
+  useEffect(() => {
+    if (!previewError || asset?.status !== 'writing') return
+    const timer = window.setTimeout(() => restartWritingPreview(previewStartSec), 1600)
+    return () => window.clearTimeout(timer)
+  }, [previewError, asset?.status, previewStartSec, restartWritingPreview])
+
+  useEffect(() => {
+    if (asset?.status !== 'writing') return
+    const nextIndex = asset.preview_segment_index ?? 0
+    if (nextIndex === lastSegmentRef.current) return
+    lastSegmentRef.current = nextIndex
+    restartWritingPreview(0)
+  }, [asset, restartWritingPreview])
+
+  useEffect(() => {
+    if (!asset) return
+    const canUsePlayer =
+      (asset.status === 'ready' && asset.file_exists) || asset.status === 'writing'
+    if (!canUsePlayer) return
     const handleKeyDown = (e: KeyboardEvent) => {
       if (renameOpen || moveOpen || deleteOpen) return
       const target = e.target as HTMLElement | null
@@ -209,22 +323,48 @@ export function AssetInspectorSheet({
         if (el.paused) void el.play().catch(() => {})
         else el.pause()
       } else if (e.key === '[') {
+        if (asset.status !== 'ready') return
         e.preventDefault()
         markInPoint()
       } else if (e.key === ']') {
+        if (asset.status !== 'ready') return
         e.preventDefault()
         markOutPoint()
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault()
+        if (asset.status === 'writing') {
+          restartWritingPreview(Math.max(0, previewStartSec + el.currentTime - 5))
+          return
+        }
         el.currentTime = Math.max(0, el.currentTime - 5)
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
+        if (asset.status === 'writing') {
+          const limit = Math.max(
+            previewDuration,
+            el.duration || 0,
+            previewStartSec + el.currentTime,
+          )
+          restartWritingPreview(Math.min(limit, previewStartSec + el.currentTime + 5))
+          return
+        }
         el.currentTime = Math.min(el.duration || asset.duration_sec || 0, el.currentTime + 5)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [asset, renameOpen, moveOpen, deleteOpen, activeMediaEl, markInPoint, markOutPoint])
+  }, [
+    asset,
+    renameOpen,
+    moveOpen,
+    deleteOpen,
+    activeMediaEl,
+    markInPoint,
+    markOutPoint,
+    previewDuration,
+    previewStartSec,
+    restartWritingPreview,
+  ])
 
   const handleRateChange = (nextRate: PlaybackRate) => {
     setRate(nextRate)
@@ -233,6 +373,10 @@ export function AssetInspectorSheet({
   }
 
   const handleSeek = (seconds: number) => {
+    if (asset?.status === 'writing') {
+      restartWritingPreview(seconds)
+      return
+    }
     const el = activeMediaEl()
     if (!el) return
     el.currentTime = Math.max(0, seconds)
@@ -434,10 +578,23 @@ export function AssetInspectorSheet({
   const isAudioOnly = asset ? ['mp3', 'm4a'].includes(asset.container.toLowerCase()) : false
   const isPortrait = Boolean(asset && !isAudioOnly && asset.height > asset.width)
   const mediaSrc = asset?.media_url ? `${mediaBaseUrl}${asset.media_url.replace(/^\//, '')}` : ''
+  const previewSrc =
+    asset?.status === 'writing'
+      ? buildWritingPreviewSrc(
+          mediaBaseUrl,
+          asset.preview_url || `/api/recorder/preview/${asset.id}`,
+          previewStartSec,
+          previewNonce,
+        )
+      : ''
   const posterSrc = asset?.thumb_url
     ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
     : undefined
   const isBusyAsset = asset ? asset.status === 'writing' || asset.status === 'processing' : false
+  const isWritingPreview = asset?.status === 'writing'
+  const displayDuration = isWritingPreview
+    ? writingPreviewDisplayDuration(recordedDuration, previewDuration, asset?.duration_sec || 0)
+    : asset?.duration_sec || 0
   const extSuffix = asset?.file_name.includes('.')
     ? `.${asset.file_name.split('.').pop()}`
     : asset
@@ -471,7 +628,7 @@ export function AssetInspectorSheet({
                   <span>
                     {asset.platform || (asset.source === 'imported' ? '本地导入' : '直播录制')}
                   </span>
-                  <span>时长 {formatDurationSec(asset.duration_sec)}</span>
+                  <span>时长 {formatDurationSec(displayDuration)}</span>
                   <span>大小 {formatBytes(asset.size_bytes)}</span>
                   {asset.width > 0 && asset.height > 0 && (
                     <span>
@@ -501,7 +658,116 @@ export function AssetInspectorSheet({
                         '@[620px]/inspector:w-[42%] @[620px]/inspector:max-w-[360px] @[620px]/inspector:shrink-0',
                     )}
                   >
-                    {asset.status !== 'ready' || !mediaSrc || !asset.file_exists ? (
+                    {isWritingPreview && previewSrc ? (
+                      <div
+                        className={cn(
+                          'relative flex flex-col bg-black',
+                          isPortrait
+                            ? 'min-h-56 @[620px]/inspector:min-h-0 @[620px]/inspector:flex-1'
+                            : 'w-full',
+                        )}
+                        data-testid="inspector-writing-preview"
+                      >
+                        {isAudioOnly ? (
+                          <div className="flex flex-col items-center justify-center gap-4 px-6 py-8">
+                            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/10 text-white/70">
+                              <AudioLines className="h-5 w-5" />
+                            </span>
+                            <audio
+                              key={previewSrc}
+                              ref={audioRef}
+                              controls
+                              src={previewSrc}
+                              data-testid="inspector-preview-audio"
+                              onLoadedMetadata={() => {
+                                if (audioRef.current) {
+                                  audioRef.current.playbackRate = rate
+                                  if (Number.isFinite(audioRef.current.duration)) {
+                                    setPreviewDuration(previewStartSec + audioRef.current.duration)
+                                  }
+                                }
+                                setPreviewReady(true)
+                                setPreviewError('')
+                              }}
+                              onTimeUpdate={() => {
+                                const el = audioRef.current
+                                if (!el) return
+                                setPreviewCurrentTime(el.currentTime)
+                                const total = previewStartSec + (el.duration || el.currentTime)
+                                if (Number.isFinite(total)) {
+                                  setPreviewDuration(prev => Math.max(prev, total))
+                                }
+                              }}
+                              onError={() => {
+                                setPreviewReady(false)
+                                setPreviewError('预览流暂不可用，正在等待更多录制数据…')
+                              }}
+                              className="w-full"
+                            >
+                              <track kind="captions" />
+                            </audio>
+                          </div>
+                        ) : (
+                          <video
+                            key={previewSrc}
+                            ref={videoRef}
+                            controls
+                            playsInline
+                            preload="auto"
+                            src={previewSrc}
+                            data-testid="inspector-preview-video"
+                            onLoadedMetadata={() => {
+                              if (videoRef.current) {
+                                videoRef.current.playbackRate = rate
+                                if (Number.isFinite(videoRef.current.duration)) {
+                                  setPreviewDuration(previewStartSec + videoRef.current.duration)
+                                }
+                              }
+                            }}
+                            onLoadedData={() => {
+                              setPreviewReady(true)
+                              setPreviewError('')
+                            }}
+                            onTimeUpdate={() => {
+                              const el = videoRef.current
+                              if (!el) return
+                              setPreviewCurrentTime(el.currentTime)
+                              const total =
+                                previewStartSec +
+                                (Number.isFinite(el.duration) ? el.duration : el.currentTime)
+                              if (Number.isFinite(total)) {
+                                setPreviewDuration(prev => Math.max(prev, total))
+                              }
+                            }}
+                            onError={() => {
+                              setPreviewReady(false)
+                              setPreviewError('预览流暂不可用，正在等待更多录制数据…')
+                            }}
+                            className={cn(
+                              'w-full bg-black object-contain',
+                              isPortrait
+                                ? 'max-h-[56vh] @[620px]/inspector:max-h-none @[620px]/inspector:min-h-0 @[620px]/inspector:flex-1'
+                                : 'max-h-[46vh]',
+                            )}
+                            style={
+                              asset.width > 0 && asset.height > 0
+                                ? { aspectRatio: `${asset.width} / ${asset.height}` }
+                                : undefined
+                            }
+                          >
+                            <track kind="captions" />
+                          </video>
+                        )}
+                        {(!previewReady || previewError) && (
+                          <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/80 px-6 text-center text-xs leading-relaxed text-white/80">
+                            <div className="space-y-2">
+                              <Loader2 className="mx-auto h-4 w-4 animate-spin" />
+                              <div>{previewError || '正在缓冲录制画面…'}</div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : asset.status !== 'ready' || !mediaSrc || !asset.file_exists ? (
                       <div
                         className={cn(
                           'flex items-center justify-center px-6 text-center text-xs leading-relaxed text-white/70',
@@ -510,11 +776,9 @@ export function AssetInspectorSheet({
                             : 'aspect-video max-h-[46vh] w-full',
                         )}
                       >
-                        {asset.status === 'writing'
-                          ? '正在录制写入中，停播或停止后可预览播放'
-                          : asset.status === 'processing'
-                            ? `正在转封装处理（${asset.post_progress}%）`
-                            : '当前文件不可播放'}
+                        {asset.status === 'processing'
+                          ? `正在转封装处理（${asset.post_progress}%）`
+                          : '当前文件不可播放'}
                       </div>
                     ) : isAudioOnly ? (
                       <div className="flex flex-col items-center justify-center gap-4 px-6 py-8">
@@ -560,6 +824,55 @@ export function AssetInspectorSheet({
                     )}
 
                     <div className="shrink-0 space-y-2 border-t border-white/10 px-3 py-2.5 text-xs text-zinc-300">
+                      {isWritingPreview && (
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2"
+                          data-testid="inspector-recording-status"
+                        >
+                          <div className="flex items-center gap-1.5 text-emerald-300">
+                            <StatusDot tone="recording" pulse />
+                            <span>{writingPreviewStatusLabel(asset)}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white"
+                              onClick={() => restartWritingPreview(previewStartSec)}
+                              data-testid="inspector-preview-refresh"
+                            >
+                              刷新预览
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 border border-white/15 bg-white/10 px-2.5 text-xs text-white hover:bg-white/20 hover:text-white"
+                              onClick={() => void jumpWritingPreviewToLatest()}
+                              data-testid="inspector-jump-latest"
+                            >
+                              跳到最新
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      {isWritingPreview && displayDuration > 0 && (
+                        <label className="flex items-center gap-2 text-zinc-400">
+                          <span className="shrink-0">进度</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={Math.max(displayDuration, 0.1)}
+                            step={0.1}
+                            value={Math.min(displayDuration, previewStartSec + previewCurrentTime)}
+                            onChange={e => handleSeek(Number.parseFloat(e.target.value))}
+                            className="h-1.5 w-full accent-white"
+                            data-testid="inspector-preview-seek"
+                          />
+                          <span className="shrink-0 font-mono tabular-nums">
+                            {formatDurationSec(displayDuration)}
+                          </span>
+                        </label>
+                      )}
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-0.5">
                           <span className="mr-1.5 text-zinc-500">倍速</span>

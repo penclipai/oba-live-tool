@@ -37,6 +37,36 @@ PENDING_SRT_NOTICE = "伴随字幕暂未发布，将在下次扫描或重启时�
 SRT_TIME_RE = re.compile(
     r"^\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
+SEGMENT_NAME_RE = re.compile(r"^(?P<stem>.+)_000\.(?P<ext>[^.]+)$", re.IGNORECASE)
+
+
+def list_preview_sources(file_path: str) -> list[Path]:
+    path = Path(file_path) if file_path else None
+    if path is None:
+        return []
+    parent = path.parent
+    match = SEGMENT_NAME_RE.match(path.name)
+    if match and parent.name.startswith(".oba_session_"):
+        prefix = f"{match.group('stem')}_"
+        suffix = f".{match.group('ext')}"
+        try:
+            files = [
+                item
+                for item in parent.iterdir()
+                if item.is_file()
+                and item.name.startswith(prefix)
+                and item.name.endswith(suffix)
+                and not item.name.endswith(".srt")
+            ]
+        except OSError:
+            files = []
+        return sorted(files, key=lambda item: item.name)
+    return [path] if path.is_file() else []
+
+
+def current_preview_source(file_path: str) -> Path | None:
+    sources = list_preview_sources(file_path)
+    return sources[-1] if sources else None
 
 
 class AssetBusyError(RuntimeError):
@@ -310,6 +340,9 @@ class MediaAsset:
         version = int(self.updated_at * 1000) if self.updated_at else 0
         data["thumb_url"] = f"/api/recorder/thumb/{self.id}?v={version}" if self.has_thumb else ""
         data["media_url"] = f"/api/recorder/media/{self.id}" if self.status == "ready" else ""
+        data["preview_url"] = f"/api/recorder/preview/{self.id}" if self.status == "writing" else ""
+        preview_segment_index = 0
+        preview_segment_count = 0
         if file_exists_override is not None:
             file_exists = bool(self.file_path) and file_exists_override
             folder_path = os.path.dirname(self.file_path) if self.file_path else ""
@@ -319,11 +352,26 @@ class MediaAsset:
             file_exists = bool(file_obj and file_obj.is_file())
             folder_path = str(file_obj.parent) if file_obj and self.file_path else ""
             file_name = file_obj.name if file_obj and self.file_path else ""
+        if self.status == "writing" and self.file_path:
+            sources = list_preview_sources(self.file_path)
+            preview_segment_count = len(sources)
+            preview_segment_index = max(0, preview_segment_count - 1)
+            current = sources[-1] if sources else None
+            if current is not None:
+                file_exists = True
+                file_name = current.name
+                folder_path = str(current.parent)
+                try:
+                    data["size_bytes"] = current.stat().st_size
+                except OSError:
+                    pass
         data["file_exists"] = file_exists
         data["directory_id"] = directory_id
         data["folder_path"] = folder_path
         data["relative_dir"] = relative_dir
         data["file_name"] = file_name
+        data["preview_segment_index"] = preview_segment_index
+        data["preview_segment_count"] = preview_segment_count
         return data
 
 

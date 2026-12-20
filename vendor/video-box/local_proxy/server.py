@@ -12,6 +12,7 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,7 @@ import requests
 from local_proxy.assets import AssetBusyError, AssetLeaseError, AssetNotFoundError, AssetStore
 from local_proxy.cookies import PlatformCookieStore
 from local_proxy.notifier import PushPlusNotifier
+from local_proxy.preview import PreviewManager
 from local_proxy.recorder import RecorderManager
 
 if sys.stdout is None:
@@ -538,6 +540,7 @@ def configure_data_dir(value: str) -> None:
     ASSET_STORE.rebind(PROJECT_ROOT)
     NOTIFIER.rebind(PROJECT_ROOT, CONFIG_DIR)
     RECORDER.rebind(PROJECT_ROOT)
+    PREVIEW.stop_all()
 
 
 def is_local_client(host: str) -> bool:
@@ -1744,6 +1747,7 @@ RECORDER = RecorderManager(
     referer_headers_fn=ffmpeg_referer_headers,
     notifier=NOTIFIER,
 )
+PREVIEW = PreviewManager(lambda: ASSET_STORE, find_ffmpeg, find_ffprobe)
 
 
 def terminate_process(process: subprocess.Popen[bytes]) -> None:
@@ -1877,6 +1881,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             "GET /api/recorder/assets",
             "GET /api/recorder/directories",
             "GET /api/recorder/thumb/",
+            "GET /api/recorder/preview/",
         )):
             return
         STATE.log("http", format % args, category="http")
@@ -1938,6 +1943,15 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         elif parsed.path.startswith("/api/recorder/media/"):
             asset_id = parsed.path[len("/api/recorder/media/") :].strip("/")
             self.handle_recorder_media(asset_id, send_body=True)
+        elif parsed.path.startswith("/api/recorder/preview/") and parsed.path.endswith("/status"):
+            asset_id = parsed.path[len("/api/recorder/preview/") : -len("/status")].strip("/")
+            self.handle_recorder_preview_status(asset_id)
+        elif parsed.path.startswith("/api/recorder/preview/") and parsed.path.endswith("/stop"):
+            asset_id = parsed.path[len("/api/recorder/preview/") : -len("/stop")].strip("/")
+            self.handle_recorder_preview_stop(asset_id)
+        elif parsed.path.startswith("/api/recorder/preview/"):
+            asset_id = parsed.path[len("/api/recorder/preview/") :].strip("/")
+            self.handle_recorder_preview(asset_id, parsed, send_body=True)
         elif parsed.path.startswith("/api/recorder/thumb/"):
             asset_id = parsed.path[len("/api/recorder/thumb/") :].strip("/")
             self.handle_recorder_thumb(asset_id)
@@ -1949,6 +1963,14 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/recorder/media/"):
             asset_id = parsed.path[len("/api/recorder/media/") :].strip("/")
             self.handle_recorder_media(asset_id, send_body=False)
+            return
+        if (
+            parsed.path.startswith("/api/recorder/preview/")
+            and not parsed.path.endswith("/status")
+            and not parsed.path.endswith("/stop")
+        ):
+            asset_id = parsed.path[len("/api/recorder/preview/") :].strip("/")
+            self.handle_recorder_preview(asset_id, parsed, send_body=False)
             return
         self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
         self.end_headers()
@@ -2019,6 +2041,9 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_recorder_asset_import()
         elif parsed.path == "/api/recorder/assets/thumbnail":
             self.handle_recorder_asset_thumbnail()
+        elif parsed.path.startswith("/api/recorder/preview/") and parsed.path.endswith("/stop"):
+            asset_id = parsed.path[len("/api/recorder/preview/") : -len("/stop")].strip("/")
+            self.handle_recorder_preview_stop(asset_id)
         elif parsed.path == "/api/recorder/assets/reprobe":
             self.handle_recorder_asset_reprobe()
         elif parsed.path == "/api/recorder/assets/prune-missing":
@@ -2164,6 +2189,7 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
                 return
 
         STATE.stop_stream()
+        PREVIEW.stop_all()
         RECORDER.stop_all(wait=True, timeout=4.0, shutdown=True)
         STATE.log("info", "已收到本机关闭请求。")
         self.send_json({"ok": True, "message": "转播助手正在关闭。"})
@@ -2852,6 +2878,107 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.NOT_FOUND)
             self.end_headers()
 
+    def require_local_preview(self) -> bool:
+        client_host = self.client_address[0] if self.client_address else ""
+        if not is_local_client(client_host):
+            self.send_json({"error": "预览接口仅允许本机访问。"}, HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
+    def handle_recorder_preview_stop(self, asset_id: str) -> None:
+        if not self.require_local_preview():
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        PREVIEW.stop_asset(asset_id)
+        self.send_json({"ok": True})
+
+    def handle_recorder_preview_status(self, asset_id: str) -> None:
+        if not self.require_local_preview():
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            self.send_json(PREVIEW.describe_asset(asset_id))
+        except AssetNotFoundError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+
+    def handle_recorder_preview(self, asset_id: str, parsed: Any, send_body: bool = True) -> None:
+        if not self.require_local_preview():
+            return
+        if not asset_id:
+            self.send_json({"error": "缺少素材 ID。"}, HTTPStatus.BAD_REQUEST)
+            return
+        query = parse_qs(parsed.query)
+        start_sec = 0.0
+        raw_start = (query.get("t") or ["0"])[0]
+        try:
+            start_sec = max(0.0, float(raw_start))
+        except (TypeError, ValueError):
+            start_sec = 0.0
+
+        if not send_body:
+            try:
+                info = PREVIEW.describe_asset(asset_id)
+            except AssetNotFoundError:
+                self.send_json({"error": "找不到媒体文件。"}, HTTPStatus.NOT_FOUND)
+                return
+            if info.get("status") != "writing":
+                self.send_json({"error": "当前素材不在录制写入中。"}, HTTPStatus.CONFLICT)
+                return
+            mime = "audio/mpeg" if info.get("container") == "mp3" else "video/mp4"
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+
+        headers_sent = False
+
+        def send_headers(mime: str) -> None:
+            nonlocal headers_sent
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            headers_sent = True
+
+        def write_chunk(chunk: bytes) -> None:
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        def client_connected() -> bool:
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return True
+                peeked = self.connection.recv(1, socket.MSG_PEEK)
+                return peeked != b""
+            except (BlockingIOError, InterruptedError):
+                return True
+            except OSError:
+                return False
+
+        try:
+            PREVIEW.stream_preview(
+                asset_id,
+                write_chunk,
+                start_sec=start_sec,
+                send_headers=send_headers,
+                should_continue=client_connected,
+            )
+        except AssetNotFoundError:
+            if not headers_sent:
+                self.send_json({"error": "找不到媒体文件。"}, HTTPStatus.NOT_FOUND)
+        except RuntimeError as exc:
+            if not headers_sent:
+                self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def handle_recorder_media(self, asset_id: str, send_body: bool = True) -> None:
         if not self.require_local_control():
             return
@@ -3328,6 +3455,7 @@ def run(host: str | None = None, port: int | None = None, open_browser: bool = T
     except KeyboardInterrupt:
         safe_print("\nStopping local proxy.")
     finally:
+        PREVIEW.stop_all()
         RECORDER.stop_all(wait=True, timeout=4.0, shutdown=True)
         server.server_close()
         release_instance_lock()

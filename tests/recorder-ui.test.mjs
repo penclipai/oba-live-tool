@@ -12,6 +12,8 @@ import {
   assetPosterFit,
   buildAssetBreadcrumbs,
   buildFolderPickerNodes,
+  buildWritingPreviewSrc,
+  buildWritingPreviewStatusUrl,
   clampAssetGridSize,
   deriveMonitorHealth,
   deriveRecorderSummary,
@@ -35,6 +37,9 @@ import {
   summarizeAssets,
   toggleAssetColumnSort,
   updateAssetSelection,
+  writingPreviewDisplayDuration,
+  writingPreviewLatestOffset,
+  writingPreviewStatusLabel,
 } from '../src/pages/Recorder/recorderModel.ts'
 import { matchMonitorRoom, roomSearchTerms } from '../src/pages/Recorder/roomSearch.ts'
 
@@ -777,6 +782,14 @@ test('UI components include retry state, per-room lock, defaultFormat fallback, 
   assert.ok(inspectorSrc.includes('await navigator.clipboard.writeText'))
   assert.ok(inspectorSrc.includes('retry-delete-commit-btn'))
   assert.ok(inspectorSrc.includes('commitPending'))
+  assert.ok(inspectorSrc.includes('inspector-writing-preview'))
+  assert.ok(inspectorSrc.includes('inspector-preview-video'))
+  assert.ok(inspectorSrc.includes('边录边看') || inspectorSrc.includes('writingPreviewStatusLabel'))
+  assert.equal(inspectorSrc.includes('正在录制写入中，停播或停止后可预览播放'), false)
+  assert.ok(inspectorSrc.includes('onRefreshRef.current'))
+  assert.equal(inspectorSrc.includes('onChangedRef.current(current)'), false)
+  assert.ok(inspectorSrc.includes('refreshWritingPreviewStatus'))
+  assert.ok(inspectorSrc.includes('jumpWritingPreviewToLatest'))
   assert.ok(roomSheetSrc.includes('savingDisabled'))
   assert.ok(relaySrc.includes('monitor-restore-banner'))
 })
@@ -916,6 +929,9 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   assert.ok(inspectorSrc.includes('border border-white/15 bg-white/10 px-2.5 text-xs text-white'))
   assert.ok(inspectorSrc.includes('预计截取时长'))
   assert.ok(inspectorSrc.includes('formatAssetDateFull'))
+  assert.ok(inspectorSrc.includes('inspector-jump-latest'))
+  assert.ok(inspectorSrc.includes('inspector-preview-seek'))
+  assert.ok(inspectorSrc.includes('正在缓冲录制画面'))
 
   const assetLibSrc = fs.readFileSync(path.join(recorderDir, 'AssetLibrary.tsx'), 'utf8')
   assert.ok(assetLibSrc.includes('focus-visible:opacity-100'))
@@ -943,6 +959,7 @@ test('Recorder UI polish enforces 12px typography floor, compact bottom-left toa
   assert.ok(indexSrc.includes('totalAssetCount'))
   assert.equal(indexSrc.includes('max-w-6xl'), false)
   assert.ok(indexSrc.includes('inspectedAssetId={inspectedAssetId}'))
+  assert.ok(indexSrc.includes('onRefresh={async () => {'))
 
   assert.ok(assetLibSrc.includes('asset-grid-size-slider'))
   assert.ok(assetLibSrc.includes('asset-date-range-select'))
@@ -1080,4 +1097,39 @@ test('Eagle-inspired asset library date formatting, resolution labels, grid sizi
   assert.equal(toggleAssetColumnSort('title_asc', 'title'), 'title_desc')
   assert.equal(toggleAssetColumnSort('created_desc', 'container'), 'container_asc')
   assert.equal(toggleAssetColumnSort('container_asc', 'container'), 'container_desc')
+})
+
+test('writing preview helpers build cache-busted stream URLs and status labels', () => {
+  assert.equal(
+    buildWritingPreviewSrc('http://127.0.0.1:5000/', '/api/recorder/preview/abc', 0, 2),
+    'http://127.0.0.1:5000/api/recorder/preview/abc?r=2',
+  )
+  assert.equal(
+    buildWritingPreviewSrc('http://127.0.0.1:5000/', '/api/recorder/preview/abc', 12.5, 3),
+    'http://127.0.0.1:5000/api/recorder/preview/abc?t=12.50&r=3',
+  )
+  assert.equal(
+    writingPreviewStatusLabel({
+      status: 'writing',
+      preview_segment_count: 1,
+      preview_segment_index: 0,
+    }),
+    '录制中 · 边录边看',
+  )
+  assert.equal(
+    writingPreviewStatusLabel({
+      status: 'writing',
+      preview_segment_count: 3,
+      preview_segment_index: 1,
+    }),
+    '录制中 · 分段 2/3',
+  )
+  assert.equal(
+    buildWritingPreviewStatusUrl('http://127.0.0.1:5000/', 'abc'),
+    'http://127.0.0.1:5000/api/recorder/preview/abc/status',
+  )
+  assert.equal(writingPreviewLatestOffset(12.4), 10.9)
+  assert.equal(writingPreviewLatestOffset(0.8), 0)
+  assert.equal(writingPreviewDisplayDuration(18.2, 4.1, 0), 18.2)
+  assert.equal(writingPreviewDisplayDuration(0, 4.1, 0), 4.1)
 })

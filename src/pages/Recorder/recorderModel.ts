@@ -611,3 +611,50 @@ export function formatAssetSubtitleShort(
   if (!anchor || anchor === asset.title?.trim()) return assetPlatformLabel(asset)
   return anchor
 }
+
+export function buildWritingPreviewSrc(
+  mediaBaseUrl: string,
+  previewUrl: string,
+  startSec = 0,
+  nonce = 0,
+): string {
+  if (!previewUrl) return ''
+  const base = `${mediaBaseUrl}${previewUrl.replace(/^\//, '')}`
+  const params = new URLSearchParams()
+  if (startSec > 0.05) params.set('t', startSec.toFixed(2))
+  params.set('r', String(nonce))
+  return `${base}?${params.toString()}`
+}
+
+export function writingPreviewStatusLabel(
+  asset: Pick<MediaAsset, 'status' | 'preview_segment_count' | 'preview_segment_index'>,
+): string {
+  if (asset.status !== 'writing') return ''
+  if ((asset.preview_segment_count ?? 0) > 1) {
+    return `录制中 · 分段 ${(asset.preview_segment_index ?? 0) + 1}/${asset.preview_segment_count}`
+  }
+  return '录制中 · 边录边看'
+}
+
+export function buildWritingPreviewStatusUrl(mediaBaseUrl: string, assetId: string): string {
+  return `${mediaBaseUrl}api/recorder/preview/${assetId}/status`
+}
+
+export function writingPreviewLatestOffset(durationSec: number, leadSec = 1.5): number {
+  const duration = Number.isFinite(durationSec) ? Math.max(0, durationSec) : 0
+  const lead = Number.isFinite(leadSec) ? Math.max(0, leadSec) : 1.5
+  return Math.max(0, duration - lead)
+}
+
+export function writingPreviewDisplayDuration(
+  recordedDurationSec: number,
+  playbackDurationSec: number,
+  assetDurationSec: number,
+): number {
+  return Math.max(
+    0,
+    Number.isFinite(recordedDurationSec) ? recordedDurationSec : 0,
+    Number.isFinite(playbackDurationSec) ? playbackDurationSec : 0,
+    Number.isFinite(assetDurationSec) ? assetDurationSec : 0,
+  )
+}

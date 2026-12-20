@@ -1593,8 +1593,10 @@ class RecorderManager:
                     seg_fmt_map[chosen_fmt],
                     "-reset_timestamps",
                     "1",
-                    out_arg,
                 ])
+                if chosen_fmt == "m4a":
+                    command.extend(["-segment_format_options", "movflags=+frag_keyframe+empty_moov"])
+                command.append(out_arg)
             else:
                 command.extend([
                     "-map",
@@ -1611,8 +1613,13 @@ class RecorderManager:
                     seg_fmt_map[chosen_fmt],
                     "-reset_timestamps",
                     "1",
-                    out_arg,
                 ])
+                if chosen_fmt == "mp4":
+                    command.extend([
+                        "-segment_format_options",
+                        "movflags=+frag_keyframe+empty_moov+default_base_moof",
+                    ])
+                command.append(out_arg)
         else:
             glob_pattern = None
             single_file = primary_path
@@ -1620,7 +1627,7 @@ class RecorderManager:
             if chosen_fmt == "mp3":
                 command.extend(["-map", "0:a", "-c:a", "libmp3lame", "-ab", "320k", out_arg])
             elif chosen_fmt == "m4a":
-                command.extend(["-map", "0:a", "-c:a", "aac", "-ab", "320k", "-movflags", "+faststart", out_arg])
+                command.extend(["-map", "0:a", "-c:a", "aac", "-ab", "320k", "-movflags", "+frag_keyframe+empty_moov", out_arg])
             elif chosen_fmt == "mp4":
                 command.extend(["-map", "0:v?", "-map", "0:a?", "-c", "copy", "-movflags", "+frag_keyframe+empty_moov+faststart", "-f", "mp4", out_arg])
             elif chosen_fmt == "ts":

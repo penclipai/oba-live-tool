@@ -605,6 +605,58 @@ test('changing the save directory refreshes the library when the number of files
   assert.equal(status.data.asset_count, 1)
 })
 
+test('assets_revision changes refresh the library so writing covers appear', async () => {
+  let revision = 0
+  let listCalls = 0
+  const { useRecorderStore } = loadRecorderStore(async channel => {
+    if (channel === 'recorderStatus') {
+      return {
+        serviceRunning: true,
+        data: {
+          asset_count: 1,
+          active_post_processes: 0,
+          active_recordings: 1,
+          assets_revision: revision,
+        },
+      }
+    }
+    if (channel === 'recorderListDirectories') {
+      return { ok: true, directories: [{ id: 'default', path: 'D:/rec', asset_count: 1 }] }
+    }
+    if (channel === 'recorderListAssets') {
+      listCalls += 1
+      return {
+        ok: true,
+        assets: [
+          {
+            id: 'writing-1',
+            status: 'writing',
+            has_thumb: revision > 0,
+            thumb_url: revision > 0 ? `/api/recorder/thumb/writing-1?v=${revision}` : '',
+          },
+        ],
+      }
+    }
+    throw new Error(channel)
+  })
+
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(listCalls, 1)
+  assert.equal(useRecorderStore.getState().assets[0].has_thumb, false)
+
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(listCalls, 1, 'unchanged assets_revision must not refetch assets')
+
+  revision = 1
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(listCalls, 2)
+  assert.equal(useRecorderStore.getState().assets[0].has_thumb, true)
+  assert.match(useRecorderStore.getState().assets[0].thumb_url, /\?v=1$/)
+})
+
 test('refreshAssets discards stale out-of-order search responses', async () => {
   const firstSearch = deferred()
   const secondSearch = deferred()

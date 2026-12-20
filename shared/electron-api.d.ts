@@ -744,6 +744,7 @@ export interface RecorderSnapshot {
   active_recordings: number
   active_post_processes: number
   asset_count: number
+  assets_revision?: number
   directory_count?: number
   missing_asset_count?: number
   disk: RecorderDiskInfo

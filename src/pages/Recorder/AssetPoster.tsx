@@ -1,5 +1,5 @@
 import { AudioLines, Film } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { type AssetPosterFit, assetPosterFit } from './recorderModel'
 
@@ -21,6 +21,10 @@ export function AssetPoster({ src, alt, width, height, audio = false }: AssetPos
   // A rotated phone video can report its unrotated size in the probed metadata.
   const [measured, setMeasured] = useState<{ src: string; fit: AssetPosterFit } | null>(null)
   const [failedSrc, setFailedSrc] = useState('')
+
+  useEffect(() => {
+    setFailedSrc(current => (current && current !== src ? '' : current))
+  }, [src])
 
   if (!src || failedSrc === src) {
     const Icon = audio ? AudioLines : Film

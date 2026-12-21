@@ -854,12 +854,48 @@ try {
     assert.equal((await backendProcesses()).length, 1)
     await decode()
   })
-  await step('normal window close frees relay, transcode and port', async () => {
-    const decoder = await startContinuousDecoder()
+  let trayDecoder
+  await step('default window close minimizes to tray while keeping relay active', async () => {
+    trayDecoder = await startContinuousDecoder()
     await page.screenshot({ path: path.join(reportDir, 'transcode.png'), fullPage: true })
+    assert.equal(
+      await page.evaluate(() => window.ipcRenderer.invoke('app:getCloseBehavior')),
+      'minimize-to-tray',
+    )
+    await application.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()[0]?.close()
+    })
+    await eventually(
+      async () =>
+        !(await application.evaluate(
+          ({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.isVisible() ?? false,
+        )),
+      'window did not hide to tray on default close',
+    )
+    assert.equal((await backendProcesses()).length, 1)
+    assert.equal(trayDecoder.exitCode, null)
+    assert.equal((await status()).stream_enabled, true)
+  })
+  await step('window close in quit mode frees relay, transcode and port', async () => {
+    assert.equal(
+      await page.evaluate(() => window.ipcRenderer.invoke('app:setCloseBehavior', 'quit')),
+      'quit',
+    )
+    await application.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0]
+      win?.show()
+      win?.focus()
+    })
+    await eventually(
+      async () =>
+        await application.evaluate(
+          ({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.isVisible() ?? false,
+        ),
+      'window did not restore from tray',
+    )
     await closeApplication('window')
     await assertStopped()
-    await eventually(() => decoder.exitCode !== null, 'decoder survived stopped relay', 15000)
+    await eventually(() => trayDecoder.exitCode !== null, 'decoder survived stopped relay', 15000)
   })
   await step('explicit app.quit also cleans a running backend', async () => {
     await launch()

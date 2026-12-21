@@ -1,13 +1,61 @@
 import { BugIcon, ExternalLinkIcon, FileTextIcon, Trash2Icon } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import type { CloseWindowBehavior } from 'shared/electron-api'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { SimpleIconsGithub } from '@/components/icons/simpleIcons'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { useToast } from '@/hooks/useToast'
 import { performFullCleanup } from '@/utils/storage'
 
 export function OtherSetting() {
   const { toast } = useToast()
+  const [closeBehavior, setCloseBehavior] = useState<CloseWindowBehavior>('minimize-to-tray')
+  const [savingCloseBehavior, setSavingCloseBehavior] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    window.ipcRenderer
+      .invoke(IPC_CHANNELS.app.getCloseBehavior)
+      .then(value => {
+        if (active && (value === 'minimize-to-tray' || value === 'quit')) {
+          setCloseBehavior(value)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const handleCloseBehaviorChange = async (next: string) => {
+    if (next !== 'minimize-to-tray' && next !== 'quit') return
+    const previous = closeBehavior
+    setCloseBehavior(next)
+    setSavingCloseBehavior(true)
+    try {
+      const saved = await window.ipcRenderer.invoke(IPC_CHANNELS.app.setCloseBehavior, next)
+      setCloseBehavior(saved)
+      toast.success(
+        saved === 'minimize-to-tray'
+          ? '关闭主窗口时将最小化到系统托盘'
+          : '关闭主窗口时将直接退出程序',
+      )
+    } catch (error) {
+      setCloseBehavior(previous)
+      console.error('Failed to save close behavior:', error)
+      toast.error('保存关闭窗口设置失败')
+    } finally {
+      setSavingCloseBehavior(false)
+    }
+  }
 
   const handleOpenLogFolder = async () => {
     await window.ipcRenderer.invoke(IPC_CHANNELS.app.openLogFolder)
@@ -49,6 +97,28 @@ export function OtherSetting() {
       </CardHeader>
       <CardContent>
         <div className="space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h4 className="text-sm font-medium leading-none">关闭主窗口时</h4>
+              <p className="text-sm text-muted-foreground">
+                最小化到系统托盘可避免误关窗口中断录制、监控或局域网传输
+              </p>
+            </div>
+            <Select
+              value={closeBehavior}
+              disabled={savingCloseBehavior}
+              onValueChange={handleCloseBehaviorChange}
+            >
+              <SelectTrigger className="w-48 shrink-0" aria-label="关闭主窗口时">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="minimize-to-tray">最小化到系统托盘</SelectItem>
+                <SelectItem value="quit">直接退出程序</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
           <div className="flex items-center justify-between">
             <div className="space-y-1">
               <h4 className="text-sm font-medium leading-none">运行日志</h4>

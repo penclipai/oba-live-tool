@@ -5,15 +5,14 @@ import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { emitter } from './event/eventBus'
+import { trayManager } from './managers/TrayManager'
 import { updateManager } from './managers/UpdateManager'
 import { lanLibraryService } from './services/lanLibraryRuntime'
 import { providerService } from './services/ProviderService'
 import { videoRecorderService } from './services/VideoRecorderService'
-import { videoRelayService } from './services/VideoRelayService'
 import windowManager from './windowManager'
 import './ipc'
 import { createLogger } from './logger'
-import { accountManager } from './managers/AccountManager'
 
 // const _require = createRequire(import.meta.url)
 
@@ -87,8 +86,6 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 let win: BrowserWindow | null = null
-let quitCleanupPromise: Promise<void> | null = null
-let quitAfterCleanup = false
 const preload = path.join(__dirname, '../preload/index.mjs')
 const indexHtml = path.join(RENDERER_DIST, 'index.html')
 
@@ -111,6 +108,25 @@ async function createWindow() {
   })
 
   windowManager.setMainWindow(win)
+
+  win.on('close', event => {
+    if (win) trayManager.handleWindowClose(win, event)
+  })
+  win.on('show', () => {
+    trayManager.refreshMenu()
+  })
+  win.on('hide', () => {
+    trayManager.refreshMenu()
+  })
+  win.on('minimize', () => {
+    trayManager.refreshMenu()
+  })
+  win.on('restore', () => {
+    trayManager.refreshMenu()
+  })
+  win.on('closed', () => {
+    win = null
+  })
 
   if (VITE_DEV_SERVER_URL) {
     // #298
@@ -144,47 +160,41 @@ app
   .then(() => providerService.initialize())
   .then(createWindow)
   .then(() => {
+    trayManager.init(
+      () => win,
+      async () => {
+        if (!win || win.isDestroyed()) await createWindow()
+      },
+    )
     void videoRecorderService.autoStartIfConfigured()
     void lanLibraryService.start()
   })
 
-app.on('window-all-closed', async () => {
+app.on('window-all-closed', () => {
   win = null
-  accountManager.cleanup()
-  if (process.platform !== 'darwin') app.quit()
-})
-
-app.on('before-quit', event => {
-  if (quitAfterCleanup) return
-  event.preventDefault()
-  quitCleanupPromise ??= Promise.all([
-    lanLibraryService.stop().catch(error => {
-      createLogger('lan').error('局域网素材库发现服务退出清理失败', error)
-    }),
-    videoRelayService.cleanup().catch(error => {
-      createLogger('relay').error('转播服务退出清理失败', error)
-    }),
-  ]).then(() => undefined)
-  void quitCleanupPromise.finally(() => {
-    quitAfterCleanup = true
+  if (process.platform === 'darwin') return
+  if (
+    trayManager.isQuitting() ||
+    !trayManager.hasTray() ||
+    trayManager.getPreferences().closeBehavior === 'quit'
+  ) {
     app.quit()
-  })
-})
-
-app.on('second-instance', () => {
-  if (win) {
-    // Focus on the main window if the user tried to open another
-    if (win.isMinimized()) win.restore()
-    win.focus()
   }
 })
 
+app.on('before-quit', event => {
+  trayManager.handleBeforeQuit(event)
+})
+
+app.on('second-instance', () => {
+  trayManager.showMainWindow()
+})
+
 app.on('activate', () => {
-  const allWindows = BrowserWindow.getAllWindows()
-  if (allWindows.length) {
-    allWindows[0].focus()
+  if (win && !win.isDestroyed()) {
+    trayManager.showMainWindow()
   } else {
-    createWindow()
+    void createWindow()
   }
 })
 

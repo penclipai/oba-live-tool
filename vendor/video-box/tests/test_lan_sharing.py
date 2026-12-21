@@ -1066,6 +1066,44 @@ class LanSendFileRangeTests(unittest.TestCase):
         self.assertEqual([], connection.sendall_sizes)
         self.assertEqual(self.payload[start : start + length], bytes(connection.payload))
 
+    def test_push_append_chunk_skips_orphan_directory_sweep_when_nothing_expired(self) -> None:
+        list_calls = 0
+
+        def counting_dirs() -> list[Path]:
+            nonlocal list_calls
+            list_calls += 1
+            return [self.root]
+
+        store = LanPushStore(self.root)
+        store.rebind(self.root, list_library_dirs=counting_dirs)
+        self.assertEqual(1, list_calls)
+
+        session = store.init_session(
+            client_id="client-fast",
+            filename="fast.mp4",
+            total_bytes=12,
+            target_dir=self.root,
+            directory_id="default",
+        )
+        after_init = list_calls
+        store.append_chunk(
+            str(session["session_id"]),
+            client_id="client-fast",
+            offset=0,
+            data=b"abcdef",
+        )
+        store.append_chunk(
+            str(session["session_id"]),
+            client_id="client-fast",
+            offset=6,
+            data=b"ghijkl",
+        )
+        self.assertEqual(after_init, list_calls)
+
+        committed = store.commit_session(str(session["session_id"]), client_id="client-fast")
+        self.assertEqual(b"abcdefghijkl", Path(committed["file_path"]).read_bytes())
+        self.assertGreater(list_calls, after_init)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ MAX_PUSH_CHUNK_BYTES = 16 * 1024 * 1024
 MAX_PUSH_TOTAL_BYTES = 64 * 1024 * 1024 * 1024
 PUSH_PART_GLOB = ".oba-push-*.oba.part"
 PUSH_RECV_BUFFER_BYTES = 2 * 1024 * 1024
+PUSH_MANIFEST_FLUSH_SEC = 30.0
 _UNSAFE_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -71,6 +72,7 @@ class LanPushStore:
         self._data_dir = Path(data_dir) if data_dir else None
         self._library_dirs: list[Path] = []
         self._list_library_dirs: Callable[[], list[Path]] | None = None
+        self._last_manifest_flush_at: float = 0.0
 
     def rebind(
         self,
@@ -87,9 +89,10 @@ class LanPushStore:
                 self._list_library_dirs = list_library_dirs
             self._sessions = {}
             self._session_locks = {}
+            self._last_manifest_flush_at = 0.0
         self.sweep_orphaned_parts()
 
-    def cleanup_expired(self, now: float | None = None) -> int:
+    def cleanup_expired(self, now: float | None = None, *, sweep_orphans: bool = True) -> int:
         stamp = time.time() if now is None else now
         removed = 0
         with self._lock:
@@ -114,7 +117,8 @@ class LanPushStore:
                     self._persist_locked()
             finally:
                 session_lock.release()
-        self.sweep_orphaned_parts()
+        if sweep_orphans or removed > 0:
+            self.sweep_orphaned_parts()
         return removed
 
     def cleanup_all(self) -> None:
@@ -237,7 +241,7 @@ class LanPushStore:
         content_length: int,
         reader: Any,
     ) -> dict[str, Any]:
-        self.cleanup_expired()
+        self.cleanup_expired(sweep_orphans=False)
         length = int(content_length)
         if length < 0 or length > MAX_PUSH_CHUNK_BYTES:
             raise LanPushError("单个分片过大。")
@@ -274,7 +278,8 @@ class LanPushStore:
                     raise LanPushNotFound("推送会话不存在或已过期。")
                 uploaded = part_path.stat().st_size if part_path.is_file() else current + length
                 session["updated_at"] = time.time()
-                self._persist_locked()
+                if time.monotonic() - self._last_manifest_flush_at >= PUSH_MANIFEST_FLUSH_SEC:
+                    self._persist_locked()
                 return {"ok": True, "uploaded_bytes": uploaded}
 
     def commit_session(self, session_id: str, *, client_id: str) -> dict[str, Any]:
@@ -377,6 +382,7 @@ class LanPushStore:
         tmp_path = path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp_path, path)
+        self._last_manifest_flush_at = time.monotonic()
 
     def _load_manifest_locked(self) -> list[dict[str, Any]]:
         path = self._manifest_path()

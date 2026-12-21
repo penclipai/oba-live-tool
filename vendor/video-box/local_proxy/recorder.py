@@ -19,7 +19,13 @@ from time import monotonic as _monotonic_clock
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from local_proxy.assets import AssetStore, MediaAsset, _hidden_subprocess_kwargs, _sanitize_filename
+from local_proxy.assets import (
+    AssetStore,
+    MediaAsset,
+    _hidden_subprocess_kwargs,
+    _is_within_dir,
+    _sanitize_filename,
+)
 from local_proxy.cookies import PlatformCookieStore
 from local_proxy.notifier import PushPlusNotifier
 
@@ -54,6 +60,39 @@ QUALITY_LABELS = {
     "SD": "标清",
     "LD": "流畅",
 }
+
+_RECOVERABLE_STARTUP_ERROR_MARKERS = (
+    "failed to resolve hostname",
+    "name does not resolve",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "no address associated",
+    "connection refused",
+    "connection timed out",
+    "connection reset",
+    "network is unreachable",
+    "host is unreachable",
+    "server returned 4",
+    "server returned 5",
+    "http error",
+    "tls",
+    "ssl",
+    "handshake",
+    "input/output error",
+    "i/o error",
+    "operation timed out",
+    "invalid data found",
+    "error opening input",
+)
+
+
+def _is_recoverable_startup_failure(returncode: int, stderr_text: str) -> bool:
+    if returncode == 0:
+        return False
+    lowered = (stderr_text or "").lower()
+    if not lowered or "immediate exit requested" in lowered:
+        return False
+    return any(marker in lowered for marker in _RECOVERABLE_STARTUP_ERROR_MARKERS)
 
 
 def _format_srt_ms(seconds: float) -> str:
@@ -205,6 +244,7 @@ class _ActiveCapture:
     reserved_paths: list[Path] = field(default_factory=list)
     publish_dir: Path | None = None
     session_dir: Path | None = None
+    fallback_commands: list[tuple[str, list[str]]] = field(default_factory=list)
 
 
 class RecorderManager:
@@ -1499,6 +1539,65 @@ class RecorderManager:
             target_dir = target_dir / f"{date_str}_{live_title}"
         return target_dir, anchor, live_title
 
+    def _apply_stream_scheme(self, url: str, platform: str) -> str:
+        if not url or platform == "自定义直播源":
+            return url
+        if self.settings.enable_https_recording and url.startswith("http://"):
+            url = "https://" + url[7:]
+        if platform in {"Shopee直播", "咪咕直播"} and url.startswith("https://"):
+            url = "http://" + url[8:]
+        return url
+
+    def _build_fallback_stream_candidates(
+        self,
+        *,
+        primary_url: str,
+        raw_primary_url: str,
+        flv_url: str,
+        m3u8_url: str,
+        platform: str,
+    ) -> list[tuple[str, str]]:
+        seen = {primary_url}
+        candidates: list[tuple[str, str]] = []
+
+        def _add(label: str, candidate: str) -> None:
+            if candidate and candidate not in seen and len(candidates) < 2:
+                seen.add(candidate)
+                candidates.append((label, candidate))
+
+        if platform != "自定义直播源":
+            if m3u8_url and platform not in ONLY_FLV_PLATFORMS:
+                _add("HLS 备用流", self._apply_stream_scheme(m3u8_url, platform))
+            if flv_url:
+                _add("FLV 备用流", self._apply_stream_scheme(flv_url, platform))
+            if (
+                raw_primary_url
+                and raw_primary_url.startswith("http://")
+                and primary_url.startswith("https://")
+            ):
+                _add("HTTP 回退流", raw_primary_url)
+            if (
+                m3u8_url
+                and platform not in ONLY_FLV_PLATFORMS
+                and m3u8_url.startswith("http://")
+            ):
+                _add("HTTP HLS 备用流", m3u8_url)
+        return candidates
+
+    def _clear_empty_capture_stubs(self, ctx: _ActiveCapture) -> None:
+        if ctx.session_dir is None:
+            return
+        for candidate in self._collect_produced_files(ctx):
+            try:
+                if (
+                    _is_within_dir(candidate, ctx.session_dir)
+                    and candidate.is_file()
+                    and candidate.stat().st_size == 0
+                ):
+                    candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _build_capture_plan(
         self,
         task: RecorderRoomTask,
@@ -1537,11 +1636,8 @@ class RecorderManager:
         elif flv_url and chosen_fmt != "mp3":
             stream_url = flv_url
 
-        if platform != "自定义直播源":
-            if self.settings.enable_https_recording and stream_url.startswith("http://"):
-                stream_url = "https://" + stream_url[7:]
-            if platform in {"Shopee直播", "咪咕直播"} and stream_url.startswith("https://"):
-                stream_url = "http://" + stream_url[8:]
+        raw_stream_url = stream_url
+        stream_url = self._apply_stream_scheme(raw_stream_url, platform)
 
         is_overseas = platform in OVERSEAS_PLATFORMS
         rw_timeout = "50000000" if is_overseas else "15000000"
@@ -1578,6 +1674,9 @@ class RecorderManager:
             "1",
             "-i",
             stream_url,
+        ])
+        stream_url_index = len(command) - 1
+        command.extend([
             "-sn",
             "-dn",
         ])
@@ -1660,6 +1759,18 @@ class RecorderManager:
             else:
                 command.extend(["-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "matroska", out_arg])
 
+        fallback_commands: list[tuple[str, list[str]]] = []
+        for fb_label, fb_url in self._build_fallback_stream_candidates(
+            primary_url=stream_url,
+            raw_primary_url=raw_stream_url,
+            flv_url=flv_url,
+            m3u8_url=m3u8_url,
+            platform=platform,
+        ):
+            fb_cmd = list(command)
+            fb_cmd[stream_url_index] = fb_url
+            fallback_commands.append((fb_label, fb_cmd))
+
         ctx = _ActiveCapture(
             room_id=task.id,
             generation=task.generation,
@@ -1673,6 +1784,7 @@ class RecorderManager:
             reserved_paths=[],
             publish_dir=target_dir,
             session_dir=session_dir,
+            fallback_commands=fallback_commands,
         )
         return command, ctx, primary_path, srt_path, chosen_fmt
 
@@ -1946,20 +2058,6 @@ class RecorderManager:
         last_sample = _monotonic_clock()
         last_growth_mono = last_sample
         disk_check_at = 0.0
-        stderr_chunks: list[bytes] = []
-
-        def read_stderr() -> None:
-            if proc.stderr is None:
-                return
-            try:
-                data = proc.stderr.read()
-                if data:
-                    stderr_chunks.append(data)
-            except OSError:
-                pass
-
-        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-        stderr_thread.start()
 
         produced: list[Path] = []
         published: list[MediaAsset] = []
@@ -1968,61 +2066,148 @@ class RecorderManager:
         stderr_text = ""
 
         try:
-            while proc.poll() is None:
-                if ctx.stop_event.wait(0.8):
-                    self._graceful_terminate_process(proc, timeout=3.5)
-                    break
-                now_mono = _monotonic_clock()
-                size_now = self._measure_capture_bytes(ctx)
-                dt = max(0.2, now_mono - last_sample)
-                if size_now > last_bytes:
-                    last_growth_mono = now_mono
-                    write_health = "writing"
-                elif now_mono - last_growth_mono >= 20.0:
-                    write_health = "stalled"
-                elif size_now == 0:
-                    write_health = "connecting"
-                else:
-                    write_health = "writing"
-                bps = max(0, int((size_now - last_bytes) / dt))
-                last_bytes = size_now
-                last_sample = now_mono
-                with self._lock:
-                    task = self.tasks.get(task_id)
-                    if task and task.generation == ctx.generation:
-                        task.bytes_written = size_now
-                        task.duration_sec = round(now_mono - ctx.started_mono, 1)
-                        task.bitrate_bps = bps
-                        task.write_health = write_health
+            while True:
+                stderr_chunks: list[bytes] = []
+                current_proc = proc
 
-                if now_mono - disk_check_at >= 2.0:
-                    disk_check_at = now_mono
-                    disk_now = self.disk_status(ctx.publish_dir or ctx.output_dir)
-                    if disk_now["disk_low"] or disk_now["disk_state"] == "unavailable":
-                        ctx.skip_remux = True
-                        ctx.stop_event.set()
-                        msg = (
-                            disk_now["disk_error"] or "录制过程中目标磁盘不可访问，已安全停止写入。"
-                            if disk_now["disk_state"] == "unavailable"
-                            else "录制过程中磁盘可用空间低于阈值，已安全停止写入。"
-                        )
-                        self.log("error", msg, task_id)
-                        self.emit_event("disk_low", "磁盘空间或路径异常", msg, room_id=task_id, asset_id=ctx.asset_id)
-                        self._graceful_terminate_process(proc, timeout=3.5)
-                        break
+                def read_stderr(target_proc: subprocess.Popen[bytes] = current_proc) -> None:
+                    if target_proc.stderr is None:
+                        return
+                    try:
+                        data = target_proc.stderr.read()
+                        if data:
+                            stderr_chunks.append(data)
+                    except OSError:
+                        pass
+
+                stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+                stderr_thread.start()
+                try:
+                    while current_proc.poll() is None:
+                        if ctx.stop_event.wait(0.8):
+                            self._graceful_terminate_process(current_proc, timeout=3.5)
+                            break
+                        now_mono = _monotonic_clock()
+                        size_now = self._measure_capture_bytes(ctx)
+                        dt = max(0.2, now_mono - last_sample)
+                        if size_now > last_bytes:
+                            last_growth_mono = now_mono
+                            write_health = "writing"
+                        elif now_mono - last_growth_mono >= 20.0:
+                            write_health = "stalled"
+                        elif size_now == 0:
+                            write_health = "connecting"
+                        else:
+                            write_health = "writing"
+                        bps = max(0, int((size_now - last_bytes) / dt))
+                        last_bytes = size_now
+                        last_sample = now_mono
+                        with self._lock:
+                            task = self.tasks.get(task_id)
+                            if task and task.generation == ctx.generation:
+                                task.bytes_written = size_now
+                                task.duration_sec = round(now_mono - ctx.started_mono, 1)
+                                task.bitrate_bps = bps
+                                task.write_health = write_health
+
+                        if now_mono - disk_check_at >= 2.0:
+                            disk_check_at = now_mono
+                            disk_now = self.disk_status(ctx.publish_dir or ctx.output_dir)
+                            if disk_now["disk_low"] or disk_now["disk_state"] == "unavailable":
+                                ctx.skip_remux = True
+                                ctx.stop_event.set()
+                                msg = (
+                                    disk_now["disk_error"] or "录制过程中目标磁盘不可访问，已安全停止写入。"
+                                    if disk_now["disk_state"] == "unavailable"
+                                    else "录制过程中磁盘可用空间低于阈值，已安全停止写入。"
+                                )
+                                self.log("error", msg, task_id)
+                                self.emit_event(
+                                    "disk_low",
+                                    "磁盘空间或路径异常",
+                                    msg,
+                                    room_id=task_id,
+                                    asset_id=ctx.asset_id,
+                                )
+                                self._graceful_terminate_process(current_proc, timeout=3.5)
+                                break
+                finally:
+                    stderr_thread.join(timeout=1.0)
+                    for pipe in (current_proc.stdin, current_proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except (OSError, ValueError):
+                                pass
+                    returncode = current_proc.returncode if current_proc.returncode is not None else 0
+                    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="ignore").strip()
+
+                if (
+                    ctx.fallback_commands
+                    and not ctx.stop_requested
+                    and not ctx.stop_event.is_set()
+                    and not ctx.skip_remux
+                    and not self._shutting_down
+                    and self._measure_capture_bytes(ctx) == 0
+                    and _is_recoverable_startup_failure(returncode, stderr_text)
+                ):
+                    disk_retry = self.disk_status(ctx.publish_dir or ctx.output_dir)
+                    if not disk_retry["disk_low"] and disk_retry["disk_state"] != "unavailable":
+                        fb_label, fb_cmd = ctx.fallback_commands.pop(0)
+                        self._clear_empty_capture_stubs(ctx)
+                        next_proc: subprocess.Popen[bytes] | None = None
+                        spawn_err: Exception | None = None
+                        with self._lock:
+                            task = self.tasks.get(task_id)
+                            can_retry = (
+                                not self._shutting_down
+                                and not ctx.stop_requested
+                                and not ctx.stop_event.is_set()
+                                and self._active_captures.get(task_id) is ctx
+                                and task is not None
+                                and task.generation == ctx.generation
+                            )
+                            if can_retry:
+                                try:
+                                    next_proc = subprocess.Popen(
+                                        fb_cmd,
+                                        stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE,
+                                        **_hidden_subprocess_kwargs(),
+                                    )
+                                except Exception as exc:
+                                    spawn_err = exc
+                                else:
+                                    ctx.process = next_proc
+                                    ctx.started_mono = _monotonic_clock()
+                                    task.write_health = "connecting"
+                                    task.bytes_written = 0
+                                    task.duration_sec = 0.0
+                                    task.bitrate_bps = 0
+                        if next_proc is not None:
+                            short_reason = (
+                                stderr_text.splitlines()[0][:120]
+                                if stderr_text
+                                else f"code {returncode}"
+                            )
+                            self.log(
+                                "warn",
+                                f"主流启动失败（{short_reason}），已自动切换至{fb_label}重试录制。",
+                                task_id,
+                            )
+                            proc = next_proc
+                            last_bytes = 0
+                            last_sample = _monotonic_clock()
+                            last_growth_mono = last_sample
+                            continue
+                        if spawn_err is not None:
+                            stderr_text = f"{stderr_text} | 启动{fb_label}失败：{spawn_err}".strip(" |")
+                break
         finally:
             ctx.stop_event.set()
             if ctx.srt_thread and ctx.srt_thread.is_alive():
                 ctx.srt_thread.join(timeout=1.0)
-            stderr_thread.join(timeout=1.0)
-            for pipe in (proc.stdin, proc.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except (OSError, ValueError):
-                        pass
-            returncode = proc.returncode if proc.returncode is not None else 0
-            stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="ignore").strip()
 
             produced = self._collect_produced_files(ctx)
             try:

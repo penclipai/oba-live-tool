@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -5221,6 +5222,268 @@ class RecorderAuditRegressionTests(unittest.TestCase):
                     self.assertEqual("主播保留测试", manager.tasks[task_id].anchor_name)
             finally:
                 manager.stop_all(wait=True, timeout=1.0, shutdown=True)
+
+    def test_build_capture_plan_prepares_hls_and_http_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = AssetStore(root, lambda: self.ffmpeg, lambda: self.ffprobe)
+            cookies = PlatformCookieStore(root / "config")
+            manager = RecorderManager(
+                root,
+                assets,
+                cookies,
+                lambda _u, _q, _c, _p: SimpleNamespace(ok=False, is_live=False),
+                lambda: self.ffmpeg,
+                lambda _u: "抖音直播",
+            )
+            try:
+                added = manager.add_tasks([{
+                    "room_url": "https://v.douyin.com/fallback-plan",
+                    "monitor_enabled": False,
+                }])
+                tid = added["snapshot"]["tasks"][0]["id"]
+                with manager._lock:
+                    task = manager.tasks[tid]
+                    task.platform = "抖音直播"
+                    task.anchor_name = "主播F"
+                    task.title = "测试"
+                resolve_res = SimpleNamespace(
+                    ok=True,
+                    is_live=True,
+                    flv_url="http://pull-flv-c11.douyincdn.com/stage/live.flv",
+                    m3u8_url="http://pull-hls-c11.douyincdn.com/stage/live.m3u8",
+                    selected_url="http://pull-flv-c11.douyincdn.com/stage/live.flv",
+                    codec="h264",
+                )
+                cmd, ctx, _primary, _srt, _fmt = manager._build_capture_plan(task, resolve_res, "")
+                try:
+                    self.assertIn("https://pull-flv-c11.douyincdn.com/stage/live.flv", cmd)
+                    self.assertEqual(2, len(ctx.fallback_commands))
+                    labels = [label for label, _ in ctx.fallback_commands]
+                    self.assertEqual(["HLS 备用流", "HTTP 回退流"], labels)
+                    self.assertIn(
+                        "https://pull-hls-c11.douyincdn.com/stage/live.m3u8",
+                        ctx.fallback_commands[0][1],
+                    )
+                    self.assertIn(
+                        "http://pull-flv-c11.douyincdn.com/stage/live.flv",
+                        ctx.fallback_commands[1][1],
+                    )
+                finally:
+                    if ctx.session_dir is not None:
+                        assets.cleanup_capture_session_dir(ctx.session_dir)
+
+                with manager._lock:
+                    task.platform = "自定义直播源"
+                _cmd2, ctx2, _p2, _s2, _f2 = manager._build_capture_plan(task, resolve_res, "")
+                try:
+                    self.assertEqual([], ctx2.fallback_commands)
+                finally:
+                    if ctx2.session_dir is not None:
+                        assets.cleanup_capture_session_dir(ctx2.session_dir)
+            finally:
+                manager.stop_all(wait=True, timeout=1.0, shutdown=True)
+
+    def test_startup_dns_failure_falls_back_to_hls_and_publishes_ready_asset(self) -> None:
+        from local_proxy.recorder import _ActiveCapture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = AssetStore(root, lambda: self.ffmpeg, lambda: self.ffprobe)
+            cookies = PlatformCookieStore(root / "config")
+            manager = RecorderManager(
+                root,
+                assets,
+                cookies,
+                lambda _u, _q, _c, _p: SimpleNamespace(ok=False, is_live=False),
+                lambda: self.ffmpeg,
+                lambda _u: "抖音直播",
+            )
+            try:
+                added = manager.add_tasks([{
+                    "room_url": "https://v.douyin.com/dns-fallback",
+                    "monitor_enabled": False,
+                }])
+                tid = added["snapshot"]["tasks"][0]["id"]
+                manager.update_settings({"auto_remux_mp4": False})
+                publish_dir = root / "recordings"
+                session_dir = assets.create_capture_session_dir(publish_dir, "fb01")
+                target_ts = session_dir / "fallback_test.ts"
+                # Simulate FFmpeg creating a 0-byte stub before DNS failure.
+                target_ts.write_bytes(b"")
+
+                asset = assets.begin_writing_asset(
+                    room_id=tid,
+                    platform="抖音直播",
+                    anchor_name="抖音测试主播",
+                    title="DNS回退",
+                    file_path=target_ts,
+                    container="ts",
+                )
+
+                fail_cmd = [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys; "
+                        "sys.stderr.write('[tcp @ 0001] Failed to resolve hostname "
+                        "a32f66ab.v.smtcdns.net: The name does not resolve for the supplied parameters\\n'); "
+                        "sys.exit(1)"
+                    ),
+                ]
+                fallback_cmd = [
+                    self.ffmpeg,
+                    "-n",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=320x180:rate=10:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-f",
+                    "mpegts",
+                    str(target_ts),
+                ]
+                proc = subprocess.Popen(
+                    fail_cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                ctx = _ActiveCapture(
+                    room_id=tid,
+                    generation=0,
+                    asset_id=asset.id,
+                    process=proc,
+                    output_dir=session_dir,
+                    single_file=target_ts,
+                    started_mono=time.monotonic(),
+                    publish_dir=publish_dir,
+                    session_dir=session_dir,
+                    fallback_commands=[("HLS 备用流", fallback_cmd)],
+                )
+                with manager._lock:
+                    manager._active_captures[tid] = ctx
+                    manager.tasks[tid].state = "recording"
+                    manager.tasks[tid].active_asset_id = asset.id
+
+                manager._watch_capture_worker(tid, ctx)
+
+                snap = manager.snapshot()
+                task_pub = snap["tasks"][0]
+                self.assertEqual("", task_pub["error"])
+                self.assertNotEqual("error", task_pub["state"])
+                ready = [item for item in assets.list_assets() if item["status"] == "ready"]
+                self.assertEqual(1, len(ready))
+                self.assertGreater(ready[0]["size_bytes"], 0)
+                self.assertTrue(
+                    any("已自动切换至HLS 备用流重试录制" in entry["message"] for entry in snap["logs"])
+                )
+            finally:
+                manager.stop_all(wait=True, timeout=2.0, shutdown=True)
+
+    def test_startup_fallback_respects_stop_request_and_low_disk_guard(self) -> None:
+        from local_proxy.recorder import _ActiveCapture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = AssetStore(root, lambda: self.ffmpeg, lambda: self.ffprobe)
+            cookies = PlatformCookieStore(root / "config")
+            disk_free = {"bytes": 100 * 1024 * 1024 * 1024}
+
+            def custom_disk(_path: Path):
+                return SimpleNamespace(
+                    total=200 * 1024 * 1024 * 1024,
+                    used=200 * 1024 * 1024 * 1024 - disk_free["bytes"],
+                    free=disk_free["bytes"],
+                )
+
+            manager = RecorderManager(
+                root,
+                assets,
+                cookies,
+                lambda _u, _q, _c, _p: SimpleNamespace(ok=False, is_live=False),
+                lambda: self.ffmpeg,
+                lambda _u: "抖音直播",
+                disk_usage_fn=custom_disk,
+            )
+            try:
+                added = manager.add_tasks([{
+                    "room_url": "https://v.douyin.com/no-fallback",
+                    "monitor_enabled": False,
+                }])
+                tid = added["snapshot"]["tasks"][0]["id"]
+                publish_dir = root / "recordings"
+
+                for case in ("stopped", "low_disk"):
+                    with self.subTest(case=case):
+                        disk_free["bytes"] = (
+                            100 * 1024 * 1024 if case == "low_disk" else 100 * 1024 * 1024 * 1024
+                        )
+                        session_dir = assets.create_capture_session_dir(publish_dir, f"guard_{case}")
+                        target_ts = session_dir / f"{case}.ts"
+                        marker = root / f"fallback_ran_{case}.flag"
+                        asset = assets.begin_writing_asset(
+                            room_id=tid,
+                            platform="抖音直播",
+                            anchor_name="GuardAnchor",
+                            title=case,
+                            file_path=target_ts,
+                            container="ts",
+                        )
+                        fail_cmd = [
+                            sys.executable,
+                            "-c",
+                            "import sys; sys.stderr.write('Failed to resolve hostname x.v.smtcdns.net\\n'); sys.exit(1)",
+                        ]
+                        fb_cmd = [
+                            sys.executable,
+                            "-c",
+                            f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')",
+                        ]
+                        proc = subprocess.Popen(
+                            fail_cmd,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                        )
+                        ctx = _ActiveCapture(
+                            room_id=tid,
+                            generation=0,
+                            asset_id=asset.id,
+                            process=proc,
+                            output_dir=session_dir,
+                            single_file=target_ts,
+                            started_mono=time.monotonic(),
+                            stop_requested=(case == "stopped"),
+                            publish_dir=publish_dir,
+                            session_dir=session_dir,
+                            fallback_commands=[("HLS 备用流", fb_cmd)],
+                        )
+                        with manager._lock:
+                            manager._active_captures[tid] = ctx
+                            manager.tasks[tid].state = "recording"
+                            manager.tasks[tid].active_asset_id = asset.id
+                        manager._watch_capture_worker(tid, ctx)
+                        self.assertFalse(
+                            marker.exists(),
+                            f"Fallback must NOT spawn when guard={case}",
+                        )
+            finally:
+                manager.stop_all(wait=True, timeout=2.0, shutdown=True)
 
 
 if __name__ == "__main__":

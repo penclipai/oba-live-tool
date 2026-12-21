@@ -1190,6 +1190,7 @@ export class LanLibraryService {
     })
     let sent = 0
     const counter = new Transform({
+      highWaterMark: LAN_IO_HIGH_WATER_MARK,
       transform: (chunk, _encoding, callback) => {
         sent += chunk.length
         if (options.job) {
@@ -1204,26 +1205,25 @@ export class LanLibraryService {
     try {
       const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
         const parsed = new URL(url)
-        const req = http.request(
-          {
-            protocol: parsed.protocol,
-            hostname: parsed.hostname,
-            port: parsed.port,
-            path: `${parsed.pathname}${parsed.search}`,
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${options.token}`,
-              'Content-Type': 'application/octet-stream',
-              'Content-Length': String(options.length),
-              'X-Upload-Offset': String(options.offset),
-            },
-            agent: this.httpAgent ?? undefined,
+        const requestOptions: http.RequestOptions & { highWaterMark?: number } = {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: `${parsed.pathname}${parsed.search}`,
+          method: 'PUT',
+          highWaterMark: LAN_IO_HIGH_WATER_MARK,
+          headers: {
+            Authorization: `Bearer ${options.token}`,
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(options.length),
+            'X-Upload-Offset': String(options.offset),
           },
-          res => {
-            res.socket?.setNoDelay(true)
-            resolve(res)
-          },
-        )
+          agent: this.httpAgent ?? undefined,
+        }
+        const req = http.request(requestOptions, res => {
+          res.socket?.setNoDelay(true)
+          resolve(res)
+        })
         req.on('socket', socket => {
           socket.setNoDelay(true)
         })
@@ -1364,6 +1364,7 @@ export class LanLibraryService {
       highWaterMark: LAN_IO_HIGH_WATER_MARK,
     })
     const counter = new Transform({
+      highWaterMark: LAN_IO_HIGH_WATER_MARK,
       transform: (chunk, _encoding, callback) => {
         this.noteDownloadedBytes(options.job, chunk.length)
         callback(null, chunk)
@@ -1441,21 +1442,20 @@ export class LanLibraryService {
   ): Promise<http.IncomingMessage> {
     return new Promise((resolve, reject) => {
       const parsed = new URL(url)
-      const req = http.request(
-        {
-          protocol: parsed.protocol,
-          hostname: parsed.hostname,
-          port: parsed.port,
-          path: `${parsed.pathname}${parsed.search}`,
-          method: options.method || 'GET',
-          headers: options.headers,
-          agent: this.httpAgent ?? undefined,
-        },
-        res => {
-          res.socket?.setNoDelay(true)
-          resolve(res)
-        },
-      )
+      const requestOptions: http.RequestOptions & { highWaterMark?: number } = {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method || 'GET',
+        highWaterMark: LAN_IO_HIGH_WATER_MARK,
+        headers: options.headers,
+        agent: this.httpAgent ?? undefined,
+      }
+      const req = http.request(requestOptions, res => {
+        res.socket?.setNoDelay(true)
+        resolve(res)
+      })
       req.on('socket', socket => {
         socket.setNoDelay(true)
       })
@@ -1606,8 +1606,9 @@ export class LanLibraryService {
   private handleDiscoveredService(service: BonjourServiceRecord): void {
     const deviceId = txtValue(service.txt, 'deviceId')
     if (deviceId && deviceId === this.localDeviceId) return
-    const addresses = [...(service.addresses ?? [])]
+    const addresses: string[] = []
     if (service.referer?.address) addresses.push(service.referer.address)
+    if (service.addresses?.length) addresses.push(...service.addresses)
     const host = pickLanIPv4(addresses) || service.referer?.address || ''
     if (!host) return
     const port = Number(txtValue(service.txt, 'port') || service.port || 5000)

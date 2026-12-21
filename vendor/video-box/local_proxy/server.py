@@ -584,11 +584,7 @@ def configure_data_dir(value: str) -> None:
     LAN_SHARING.rebind(PROJECT_ROOT)
     LAN_PUSH.rebind(
         PROJECT_ROOT,
-        list_library_dirs=lambda: [
-            Path(str(item.get("path") or ""))
-            for item in ASSET_STORE.list_directories()
-            if item.get("path")
-        ],
+        list_library_dirs=ASSET_STORE.all_directory_paths,
     )
     PREVIEW.stop_all()
     LAN_PREVIEW.stop_all()
@@ -1805,7 +1801,7 @@ LAN_PREVIEW = PreviewManager(
     find_ffprobe,
     max_sessions=MAX_LAN_PREVIEW_SESSIONS,
 )
-LAN_SHARING = LanSharingStore(PROJECT_ROOT)
+LAN_SHARING = LanSharingStore(PROJECT_ROOT, auto_persist=False)
 LAN_PUSH = LanPushStore(PROJECT_ROOT)
 
 

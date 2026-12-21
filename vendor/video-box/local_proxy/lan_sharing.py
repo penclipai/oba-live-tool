@@ -50,18 +50,18 @@ def tokens_match(token: str, token_hash: str) -> bool:
 class LanSharingStore:
     """Persistent opt-in LAN sharing config and paired client tokens."""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, *, auto_persist: bool = True) -> None:
         self._lock = threading.RLock()
         self._pair_failures: dict[str, list[float]] = {}
-        self.rebind(data_dir)
+        self.rebind(data_dir, auto_persist=auto_persist)
 
-    def rebind(self, data_dir: Path) -> None:
+    def rebind(self, data_dir: Path, *, auto_persist: bool = True) -> None:
         with self._lock:
             self._data_dir = Path(data_dir)
             self._recorder_dir = self._data_dir / "recorder"
             self._path = self._recorder_dir / "lan_sharing.json"
             self._pair_failures = {}
-            self._state = self._load_or_create_locked()
+            self._state = self._load_or_create_locked(auto_persist=auto_persist)
 
     def _default_state_locked(self) -> dict[str, Any]:
         return {
@@ -110,7 +110,7 @@ class LanSharingStore:
         state["paired_clients"] = clients
         return state
 
-    def _load_or_create_locked(self) -> dict[str, Any]:
+    def _load_or_create_locked(self, *, auto_persist: bool = True) -> dict[str, Any]:
         if self._path.is_file():
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8") or "{}")
@@ -119,11 +119,13 @@ class LanSharingStore:
             if isinstance(raw, dict):
                 state = self._normalize_state(raw)
                 self._state = state
-                self._save_locked()
+                if auto_persist:
+                    self._save_locked()
                 return state
         state = self._default_state_locked()
         self._state = state
-        self._save_locked()
+        if auto_persist:
+            self._save_locked()
         return state
 
     def _save_locked(self) -> None:

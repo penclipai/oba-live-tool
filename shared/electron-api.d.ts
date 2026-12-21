@@ -514,12 +514,16 @@ export interface IpcChannels {
   }) => void
   [IPC_CHANNELS.app.getProviders]: () => Record<string, ProviderInfo>
   [IPC_CHANNELS.app.providersUpdated]: (providers: Record<string, ProviderInfo>) => void
+  [IPC_CHANNELS.app.getCloseBehavior]: () => CloseWindowBehavior
+  [IPC_CHANNELS.app.setCloseBehavior]: (behavior: CloseWindowBehavior) => CloseWindowBehavior
 
   [IPC_CHANNELS.account.switch]: (params: { account: Account }) => void
 
   // Log
   [IPC_CHANNELS.log]: (message: LogMessage) => void
 }
+
+export type CloseWindowBehavior = 'minimize-to-tray' | 'quit'
 
 export interface ElectronAPI {
   ipcRenderer: {
@@ -640,7 +644,12 @@ export interface RecorderDiskInfo {
 }
 
 export type RecorderRoomState =
-  'idle' | 'monitoring' | 'starting' | 'recording' | 'stopping' | 'error'
+  | 'idle'
+  | 'monitoring'
+  | 'starting'
+  | 'recording'
+  | 'stopping'
+  | 'error'
 
 export interface RecorderRoomTask {
   id: string

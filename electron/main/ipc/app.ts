@@ -1,6 +1,8 @@
 import { app, BrowserWindow, shell } from 'electron'
 import { IPC_CHANNELS } from 'shared/ipcChannels'
 import { accountManager } from '#/managers/AccountManager'
+import { isCloseWindowBehavior } from '#/managers/closeTrayModel'
+import { trayManager } from '#/managers/TrayManager'
 import { providerService } from '#/services/ProviderService'
 import { typedIpcMainHandle } from '#/utils'
 
@@ -26,6 +28,17 @@ function setupIpcHandlers() {
 
   typedIpcMainHandle(IPC_CHANNELS.app.getProviders, () => {
     return providerService.providers
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.app.getCloseBehavior, () => {
+    return trayManager.getPreferences().closeBehavior
+  })
+
+  typedIpcMainHandle(IPC_CHANNELS.app.setCloseBehavior, (_, behavior) => {
+    if (!isCloseWindowBehavior(behavior)) {
+      throw new Error(`Invalid close behavior: ${String(behavior)}`)
+    }
+    return trayManager.setCloseBehavior(behavior).closeBehavior
   })
 
   typedIpcMainHandle(IPC_CHANNELS.account.switch, (_, { account }) => {

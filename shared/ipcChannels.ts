@@ -159,5 +159,7 @@ export const IPC_CHANNELS = {
     openExternal: 'app:openExternal',
     getProviders: 'app:getProviders',
     providersUpdated: 'app:providersUpdated',
+    getCloseBehavior: 'app:getCloseBehavior',
+    setCloseBehavior: 'app:setCloseBehavior',
   },
 } as const

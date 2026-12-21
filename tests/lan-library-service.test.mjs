@@ -782,3 +782,78 @@ test('native HTTP push streams file ranges without injecting fetchFn', async () 
     tmp.cleanup()
   }
 })
+
+test('mDNS discovery prefers referer IPv4 over virtual RFC1918 interface addresses', async () => {
+  const tmp = tmpStore()
+  let onUp = null
+  const service = new LanLibraryService({
+    storePath: tmp.storePath,
+    clientName: '测试客户端',
+    getLocalBaseUrl: () => null,
+    listLocalDirectories: async () => [],
+    registerPulled: async () => ({ ok: true }),
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          device_id: 'dev-lan-1',
+          device_name: '录播机',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    createBonjour: () => ({
+      publish: () => ({ name: 'self', type: 'obalive', port: 5000, stop: () => {} }),
+      find: () => ({
+        on: (event, listener) => {
+          if (event === 'up') onUp = listener
+        },
+        stop: () => {},
+      }),
+      unpublishAll: () => {},
+      destroy: () => {},
+    }),
+  })
+  try {
+    await service.start()
+    assert.equal(typeof onUp, 'function')
+    onUp({
+      name: '录播机',
+      type: 'obalive',
+      port: 5000,
+      addresses: ['172.28.64.1', '10.0.0.1', '192.168.1.30'],
+      referer: { address: '192.168.1.30' },
+      txt: { deviceId: 'dev-lan-1', deviceName: '录播机', port: '5000' },
+    })
+    const peers = service.listPeers()
+    assert.equal(peers.length, 1)
+    assert.equal(peers[0].host, '192.168.1.30')
+  } finally {
+    await service.stop()
+    tmp.cleanup()
+  }
+})
+
+test('native HTTP download requests configure 4 MB socket and response highWaterMark', async () => {
+  const tmp = tmpStore()
+  const server = createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': '4',
+    })
+    res.end('abcd')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const service = createService(tmp.storePath)
+  try {
+    const res = await service.requestNative(`http://127.0.0.1:${port}/media`, {})
+    assert.equal(res.readableHighWaterMark, LAN_IO_HIGH_WATER_MARK)
+    assert.equal(res.socket?.readableHighWaterMark, LAN_IO_HIGH_WATER_MARK)
+    res.resume()
+    await new Promise(resolve => res.on('end', resolve))
+  } finally {
+    await service.stop()
+    await new Promise(resolve => server.close(resolve))
+    tmp.cleanup()
+  }
+})

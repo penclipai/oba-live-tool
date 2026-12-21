@@ -310,7 +310,7 @@ class ProxyState:
                 "logs": merged_logs,
                 "pid": os.getpid(),
                 "active_recordings": RECORDER.active_recording_count(),
-                "active_post_processes": ASSET_STORE.active_processing_count(),
+                "active_post_processes": RECORDER.active_post_process_count(),
                 "monitor_running": RECORDER.monitor_running,
                 "watched_rooms": RECORDER.watched_room_count(),
                 "shared_cookie_platforms": PLATFORM_COOKIES.configured_platforms(),
@@ -2279,6 +2279,8 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
             self.handle_recorder_asset_concat()
         elif parsed.path == "/api/recorder/assets/remux":
             self.handle_recorder_asset_remux()
+        elif parsed.path == "/api/recorder/assets/remux-batch":
+            self.handle_recorder_asset_remux_batch()
         elif parsed.path == "/api/recorder/assets/rename":
             self.handle_recorder_asset_rename()
         elif parsed.path == "/api/recorder/assets/move":
@@ -3071,6 +3073,32 @@ class LocalProxyHandler(BaseHTTPRequestHandler):
         except AssetBusyError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except RuntimeError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_recorder_asset_remux_batch(self) -> None:
+        data = self._parse_json_post()
+        if data is None:
+            return
+        ids = data.get("ids")
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or any(not isinstance(item, str) or not item.strip() for item in ids)
+        ):
+            self.send_json({"error": "请提供非空的素材 ID 列表。"}, HTTPStatus.BAD_REQUEST)
+            return
+        reencode_h264 = bool(data.get("reencode_h264", False))
+        delete_raw = bool(data.get("delete_raw", True))
+        try:
+            result = RECORDER.enqueue_remux_batch(
+                [item.strip() for item in ids],
+                reencode_h264=reencode_h264,
+                delete_raw=delete_raw,
+            )
+            self.send_json(result)
+        except AssetBusyError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, RuntimeError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
     def handle_recorder_asset_delete(self) -> None:

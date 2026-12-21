@@ -1,6 +1,6 @@
-import { Folder, FolderPlus, HardDrive, Loader2 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AssetDirectoryInfo } from 'shared/electron-api'
+import { FileVideo, Folder, FolderPlus, HardDrive, Loader2 } from 'lucide-react'
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import type { AssetDirectoryInfo, MediaAsset } from 'shared/electron-api'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -12,12 +12,16 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 import {
   buildFolderPickerNodes,
   directoryDiskTone,
+  formatBytes,
   formatDirectoryFreeSpace,
+  selectConvertibleAssets,
 } from './recorderModel'
 
 interface TextPromptDialogProps {
@@ -333,5 +337,181 @@ export function MoveAssetsDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  )
+}
+
+interface RemuxOptionsPopoverProps {
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  assets: MediaAsset[]
+  queuedRemuxIds?: ReadonlySet<string>
+  defaultDeleteRaw: boolean
+  defaultReencodeH264?: boolean
+  busy?: boolean
+  side?: 'top' | 'right' | 'bottom' | 'left'
+  align?: 'start' | 'center' | 'end'
+  onConfirm: (options: {
+    ids: string[]
+    deleteRaw: boolean
+    reencodeH264: boolean
+  }) => Promise<boolean | undefined> | Promise<void>
+  children: ReactNode
+}
+
+export function RemuxOptionsPopover({
+  open: controlledOpen,
+  onOpenChange,
+  assets,
+  queuedRemuxIds,
+  defaultDeleteRaw,
+  defaultReencodeH264 = false,
+  busy = false,
+  side = 'bottom',
+  align = 'end',
+  onConfirm,
+  children,
+}: RemuxOptionsPopoverProps) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const open = controlledOpen ?? uncontrolledOpen
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setUncontrolledOpen(next)
+    onOpenChange?.(next)
+  }
+
+  const [deleteRaw, setDeleteRaw] = useState(defaultDeleteRaw)
+  const [reencodeH264, setReencodeH264] = useState(defaultReencodeH264)
+  const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    if (!open) return
+    setDeleteRaw(defaultDeleteRaw)
+    setReencodeH264(defaultReencodeH264)
+  }, [open, defaultDeleteRaw, defaultReencodeH264])
+
+  const eligible = useMemo(
+    () => selectConvertibleAssets(assets, reencodeH264, queuedRemuxIds),
+    [assets, reencodeH264, queuedRemuxIds],
+  )
+  const skippedCount = Math.max(0, assets.length - eligible.length)
+  const eligibleBytes = useMemo(
+    () => eligible.reduce((sum, item) => sum + (item.size_bytes || 0), 0),
+    [eligible],
+  )
+  const isBusy = busy || submitting
+
+  const handleConfirm = async () => {
+    if (isBusy || eligible.length === 0) return
+    setSubmitting(true)
+    try {
+      const ok = await onConfirm({
+        ids: eligible.map(item => item.id),
+        deleteRaw,
+        reencodeH264,
+      })
+      if (ok !== false) {
+        setOpen(false)
+      }
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>{children}</PopoverTrigger>
+      <PopoverContent
+        side={side}
+        align={align}
+        className="w-72 space-y-3 p-3.5"
+        data-testid="remux-options-popover"
+      >
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-foreground">
+              {assets.length > 1 ? '批量转为 MP4' : '转为 MP4'}
+            </span>
+            {eligible.length > 0 && (
+              <span className="font-mono text-muted-foreground tabular-nums">
+                {eligible.length} 项 · {formatBytes(eligibleBytes)}
+              </span>
+            )}
+          </div>
+          {eligible.length === 0 ? (
+            <p className="text-xs leading-relaxed text-amber-700 dark:text-amber-300">
+              当前所选素材暂不可{reencodeH264 ? '转码' : '无损封装'}
+              {!reencodeH264 && '，可开启下方 H.264 兼容重试'}
+            </p>
+          ) : skippedCount > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              已自动跳过 {skippedCount} 项不可转换素材
+            </p>
+          ) : null}
+        </div>
+
+        <div className="space-y-2.5 border-t pt-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-0.5">
+              <Label htmlFor="remux-delete-raw-switch" className="text-xs font-medium">
+                校验后删除原文件
+              </Label>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                新 MP4 检测通过后才清理原文件
+              </p>
+            </div>
+            <Switch
+              id="remux-delete-raw-switch"
+              checked={deleteRaw}
+              disabled={isBusy}
+              onCheckedChange={setDeleteRaw}
+            />
+          </div>
+
+          <div className="flex items-start justify-between gap-3 border-t pt-2.5">
+            <div className="space-y-0.5">
+              <Label htmlFor="remux-reencode-h264-switch" className="text-xs font-medium">
+                转码为 H.264 兼容
+              </Label>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                默认无损秒转；剪辑软件打不开时再开
+              </p>
+            </div>
+            <Switch
+              id="remux-reencode-h264-switch"
+              checked={reencodeH264}
+              disabled={isBusy}
+              onCheckedChange={setReencodeH264}
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-1.5 border-t pt-2.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 px-2 text-xs"
+            disabled={isBusy}
+            onClick={() => setOpen(false)}
+          >
+            取消
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            className="h-7 px-3 text-xs"
+            disabled={isBusy || eligible.length === 0}
+            onClick={() => void handleConfirm()}
+            data-testid="remux-popover-confirm"
+          >
+            {isBusy ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FileVideo className="mr-1.5 h-3.5 w-3.5" />
+            )}
+            开始转换
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
   )
 }

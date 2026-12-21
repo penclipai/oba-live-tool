@@ -1305,3 +1305,71 @@ test('deleteSubfolder reports recycleUnavailable for Windows trash abort and per
   assert.deepEqual(JSON.parse(JSON.stringify(h.removed)), [folder])
   assert.equal(deletePayloads.at(-1)?.dry_run, false)
 })
+
+test('remuxAssets posts batch remux payload, maps camelCase response fields, and falls back cleanly on errors', async () => {
+  const requests = []
+  let mode = 'ok'
+  const h = loadServices({
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/status')) return jsonResponse(relayPayload())
+      if (url.endsWith('/api/recorder/assets/remux-batch')) {
+        requests.push({
+          url,
+          method: options.method,
+          body: JSON.parse(options.body || '{}'),
+        })
+        if (mode === 'error') {
+          return jsonResponse({ error: 'FFmpeg 队列繁忙' }, false, 503)
+        }
+        return jsonResponse({
+          ok: true,
+          queued_ids: ['a1', 'a2'],
+          already_queued_ids: ['a3'],
+          skipped: [{ id: 'a4', reason: 'already_mp4' }],
+        })
+      }
+      return jsonResponse(recorderSnapshot())
+    },
+  })
+
+  const recorder = new h.VideoRecorderService()
+  const okRes = await recorder.remuxAssets({
+    ids: ['a1', 'a2', 'a3', 'a4'],
+    reencode_h264: false,
+    delete_raw: true,
+  })
+  assert.equal(okRes.ok, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(okRes.queuedIds)), ['a1', 'a2'])
+  assert.deepEqual(JSON.parse(JSON.stringify(okRes.alreadyQueuedIds)), ['a3'])
+  assert.deepEqual(JSON.parse(JSON.stringify(okRes.skipped)), [{ id: 'a4', reason: 'already_mp4' }])
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].method, 'POST')
+  assert.deepEqual(requests[0].body, {
+    ids: ['a1', 'a2', 'a3', 'a4'],
+    reencode_h264: false,
+    delete_raw: true,
+  })
+
+  mode = 'error'
+  const errRes = await recorder.remuxAssets({ ids: ['a1'] })
+  assert.equal(errRes.ok, false)
+  assert.deepEqual(JSON.parse(JSON.stringify(errRes.queuedIds)), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(errRes.alreadyQueuedIds)), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(errRes.skipped)), [])
+  assert.match(errRes.error ?? '', /FFmpeg 队列繁忙/)
+
+  h.relayService.start = async () => ({
+    supported: true,
+    serviceRunning: false,
+    resourceReady: true,
+    panelUrl: 'http://127.0.0.1:5000/',
+    state: 'stopped',
+    error: '后台服务未启动',
+  })
+  const stoppedRes = await recorder.remuxAssets({ ids: ['a1'] })
+  assert.equal(stoppedRes.ok, false)
+  assert.deepEqual(JSON.parse(JSON.stringify(stoppedRes.queuedIds)), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(stoppedRes.alreadyQueuedIds)), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(stoppedRes.skipped)), [])
+  assert.equal(stoppedRes.error, '后台服务未启动')
+})

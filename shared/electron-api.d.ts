@@ -187,6 +187,11 @@ export interface IpcChannels {
     reencode_h264?: boolean
     delete_raw?: boolean
   }) => Promise<{ ok: boolean; asset?: MediaAsset; error?: string }>
+  [IPC_CHANNELS.tasks.recorder.remuxAssets]: (payload: {
+    ids: string[]
+    reencode_h264?: boolean
+    delete_raw?: boolean
+  }) => Promise<RemuxBatchResult>
   [IPC_CHANNELS.tasks.recorder.deleteAsset]: (
     id: string,
     trashFile?: boolean,
@@ -830,6 +835,7 @@ export interface RecorderSnapshot {
   monitor_error?: string
   active_recordings: number
   active_post_processes: number
+  queued_remux_ids?: string[]
   asset_count: number
   assets_revision?: number
   directory_count?: number
@@ -998,6 +1004,22 @@ export interface RecorderAssetFilter {
   created_after?: number
   sort?: AssetSortKey
   q?: string
+}
+
+export type RemuxSkipReason =
+  | 'not_found'
+  | 'busy'
+  | 'already_mp4'
+  | 'unsupported_container'
+  | 'file_missing'
+  | 'shutting_down'
+
+export interface RemuxBatchResult {
+  ok: boolean
+  queuedIds: string[]
+  alreadyQueuedIds: string[]
+  skipped: Array<{ id: string; reason: RemuxSkipReason }>
+  error?: string
 }
 
 export interface SubtitleCue {

@@ -18,6 +18,8 @@ import type {
   RecorderSettings,
   RecorderSnapshot,
   RecorderUpdateTaskInput,
+  RemuxBatchResult,
+  RemuxSkipReason,
   SubtitleCue,
   UnmanagedAssetsInfo,
 } from 'shared/electron-api'
@@ -691,6 +693,51 @@ export class VideoRecorderService {
       return {
         ok: false,
         error: error instanceof Error ? error.message : '转封装 MP4 失败。',
+      }
+    }
+  }
+
+  async remuxAssets(payload: {
+    ids: string[]
+    reencode_h264?: boolean
+    delete_raw?: boolean
+  }): Promise<RemuxBatchResult> {
+    const failure = await this.ensureRunning()
+    if (failure) {
+      return {
+        ok: false,
+        queuedIds: [],
+        alreadyQueuedIds: [],
+        skipped: [],
+        error: failure.error ?? '录制服务未运行。',
+      }
+    }
+    try {
+      const res = await videoRelayService.requestSidecarJson<{
+        ok?: boolean
+        queued_ids?: string[]
+        already_queued_ids?: string[]
+        skipped?: Array<{ id: string; reason: RemuxSkipReason }>
+        error?: string
+      }>('api/recorder/assets/remux-batch', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: 15000,
+      })
+      return {
+        ok: res.ok !== false,
+        queuedIds: Array.isArray(res.queued_ids) ? res.queued_ids : [],
+        alreadyQueuedIds: Array.isArray(res.already_queued_ids) ? res.already_queued_ids : [],
+        skipped: Array.isArray(res.skipped) ? res.skipped : [],
+        ...(res.error ? { error: res.error } : {}),
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        queuedIds: [],
+        alreadyQueuedIds: [],
+        skipped: [],
+        error: error instanceof Error ? error.message : '提交 MP4 转换队列失败。',
       }
     }
   }

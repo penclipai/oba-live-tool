@@ -4,11 +4,13 @@ import {
   ArrowUp,
   ArrowUpDown,
   CheckSquare,
+  ChevronDown,
   ChevronRight,
   Combine,
   Copy,
   ExternalLink,
   FileUp,
+  FileVideo,
   Film,
   FolderInput,
   FolderMinus,
@@ -80,7 +82,6 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { Progress } from '@/components/ui/progress'
 import {
   Select,
   SelectContent,
@@ -93,7 +94,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
-import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
+import { MoveAssetsDialog, RemuxOptionsPopover, TextPromptDialog } from './AssetDialogs'
 import { AssetPoster } from './AssetPoster'
 import { DirectoryRail } from './DirectoryRail'
 import { LanPushDialog } from './LanPushDialog'
@@ -107,6 +108,7 @@ import {
   ASSET_SORT_OPTIONS,
   type AssetSortableColumn,
   buildAssetBreadcrumbs,
+  canRemuxAssetToMp4,
   clampAssetGridSize,
   formatAssetDate,
   formatAssetDateFull,
@@ -116,8 +118,12 @@ import {
   formatBytes,
   formatDurationSec,
   formatRecordingDirectorySwitchToast,
+  formatRemuxQueueToast,
   formatResolutionLabel,
   formatScanSummaryToast,
+  leftoverTsBannerKey,
+  selectConvertibleAssets,
+  selectLeftoverTsAssets,
   shouldShowUnmanagedAssetsBanner,
   toggleAssetColumnSort,
   unmanagedAssetsBannerKey,
@@ -129,6 +135,7 @@ import {
   EmptyState,
   fieldLabelClass,
   panelClass,
+  StatusDot,
 } from './recorderUi'
 
 interface AssetLibraryProps {
@@ -141,6 +148,9 @@ interface AssetLibraryProps {
   scanning: boolean
   inspectedAssetId?: string | null
   settingsOpen: boolean
+  defaultDeleteRawAfterRemux?: boolean
+  defaultRemuxReencodeH264?: boolean
+  queuedRemuxIds?: string[]
   onFilterChange: (filter: RecorderAssetFilter) => void
   onSelectAsset: (asset: MediaAsset) => void
   onRefresh: () => Promise<void>
@@ -262,13 +272,15 @@ function buildAssetActions(
     onCopyPath: (asset: MediaAsset) => void
     onRename: (asset: MediaAsset) => void
     onMove: (asset: MediaAsset) => void
+    onRemux: (asset: MediaAsset) => void
     onRegenThumb: (asset: MediaAsset) => void
     onReprobe: (asset: MediaAsset) => void
     onDelete: (asset: MediaAsset) => void
     onSendLan?: (asset: MediaAsset) => void
   },
+  isQueued = false,
 ): AssetActionEntry[] {
-  const isBusy = asset.status === 'writing' || asset.status === 'processing'
+  const isBusy = asset.status === 'writing' || asset.status === 'processing' || isQueued
   const isAudio = ASSET_AUDIO_CONTAINERS.includes(asset.container.toLowerCase())
   return [
     {
@@ -312,6 +324,17 @@ function buildAssetActions(
       disabled: isBusy || !asset.file_exists,
       onClick: () => handlers.onMove(asset),
     },
+    ...(canRemuxAssetToMp4(asset, false, isQueued)
+      ? [
+          {
+            key: 'remux',
+            label: '转为 MP4',
+            icon: FileVideo,
+            disabled: isBusy || !asset.file_exists,
+            onClick: () => handlers.onRemux(asset),
+          },
+        ]
+      : []),
     ...(!isAudio
       ? [
           {
@@ -359,6 +382,9 @@ export function AssetLibrary({
   scanning,
   inspectedAssetId = null,
   settingsOpen,
+  defaultDeleteRawAfterRemux = true,
+  defaultRemuxReencodeH264 = false,
+  queuedRemuxIds = [],
   onFilterChange,
   onSelectAsset,
   onRefresh,
@@ -405,6 +431,10 @@ export function AssetLibrary({
   const [promptModal, setPromptModal] = useState<PromptModalState>(null)
   const [promptBusy, setPromptBusy] = useState(false)
   const [moveTargetIds, setMoveTargetIds] = useState<string[] | null>(null)
+  const [remuxOptionsOpen, setRemuxOptionsOpen] = useState(false)
+  const [batchRemuxPopoverOpen, setBatchRemuxPopoverOpen] = useState(false)
+  const [remuxBusy, setRemuxBusy] = useState(false)
+  const [dismissedLeftoverTsKey, setDismissedLeftoverTsKey] = useState<string | null>(null)
   const [removeDirTarget, setRemoveDirTarget] = useState<AssetDirectoryInfo | null>(null)
   const [dismissedUnmanagedKey, setDismissedUnmanagedKey] = useState<string | null>(null)
   const [recoveringUnmanaged, setRecoveringUnmanaged] = useState(false)
@@ -534,6 +564,8 @@ export function AssetLibrary({
         inspectedAssetId ||
         promptModal ||
         moveTargetIds ||
+        remuxOptionsOpen ||
+        batchRemuxPopoverOpen ||
         removeDirTarget ||
         deleteSubTarget ||
         singleDeleteTarget ||
@@ -646,6 +678,8 @@ export function AssetLibrary({
     inspectedAssetId,
     settingsOpen,
     moveTargetIds,
+    remuxOptionsOpen,
+    batchRemuxPopoverOpen,
     onSelectAsset,
     openAssetMenuId,
     promptModal,
@@ -690,11 +724,37 @@ export function AssetLibrary({
     return Array.from(set).sort()
   }, [facets.tags, filter.tag])
 
+  const queuedRemuxIdSet = useMemo(() => new Set(queuedRemuxIds), [queuedRemuxIds])
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   const selectedAssets = useMemo(
     () => assets.filter(item => selectedSet.has(item.id)),
     [assets, selectedSet],
   )
+  const selectedConvertibleAssets = useMemo(
+    () => selectConvertibleAssets(selectedAssets, false, queuedRemuxIdSet),
+    [selectedAssets, queuedRemuxIdSet],
+  )
+  const leftoverTsAssets = useMemo(
+    () => selectLeftoverTsAssets(assets, queuedRemuxIdSet),
+    [assets, queuedRemuxIdSet],
+  )
+  const leftoverTsKey = useMemo(() => leftoverTsBannerKey(leftoverTsAssets), [leftoverTsAssets])
+  const leftoverTsBytes = useMemo(
+    () => leftoverTsAssets.reduce((sum, item) => sum + item.size_bytes, 0),
+    [leftoverTsAssets],
+  )
+  const activeProcessingAsset = useMemo(
+    () => assets.find(item => item.status === 'processing') ?? null,
+    [assets],
+  )
+  const queuedOnlyCount = useMemo(
+    () =>
+      assets.filter(item => item.status !== 'processing' && queuedRemuxIdSet.has(item.id)).length,
+    [assets, queuedRemuxIdSet],
+  )
+  const hasRemuxActivity = Boolean(activeProcessingAsset || queuedOnlyCount > 0)
+  const showLeftoverTsBanner =
+    !hasRemuxActivity && leftoverTsAssets.length > 0 && dismissedLeftoverTsKey !== leftoverTsKey
   const selectedBytes = useMemo(
     () => selectedAssets.reduce((acc, item) => acc + item.size_bytes, 0),
     [selectedAssets],
@@ -1202,6 +1262,42 @@ export function AssetLibrary({
     }
   }
 
+  const submitRemuxBatch = async (
+    {
+      ids,
+      deleteRaw,
+      reencodeH264,
+    }: {
+      ids: string[]
+      deleteRaw: boolean
+      reencodeH264: boolean
+    },
+    clearSelection = false,
+  ): Promise<boolean> => {
+    if (ids.length === 0 || remuxBusy) return false
+    setRemuxBusy(true)
+    try {
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.remuxAssets, {
+        ids,
+        delete_raw: deleteRaw,
+        reencode_h264: reencodeH264,
+      })
+      const feedback = formatRemuxQueueToast(res)
+      if (feedback.tone === 'error') {
+        toast.error(feedback.message)
+        return false
+      }
+      toast.success(feedback.message)
+      if (clearSelection) {
+        setSelectedIds([])
+      }
+      await onRefresh()
+      return true
+    } finally {
+      setRemuxBusy(false)
+    }
+  }
+
   const assetActionHandlers = {
     onInspect: (asset: MediaAsset) => onSelectAsset(asset),
     onOpenSystem: (asset: MediaAsset) =>
@@ -1224,6 +1320,12 @@ export function AssetLibrary({
     },
     onRename: (asset: MediaAsset) => setPromptModal({ kind: 'rename_asset', asset }),
     onMove: (asset: MediaAsset) => setMoveTargetIds([asset.id]),
+    onRemux: (asset: MediaAsset) =>
+      void submitRemuxBatch({
+        ids: [asset.id],
+        deleteRaw: defaultDeleteRawAfterRemux,
+        reencodeH264: false,
+      }),
     onRegenThumb: (asset: MediaAsset) =>
       void window.ipcRenderer
         .invoke(IPC_CHANNELS.tasks.recorder.regenerateThumbnail, { id: asset.id })
@@ -1326,7 +1428,7 @@ export function AssetLibrary({
 
   const renderPopoverItems = (asset: MediaAsset) => (
     <PopoverContent align="end" className="w-44 p-1 text-xs">
-      {buildAssetActions(asset, assetActionHandlers).map(action => {
+      {buildAssetActions(asset, assetActionHandlers, queuedRemuxIdSet.has(asset.id)).map(action => {
         const Icon = action.icon
         return (
           <div key={action.key}>
@@ -1354,7 +1456,7 @@ export function AssetLibrary({
 
   const renderContextItems = (asset: MediaAsset) => (
     <ContextMenuContent className="w-44">
-      {buildAssetActions(asset, assetActionHandlers).map(action => {
+      {buildAssetActions(asset, assetActionHandlers, queuedRemuxIdSet.has(asset.id)).map(action => {
         const Icon = action.icon
         return (
           <div key={action.key}>
@@ -2027,6 +2129,119 @@ export function AssetLibrary({
           </div>
         </TooltipProvider>
 
+        {hasRemuxActivity ? (
+          <div
+            data-testid="remux-activity-strip"
+            className="relative flex min-h-9 shrink-0 items-center justify-between gap-3 border-y bg-muted/25 px-3 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <StatusDot tone="live" pulse />
+              <span className="shrink-0 font-medium text-foreground">正在转为 MP4</span>
+              {activeProcessingAsset && (
+                <span className="min-w-0 truncate text-muted-foreground">
+                  {activeProcessingAsset.title ||
+                    activeProcessingAsset.anchor_name ||
+                    activeProcessingAsset.file_name}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2 font-mono tabular-nums text-muted-foreground">
+              {activeProcessingAsset && (
+                <span className="font-medium text-foreground">
+                  {activeProcessingAsset.post_progress}%
+                </span>
+              )}
+              {queuedOnlyCount > 0 && (
+                <span className="font-sans">· 队列中还有 {queuedOnlyCount} 项</span>
+              )}
+            </div>
+            <div
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-sky-500/15"
+              aria-hidden="true"
+            >
+              <div
+                className="h-full bg-sky-500 transition-[width] duration-300 ease-out motion-reduce:transition-none"
+                style={{
+                  width: `${Math.max(4, Math.min(100, activeProcessingAsset?.post_progress ?? 8))}%`,
+                }}
+              />
+            </div>
+          </div>
+        ) : showLeftoverTsBanner ? (
+          <div
+            data-testid="leftover-ts-banner"
+            className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-y bg-muted/25 px-3 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <StatusDot tone="warning" />
+              <span className="font-medium text-foreground">
+                {leftoverTsAssets.length} 个 TS 格式素材可转为 MP4
+              </span>
+              <span className="hidden font-mono text-muted-foreground tabular-nums @[480px]/results:inline">
+                {formatBytes(leftoverTsBytes)}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {filter.container?.toLowerCase() !== 'ts' && (
+                <button
+                  type="button"
+                  className="h-7 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => onFilterChange({ ...filter, container: 'ts' })}
+                >
+                  仅看 TS
+                </button>
+              )}
+              <div className="inline-flex items-center overflow-hidden rounded-md border bg-background">
+                <button
+                  type="button"
+                  disabled={remuxBusy}
+                  data-testid="leftover-ts-remux-btn"
+                  onClick={() =>
+                    void submitRemuxBatch({
+                      ids: leftoverTsAssets.map(item => item.id),
+                      deleteRaw: defaultDeleteRawAfterRemux,
+                      reencodeH264: defaultRemuxReencodeH264,
+                    })
+                  }
+                  className="inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45"
+                >
+                  {remuxBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                  一键转 MP4
+                </button>
+                <RemuxOptionsPopover
+                  open={remuxOptionsOpen}
+                  onOpenChange={setRemuxOptionsOpen}
+                  assets={leftoverTsAssets}
+                  queuedRemuxIds={queuedRemuxIdSet}
+                  defaultDeleteRaw={defaultDeleteRawAfterRemux}
+                  defaultReencodeH264={defaultRemuxReencodeH264}
+                  busy={remuxBusy}
+                  align="end"
+                  onConfirm={opts => submitRemuxBatch(opts)}
+                >
+                  <button
+                    type="button"
+                    disabled={remuxBusy}
+                    aria-label="转换选项"
+                    data-testid="leftover-ts-options-btn"
+                    className="inline-flex h-7 w-6 items-center justify-center border-l text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+                </RemuxOptionsPopover>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭 TS 转换提示"
+                onClick={() => setDismissedLeftoverTsKey(leftoverTsKey)}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {selectedIds.length > 0 && (
           <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-2">
             <div
@@ -2121,6 +2336,36 @@ export function AssetLibrary({
                 <FolderInput className="h-3.5 w-3.5" />
                 <span className={selectionLabelClass}>移动到...</span>
               </button>
+
+              {selectedConvertibleAssets.length > 0 && (
+                <RemuxOptionsPopover
+                  open={batchRemuxPopoverOpen}
+                  onOpenChange={setBatchRemuxPopoverOpen}
+                  assets={selectedAssets}
+                  queuedRemuxIds={queuedRemuxIdSet}
+                  defaultDeleteRaw={defaultDeleteRawAfterRemux}
+                  defaultReencodeH264={defaultRemuxReencodeH264}
+                  busy={batchBusy || remuxBusy}
+                  side="top"
+                  align="center"
+                  onConfirm={opts => submitRemuxBatch(opts, true)}
+                >
+                  <button
+                    type="button"
+                    className={selectionActionClass}
+                    disabled={batchBusy || remuxBusy}
+                    aria-label="转为 MP4"
+                    data-testid="asset-batch-remux-btn"
+                  >
+                    <FileVideo className="h-3.5 w-3.5" />
+                    <span className={selectionLabelClass}>
+                      {selectedConvertibleAssets.length < selectedAssets.length
+                        ? `转为 MP4 (${selectedConvertibleAssets.length})`
+                        : '转为 MP4'}
+                    </span>
+                  </button>
+                </RemuxOptionsPopover>
+              )}
 
               <button
                 type="button"
@@ -2228,8 +2473,12 @@ export function AssetLibrary({
                     ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
                     : ''
                   const checked = selectedSet.has(asset.id)
+                  const isQueued = asset.status !== 'processing' && queuedRemuxIdSet.has(asset.id)
                   const canDrag =
-                    asset.file_exists && asset.status !== 'writing' && asset.status !== 'processing'
+                    asset.file_exists &&
+                    asset.status !== 'writing' &&
+                    asset.status !== 'processing' &&
+                    !isQueued
                   const resLabel = formatResolutionLabel(asset.width, asset.height)
                   const displayTitle = asset.title || asset.anchor_name || asset.file_name
                   const shortSubtitle = formatAssetSubtitleShort(asset)
@@ -2339,33 +2588,53 @@ export function AssetLibrary({
                             </div>
 
                             {asset.status === 'processing' ? (
-                              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/80 px-2 py-1.5 text-white">
-                                <div className="mb-1 flex items-center justify-between gap-1.5 text-xs">
-                                  <span className="truncate">无损转 MP4 中...</span>
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-zinc-950/75 px-2 pt-1.5 pb-2 text-white">
+                                <div className="flex items-center justify-between gap-1.5 text-xs">
+                                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                                    <StatusDot tone="live" pulse />
+                                    <span className="truncate">转 MP4</span>
+                                  </span>
                                   <span className="shrink-0 font-mono tabular-nums">
                                     {asset.post_progress}%
                                   </span>
                                 </div>
-                                <Progress value={asset.post_progress} className="h-1" />
+                                <div className="absolute inset-x-0 bottom-0 h-0.5 bg-white/15">
+                                  <div
+                                    className="h-full bg-sky-400 transition-[width] duration-300 ease-out motion-reduce:transition-none"
+                                    style={{
+                                      width: `${Math.max(4, Math.min(100, asset.post_progress))}%`,
+                                    }}
+                                  />
+                                </div>
                               </div>
                             ) : (
                               <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col items-start gap-1 px-2 pb-1.5">
                                 {asset.status === 'writing' && (
-                                  <Badge className="h-5 gap-1 bg-emerald-600 px-1.5 text-xs text-white">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                  <span className="inline-flex h-5 items-center gap-1.5 rounded-md bg-zinc-950/75 px-1.5 text-xs font-medium text-white">
+                                    <StatusDot tone="recording" pulse />
                                     录制中
-                                  </Badge>
+                                  </span>
+                                )}
+                                {isQueued && (
+                                  <span
+                                    data-testid={`asset-card-queued-${asset.id}`}
+                                    className="inline-flex h-5 items-center gap-1.5 rounded-md bg-zinc-950/75 px-1.5 text-xs text-white/90"
+                                  >
+                                    <StatusDot tone="idle" />
+                                    排队中
+                                  </span>
                                 )}
                                 {!asset.file_exists && asset.status !== 'writing' && (
-                                  <Badge className="h-5 gap-1 bg-amber-600 px-1.5 text-xs text-white">
-                                    <AlertTriangle className="h-3 w-3" />
+                                  <span className="inline-flex h-5 items-center gap-1.5 rounded-md bg-zinc-950/75 px-1.5 text-xs font-medium text-amber-300">
+                                    <StatusDot tone="warning" />
                                     文件丢失
-                                  </Badge>
+                                  </span>
                                 )}
                                 {asset.file_exists && asset.status === 'corrupted' && (
-                                  <Badge variant="destructive" className="h-5 px-1.5 text-xs">
+                                  <span className="inline-flex h-5 items-center gap-1.5 rounded-md bg-zinc-950/75 px-1.5 text-xs font-medium text-red-300">
+                                    <StatusDot tone="error" />
                                     文件异常
-                                  </Badge>
+                                  </span>
                                 )}
                                 <div className="flex w-full items-end justify-between gap-1.5 font-mono text-xs leading-4 text-white">
                                   <span className="truncate text-white/80">
@@ -2478,7 +2747,7 @@ export function AssetLibrary({
                       {renderSortHeader({ col: 'title', label: '素材' })}
                       {renderSortHeader(
                         { col: 'container', label: '格式' },
-                        'hidden w-14 @lg:table-cell',
+                        'hidden w-22 @lg:table-cell',
                       )}
                       <th scope="col" className="hidden w-18 text-center @3xl:table-cell">
                         分辨率
@@ -2506,11 +2775,15 @@ export function AssetLibrary({
                         ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
                         : ''
                       const rowChecked = selectedSet.has(asset.id)
+                      const isQueued =
+                        asset.status !== 'processing' && queuedRemuxIdSet.has(asset.id)
                       const canDrag =
                         asset.file_exists &&
                         asset.status !== 'writing' &&
-                        asset.status !== 'processing'
+                        asset.status !== 'processing' &&
+                        !isQueued
                       const resLabel = formatResolutionLabel(asset.width, asset.height)
+                      const processingPct = Math.max(2, Math.min(100, asset.post_progress))
                       return (
                         <ContextMenu key={asset.id}>
                           <ContextMenuTrigger asChild>
@@ -2520,6 +2793,16 @@ export function AssetLibrary({
                               onDragStart={e => handleCardDragStart(e, asset)}
                               onDragEnd={handleCardDragEnd}
                               tabIndex={-1}
+                              style={
+                                asset.status === 'processing'
+                                  ? {
+                                      backgroundImage: `linear-gradient(to right, rgb(14 165 233 / 0.7) ${processingPct}%, transparent ${processingPct}%), linear-gradient(to right, rgb(14 165 233 / 0.05) ${processingPct}%, transparent ${processingPct}%)`,
+                                      backgroundSize: '100% 2px, 100% 100%',
+                                      backgroundPosition: 'bottom left, top left',
+                                      backgroundRepeat: 'no-repeat',
+                                    }
+                                  : undefined
+                              }
                               className={cn(
                                 'text-sm transition-colors focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70',
                                 rowChecked ? 'bg-accent' : 'hover:bg-muted/40',
@@ -2535,7 +2818,7 @@ export function AssetLibrary({
                                   onCheckedChange={val => toggleSelect(asset.id, Boolean(val))}
                                 />
                               </td>
-                              <td className="py-2 pr-2">
+                              <td className="py-2 pr-3">
                                 <div className="flex min-w-0 items-center gap-2.5">
                                   <button
                                     type="button"
@@ -2565,14 +2848,29 @@ export function AssetLibrary({
                                       >
                                         {asset.title || asset.anchor_name || asset.file_name}
                                       </button>
-                                      {!asset.file_exists && (
-                                        <Badge className="h-5 shrink-0 border-transparent bg-amber-500/15 px-1.5 text-xs font-medium text-amber-700 shadow-none hover:bg-amber-500/15 dark:text-amber-300">
-                                          丢失
-                                        </Badge>
-                                      )}
                                     </div>
                                     <div className="flex items-center gap-2 truncate text-xs text-muted-foreground">
                                       <span className="truncate">{formatAssetSubtitle(asset)}</span>
+                                      {asset.status === 'writing' && (
+                                        <span className="shrink-0 font-medium text-emerald-700 @lg:hidden dark:text-emerald-400">
+                                          · 录制中
+                                        </span>
+                                      )}
+                                      {asset.status === 'processing' && (
+                                        <span className="shrink-0 font-mono text-sky-600 tabular-nums @lg:hidden dark:text-sky-400">
+                                          · 转 MP4 {asset.post_progress}%
+                                        </span>
+                                      )}
+                                      {isQueued && (
+                                        <span className="shrink-0 text-muted-foreground @lg:hidden">
+                                          · 排队中
+                                        </span>
+                                      )}
+                                      {!asset.file_exists && asset.status !== 'writing' && (
+                                        <span className="shrink-0 font-medium text-amber-700 @lg:hidden dark:text-amber-400">
+                                          · 丢失
+                                        </span>
+                                      )}
                                       <span className="hidden shrink-0 font-mono tabular-nums @xs:inline @md:hidden">
                                         · {formatAssetDate(asset)}
                                       </span>
@@ -2580,16 +2878,61 @@ export function AssetLibrary({
                                   </div>
                                 </div>
                               </td>
-                              <td className="hidden @lg:table-cell">
-                                <span className="font-mono text-xs text-muted-foreground">
-                                  {asset.container.toUpperCase()}
-                                </span>
+                              <td className="hidden pr-2 pl-1 @lg:table-cell">
+                                {asset.status === 'processing' ? (
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <span
+                                        data-testid={`asset-row-processing-${asset.id}`}
+                                        className="inline-flex items-center gap-1.5 whitespace-nowrap font-mono text-xs font-medium text-foreground tabular-nums"
+                                      >
+                                        <StatusDot tone="live" pulse />
+                                        <span>{asset.post_progress}%</span>
+                                      </span>
+                                    </TooltipTrigger>
+                                    <TooltipContent>
+                                      正在转为 MP4（{asset.post_progress}%）
+                                    </TooltipContent>
+                                  </Tooltip>
+                                ) : isQueued ? (
+                                  <span
+                                    data-testid={`asset-row-queued-${asset.id}`}
+                                    className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground"
+                                  >
+                                    <StatusDot tone="idle" />
+                                    <span>排队中</span>
+                                  </span>
+                                ) : asset.status === 'writing' ? (
+                                  <span
+                                    data-testid={`asset-row-writing-${asset.id}`}
+                                    className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                                  >
+                                    <StatusDot tone="recording" pulse />
+                                    <span>录制中</span>
+                                  </span>
+                                ) : !asset.file_exists ? (
+                                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-amber-700 dark:text-amber-400">
+                                    <StatusDot tone="warning" />
+                                    <span>丢失</span>
+                                  </span>
+                                ) : asset.status === 'corrupted' ? (
+                                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-red-700 dark:text-red-400">
+                                    <StatusDot tone="error" />
+                                    <span>异常</span>
+                                  </span>
+                                ) : (
+                                  <span className="font-mono text-xs text-muted-foreground">
+                                    {asset.container.toUpperCase()}
+                                  </span>
+                                )}
                               </td>
                               <td className="hidden text-center font-mono text-xs tabular-nums text-muted-foreground @3xl:table-cell">
                                 {resLabel || '--'}
                               </td>
                               <td className="hidden text-right font-mono text-xs tabular-nums text-muted-foreground @xl:table-cell">
-                                {formatDurationSec(asset.duration_sec)}
+                                {asset.status === 'writing' && asset.duration_sec <= 0
+                                  ? '--'
+                                  : formatDurationSec(asset.duration_sec)}
                               </td>
                               <td className="hidden text-right font-mono text-xs tabular-nums text-muted-foreground @2xl:table-cell">
                                 {formatBytes(asset.size_bytes)}

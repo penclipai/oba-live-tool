@@ -35,6 +35,7 @@ MANAGED_PART_SUFFIX = ".oba.part"
 MANAGED_CONCAT_SUFFIX = ".oba.concat.txt"
 PENDING_SRT_NOTICE = "伴随字幕暂未发布，将在下次扫描或重启时自动补齐"
 AUDIO_ONLY_CONTAINERS = {"mp3", "m4a"}
+REMUXABLE_CONTAINERS = frozenset({"ts", "flv", "mkv", "mov"})
 LIVE_THUMB_MIN_BYTES = 256 * 1024
 LIVE_THUMB_POLL_SEC = 3.0
 LIVE_THUMB_TIMEOUT_SEC = 6.0
@@ -540,6 +541,7 @@ class _PublishPlan:
     session_dir: str
     publish_dir: str
     created_at: float = 0.0
+    pending_remux: dict[str, Any] | None = None
     items: list[_PublishPlanItem] = field(default_factory=list)
 
 
@@ -1155,6 +1157,11 @@ class AssetStore:
                 session_dir=str(entry.get("session_dir", "")),
                 publish_dir=str(entry.get("publish_dir", "")),
                 created_at=float(entry.get("created_at", 0.0) or 0.0),
+                pending_remux=(
+                    dict(entry["pending_remux"])
+                    if isinstance(entry.get("pending_remux"), dict)
+                    else None
+                ),
                 items=parsed_items,
             )
         self._publish_journal = loaded
@@ -2062,18 +2069,146 @@ class AssetStore:
         with self._lock:
             jobs: list[tuple[str, bool, bool]] = []
             for asset_id, asset in self._assets.items():
-                if asset.status != "ready" or not asset.pending_remux or asset.container not in {"ts", "flv", "mkv"}:
+                if asset.status != "ready" or not asset.pending_remux:
+                    continue
+                container = (asset.container or "").strip().lower()
+                reencode_h264 = bool(asset.pending_remux.get("reencode_h264", False))
+                if not self._can_resume_pending_remux_container(container, reencode_h264):
                     continue
                 if self._is_busy_locked(asset_id, asset):
                     continue
-                if self._pick_intact_candidate(asset) is None:
+                if self._resolve_remux_source_path(asset) is None:
                     continue
                 jobs.append((
                     asset_id,
-                    bool(asset.pending_remux.get("reencode_h264", False)),
+                    reencode_h264,
                     bool(asset.pending_remux.get("delete_raw", True)),
                 ))
             return jobs
+
+    @staticmethod
+    def _can_resume_pending_remux_container(container: str, reencode_h264: bool) -> bool:
+        if container in REMUXABLE_CONTAINERS:
+            return True
+        return bool(
+            reencode_h264
+            and container not in AUDIO_ONLY_CONTAINERS
+            and container in CONTAINER_TO_FFMPEG_FORMAT
+        )
+
+    def set_assets_pending_remux(
+        self,
+        asset_ids: list[str],
+        pending: dict[str, Any] | None,
+    ) -> None:
+        normalized = (
+            {
+                "reencode_h264": bool(pending.get("reencode_h264", False)),
+                "delete_raw": bool(pending.get("delete_raw", True)),
+            }
+            if isinstance(pending, dict)
+            else None
+        )
+        with self._lock:
+            changed = False
+            now = time.time()
+            for raw_id in asset_ids:
+                aid = str(raw_id or "").strip()
+                if not aid:
+                    continue
+                asset = self._assets.get(aid)
+                if asset is None or asset.status == "processing":
+                    continue
+                container = (asset.container or "").strip().lower()
+                if normalized is not None and asset.status == "ready" and container in REMUXABLE_CONTAINERS:
+                    desired: dict[str, Any] | None = dict(normalized)
+                else:
+                    desired = None
+                if asset.pending_remux != desired:
+                    asset.pending_remux = desired
+                    asset.updated_at = now
+                    asset.version += 1
+                    changed = True
+            if changed:
+                self._save_locked()
+
+    def prepare_remux_batch(
+        self,
+        asset_ids: list[str],
+        *,
+        reencode_h264: bool = False,
+        delete_raw: bool = True,
+        already_queued: set[str] | None = None,
+    ) -> dict[str, Any]:
+        deduped_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in asset_ids:
+            aid = str(raw_id or "").strip()
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            deduped_ids.append(aid)
+
+        queued_set = set(already_queued) if already_queued else set()
+        queued_ids: list[str] = []
+        already_queued_ids: list[str] = []
+        skipped: list[dict[str, str]] = []
+
+        with self._lock:
+            now = time.time()
+            for aid in deduped_ids:
+                if self._shutdown_requested:
+                    skipped.append({"id": aid, "reason": "shutting_down"})
+                    continue
+                asset = self._assets.get(aid)
+                if asset is None:
+                    skipped.append({"id": aid, "reason": "not_found"})
+                    continue
+                if aid in queued_set:
+                    already_queued_ids.append(aid)
+                    continue
+                if self._is_busy_locked(aid, asset):
+                    skipped.append({"id": aid, "reason": "busy"})
+                    continue
+                container = (
+                    asset.container
+                    or (Path(asset.file_path).suffix.lstrip(".") if asset.file_path else "")
+                ).strip().lower()
+                if container in AUDIO_ONLY_CONTAINERS:
+                    skipped.append({"id": aid, "reason": "unsupported_container"})
+                    continue
+                if not reencode_h264:
+                    if container == "mp4":
+                        skipped.append({"id": aid, "reason": "already_mp4"})
+                        continue
+                    if container not in REMUXABLE_CONTAINERS:
+                        skipped.append({"id": aid, "reason": "unsupported_container"})
+                        continue
+                elif not container or container not in CONTAINER_TO_FFMPEG_FORMAT:
+                    skipped.append({"id": aid, "reason": "unsupported_container"})
+                    continue
+                if self._resolve_remux_source_path(asset) is None:
+                    skipped.append({"id": aid, "reason": "file_missing"})
+                    continue
+                asset.pending_remux = {
+                    "reencode_h264": bool(reencode_h264),
+                    "delete_raw": bool(delete_raw),
+                }
+                asset.post_error = ""
+                asset.updated_at = now
+                asset.version += 1
+                self._missing_ids.discard(aid)
+                queued_ids.append(aid)
+
+            if queued_ids:
+                self._save_locked()
+
+        return {
+            "ok": True,
+            "queued_ids": queued_ids,
+            "already_queued_ids": already_queued_ids,
+            "skipped": skipped,
+        }
 
     def _reconcile_publish_journal_locked(self) -> None:
         if not self._publish_journal:
@@ -2349,6 +2484,10 @@ class AssetStore:
                     except OSError:
                         pass
                     existing_asset.status = item_status
+                    if plan.pending_remux and item_status == "ready" and container.lower() in REMUXABLE_CONTAINERS:
+                        existing_asset.pending_remux = dict(plan.pending_remux)
+                    else:
+                        existing_asset.pending_remux = None
                     existing_asset.has_subtitles = final_srt is not None
                     existing_asset.subtitle_path = str(final_srt) if final_srt else ""
                     self._apply_extracted_thumb_locked(existing_asset, thumb)
@@ -2621,17 +2760,20 @@ class AssetStore:
             }
             for asset_id, asset in list(self._assets.items()):
                 if asset.status not in {"writing", "processing"}:
-                    if asset.status == "ready" and asset.pending_remux and asset.container in {"ts", "flv", "mkv"}:
-                        candidate = self._pick_intact_candidate(asset)
-                        if candidate is not None:
-                            self._missing_ids.discard(asset_id)
-                            pending_jobs.append((
-                                asset_id,
-                                bool(asset.pending_remux.get("reencode_h264", False)),
-                                bool(asset.pending_remux.get("delete_raw", True)),
-                            ))
-                        else:
-                            self._missing_ids.add(asset_id)
+                    if asset.status == "ready" and asset.pending_remux:
+                        container = (asset.container or "").strip().lower()
+                        reencode_h264 = bool(asset.pending_remux.get("reencode_h264", False))
+                        if self._can_resume_pending_remux_container(container, reencode_h264):
+                            candidate = self._resolve_remux_source_path(asset)
+                            if candidate is not None:
+                                self._missing_ids.discard(asset_id)
+                                pending_jobs.append((
+                                    asset_id,
+                                    reencode_h264,
+                                    bool(asset.pending_remux.get("delete_raw", True)),
+                                ))
+                            else:
+                                self._missing_ids.add(asset_id)
                     continue
                 if asset_id in active_publish_asset_ids:
                     continue
@@ -2663,6 +2805,11 @@ class AssetStore:
                             staged_media = []
                     if staged_media:
                         now_ts = time.time()
+                        orig_pending_remux = (
+                            dict(asset.pending_remux)
+                            if isinstance(asset.pending_remux, dict)
+                            else None
+                        )
                         for idx, staged in enumerate(staged_media):
                             final_file, final_srt = self._publish_staged_file(
                                 staged, publish_dir, asset_id=asset_id
@@ -2716,6 +2863,19 @@ class AssetStore:
                             except OSError:
                                 pass
                             target_asset.status = item_status
+                            if (
+                                orig_pending_remux
+                                and item_status == "ready"
+                                and container.lower() in REMUXABLE_CONTAINERS
+                            ):
+                                target_asset.pending_remux = dict(orig_pending_remux)
+                                pending_jobs.append((
+                                    target_id,
+                                    bool(orig_pending_remux.get("reencode_h264", False)),
+                                    bool(orig_pending_remux.get("delete_raw", True)),
+                                ))
+                            else:
+                                target_asset.pending_remux = None
                             target_asset.has_subtitles = final_srt is not None
                             target_asset.subtitle_path = str(final_srt) if final_srt else ""
                             self._apply_extracted_thumb_locked(target_asset, thumb)
@@ -2755,12 +2915,19 @@ class AssetStore:
                                 asset.thumb_path = str(thumb)
                                 asset.has_thumb = True
                         self._missing_ids.discard(asset_id)
-                        if asset.pending_remux and asset.container in {"ts", "flv", "mkv"}:
-                            pending_jobs.append((
-                                asset_id,
-                                bool(asset.pending_remux.get("reencode_h264", False)),
-                                bool(asset.pending_remux.get("delete_raw", True)),
-                            ))
+                        if asset.pending_remux:
+                            reencode_h264 = bool(asset.pending_remux.get("reencode_h264", False))
+                            if self._can_resume_pending_remux_container(
+                                (asset.container or "").strip().lower(),
+                                reencode_h264,
+                            ):
+                                pending_jobs.append((
+                                    asset_id,
+                                    reencode_h264,
+                                    bool(asset.pending_remux.get("delete_raw", True)),
+                                ))
+                            else:
+                                asset.pending_remux = None
                     except Exception:
                         asset.status = "corrupted"
                         asset.pending_remux = None
@@ -2836,6 +3003,19 @@ class AssetStore:
                     return path
         return None
 
+    @staticmethod
+    def _resolve_remux_source_path(asset: MediaAsset) -> Path | None:
+        for raw in (asset.raw_path, asset.file_path):
+            if not raw:
+                continue
+            path = Path(raw)
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    return path
+            except OSError:
+                continue
+        return None
+
     def begin_writing_asset(
         self,
         *,
@@ -2846,6 +3026,7 @@ class AssetStore:
         file_path: Path,
         container: str,
         subtitle_path: Path | None = None,
+        pending_remux: dict[str, Any] | None = None,
     ) -> MediaAsset:
         now = time.time()
         asset = MediaAsset(
@@ -2860,6 +3041,7 @@ class AssetStore:
             has_subtitles=False,
             container=container.lower(),
             status="writing",
+            pending_remux=dict(pending_remux) if isinstance(pending_remux, dict) else None,
             created_at=now,
             updated_at=now,
         )
@@ -2901,7 +3083,8 @@ class AssetStore:
 
         now = time.time()
         plan: _PublishPlan | None = None
-        primary_snapshot: tuple[str, str, str, str, int, float, float, float, int, int, str, bool, str, bool, str, str, float, int] | None = None
+        primary_pending_remux: dict[str, Any] | None = None
+        primary_snapshot: tuple[str, str, str, str, int, float, float, float, int, int, str, bool, str, bool, str, str, float, dict[str, Any] | None] | None = None
         with self._lock:
             primary = self._assets.get(primary_asset_id)
             if primary is None:
@@ -2921,6 +3104,9 @@ class AssetStore:
                 self._unlink_thumb_file(primary_asset_id, discarded_thumb)
                 return []
 
+            primary_pending_remux = (
+                dict(primary.pending_remux) if isinstance(primary.pending_remux, dict) else None
+            )
             primary_snapshot = (
                 primary.file_path,
                 primary.raw_path,
@@ -2939,7 +3125,7 @@ class AssetStore:
                 primary.thumb_path,
                 primary.post_error,
                 primary.updated_at,
-                0,
+                dict(primary_pending_remux) if primary_pending_remux is not None else None,
             )
 
             if publish_dir is not None:
@@ -2974,6 +3160,7 @@ class AssetStore:
                     session_dir=str(session_dir) if session_dir is not None else "",
                     publish_dir=str(publish_dir),
                     created_at=now,
+                    pending_remux=dict(primary_pending_remux) if primary_pending_remux is not None else None,
                     items=plan_items,
                 )
                 self._publish_journal[plan_id] = plan
@@ -3090,6 +3277,14 @@ class AssetStore:
                     except OSError:
                         pass
                     asset.status = status
+                    if (
+                        primary_pending_remux
+                        and status == "ready"
+                        and container.lower() in REMUXABLE_CONTAINERS
+                    ):
+                        asset.pending_remux = dict(primary_pending_remux)
+                    else:
+                        asset.pending_remux = None
                     asset.has_subtitles = has_srt
                     asset.subtitle_path = str(srt_candidate) if (has_srt and srt_candidate is not None) else ""
                     self._apply_extracted_thumb_locked(asset, thumb_path)
@@ -3124,8 +3319,13 @@ class AssetStore:
                                 asset.thumb_path,
                                 asset.post_error,
                                 asset.updated_at,
-                                _,
+                                prev_pending_snap,
                             ) = primary_snapshot
+                            asset.pending_remux = (
+                                dict(prev_pending_snap)
+                                if isinstance(prev_pending_snap, dict)
+                                else None
+                            )
                         if was_missing:
                             self._missing_ids.add(target_id)
                         raise
@@ -3176,8 +3376,8 @@ class AssetStore:
                 raise AssetNotFoundError(f"找不到素材：{asset_id}")
             if self._is_busy_locked(asset_id, asset):
                 raise AssetBusyError("素材当前正在占用中，无法转封装。")
-            src_path = Path(asset.raw_path or asset.file_path)
-            if not src_path.is_file() or src_path.stat().st_size <= 0:
+            src_path = self._resolve_remux_source_path(asset)
+            if src_path is None:
                 raise RuntimeError("原始录制文件不存在或为空。")
             if reencode_h264 and src_path.suffix.lower() == ".mp4":
                 desired_name = f"{src_path.stem}_h264.mp4"
@@ -3223,13 +3423,22 @@ class AssetStore:
                         "-progress",
                         "pipe:1",
                         "-nostats",
+                    ]
+                    if src_path.suffix.lower() == ".ts":
+                        command.extend([
+                            "-fflags",
+                            "+genpts+discardcorrupt",
+                            "-err_detect",
+                            "ignore_err",
+                        ])
+                    command.extend([
                         "-i",
                         str(src_path),
                         "-map",
                         "0:v?",
                         "-map",
                         "0:a?",
-                    ]
+                    ])
                     if reencode_h264:
                         command.extend([
                             "-c:v",
@@ -3298,6 +3507,8 @@ class AssetStore:
                     with self._lock:
                         published = self._assets[asset_id]
                         published.file_path = str(target_path)
+                        if not delete_raw and _norm_key(src_path) != _norm_key(target_path):
+                            published.raw_path = str(src_path)
                         published.container = "mp4"
                         published.codec = meta["codec"] or published.codec
                         published.width = meta["width"]
@@ -3320,16 +3531,27 @@ class AssetStore:
                         self._missing_ids.discard(asset_id)
                         self._save_locked()
 
-                    if delete_raw and _norm_key(src_path) != _norm_key(target_path) and src_path.is_file():
-                        try:
-                            src_path.unlink()
+                    if delete_raw and _norm_key(src_path) != _norm_key(target_path):
+                        if src_path.is_file():
+                            try:
+                                src_path.unlink()
+                                with self._lock:
+                                    if asset_id in self._assets:
+                                        self._assets[asset_id].raw_path = ""
+                                        self._assets[asset_id].version += 1
+                                        self._save_locked()
+                            except OSError:
+                                with self._lock:
+                                    if asset_id in self._assets and not self._assets[asset_id].raw_path:
+                                        self._assets[asset_id].raw_path = str(src_path)
+                                        self._assets[asset_id].version += 1
+                                        self._save_locked()
+                        else:
                             with self._lock:
-                                if asset_id in self._assets:
+                                if asset_id in self._assets and self._assets[asset_id].raw_path:
                                     self._assets[asset_id].raw_path = ""
                                     self._assets[asset_id].version += 1
                                     self._save_locked()
-                        except OSError:
-                            pass
 
                     with self._lock:
                         return self._serialize_asset_locked(self._assets[asset_id])

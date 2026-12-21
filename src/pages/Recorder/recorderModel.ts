@@ -10,6 +10,7 @@ import type {
   RecorderRoomTask,
   RecorderServiceStatus,
   RecorderSnapshot,
+  RemuxBatchResult,
   UnmanagedAssetsInfo,
 } from 'shared/electron-api'
 import { detectRelayPlatform } from '../Relay/platformMatcher'
@@ -764,7 +765,12 @@ export function shouldCommitWritingPreviewSeek(
 }
 
 export type WritingPreviewRestartReason =
-  'seek' | 'refresh' | 'jump' | 'retry' | 'segment' | 'initial'
+  | 'seek'
+  | 'refresh'
+  | 'jump'
+  | 'retry'
+  | 'segment'
+  | 'initial'
 
 export function shouldResumeWritingPreviewAfterRestart(
   wasPlaying: boolean,
@@ -788,4 +794,104 @@ const WRITING_PREVIEW_SEEK_KEYS = new Set([
 
 export function isWritingPreviewSeekKey(key: string): boolean {
   return WRITING_PREVIEW_SEEK_KEYS.has(key)
+}
+
+export const REMUXABLE_VIDEO_CONTAINERS = new Set(['ts', 'flv', 'mkv', 'mov'])
+export const AUDIO_ONLY_CONTAINERS = new Set(['mp3', 'm4a'])
+
+export function canRemuxAssetToMp4(
+  asset: Pick<MediaAsset, 'container' | 'status' | 'file_exists'>,
+  reencodeH264 = false,
+  isQueued = false,
+): boolean {
+  if (
+    isQueued ||
+    !asset.file_exists ||
+    asset.status === 'writing' ||
+    asset.status === 'processing'
+  ) {
+    return false
+  }
+  const c = (asset.container || '').trim().toLowerCase()
+  if (!c || AUDIO_ONLY_CONTAINERS.has(c)) {
+    return false
+  }
+  if (!reencodeH264) {
+    return REMUXABLE_VIDEO_CONTAINERS.has(c)
+  }
+  return true
+}
+
+export function selectConvertibleAssets(
+  assets: MediaAsset[],
+  reencodeH264 = false,
+  queuedRemuxIds?: ReadonlySet<string>,
+): MediaAsset[] {
+  return assets.filter(asset =>
+    canRemuxAssetToMp4(asset, reencodeH264, queuedRemuxIds?.has(asset.id) ?? false),
+  )
+}
+
+export function selectLeftoverTsAssets(
+  assets: MediaAsset[],
+  queuedRemuxIds?: ReadonlySet<string>,
+): MediaAsset[] {
+  return assets.filter(
+    asset =>
+      (asset.container || '').trim().toLowerCase() === 'ts' &&
+      canRemuxAssetToMp4(asset, false, queuedRemuxIds?.has(asset.id) ?? false),
+  )
+}
+
+export function leftoverTsBannerKey(tsAssets: MediaAsset[]): string {
+  return tsAssets
+    .map(asset => asset.id)
+    .sort()
+    .join('|')
+}
+
+export function formatRemuxQueueToast(res: RemuxBatchResult): {
+  tone: 'success' | 'info' | 'error'
+  message: string
+} {
+  if (!res.ok) {
+    return {
+      tone: 'error',
+      message: res.error || '提交 MP4 转换队列失败',
+    }
+  }
+  const queued = res.queuedIds.length
+  const already = res.alreadyQueuedIds.length
+  const skipped = res.skipped.length
+
+  if (queued > 0) {
+    const extras: string[] = []
+    if (already > 0) extras.push(`${already} 项已在队列`)
+    if (skipped > 0) extras.push(`跳过 ${skipped} 项`)
+    const suffix = extras.length > 0 ? `（${extras.join('，')}）` : ''
+    return {
+      tone: 'success',
+      message: `已加入 MP4 转换队列（${queued} 项），后台转换中${suffix}`,
+    }
+  }
+
+  if (already > 0) {
+    const suffix = skipped > 0 ? `，另有 ${skipped} 项不可转换已跳过` : ''
+    return {
+      tone: 'info',
+      message: `${already} 项素材已在 MP4 转换队列中${suffix}`,
+    }
+  }
+
+  if (skipped > 0) {
+    return {
+      tone: 'info',
+      message: `选中素材暂不可转换为 MP4（已跳过 ${skipped} 项）`,
+    }
+  }
+
+  return {
+    tone: 'info',
+    message: '没有需要转换为 MP4 的素材',
+  }
 }

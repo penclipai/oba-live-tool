@@ -71,6 +71,10 @@ export function setupRecorderIpcHandlers() {
     return videoRecorderService.remuxAsset(payload)
   })
 
+  typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.remuxAssets, (_, payload) => {
+    return videoRecorderService.remuxAssets(payload)
+  })
+
   typedIpcMainHandle(IPC_CHANNELS.tasks.recorder.deleteAsset, (_, id, trashFile, permanent) => {
     return videoRecorderService.deleteAsset(id, trashFile, permanent)
   })

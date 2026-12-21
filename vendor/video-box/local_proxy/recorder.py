@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -20,6 +21,8 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from local_proxy.assets import (
+    REMUXABLE_CONTAINERS,
+    AssetBusyError,
     AssetStore,
     MediaAsset,
     _hidden_subprocess_kwargs,
@@ -247,6 +250,15 @@ class _ActiveCapture:
     fallback_commands: list[tuple[str, list[str]]] = field(default_factory=list)
 
 
+@dataclass
+class _RemuxJob:
+    asset_id: str
+    reencode_h264: bool = False
+    delete_raw: bool = True
+    room_id: str = ""
+    source: str = "auto"
+
+
 class RecorderManager:
     """Multi-room live capture scheduler, FFmpeg process manager, and event bus."""
 
@@ -290,6 +302,9 @@ class RecorderManager:
         self._active_captures: dict[str, _ActiveCapture] = {}
         self._capture_threads: dict[str, threading.Thread] = {}
         self._post_threads: set[threading.Thread] = set()
+        self._remux_queue: deque[_RemuxJob] = deque()
+        self._queued_remux_ids: set[str] = set()
+        self._remux_worker: threading.Thread | None = None
         self._monitor_heartbeat_at: float = 0.0
         self._monitor_error: str = ""
         self._room_fail_counts: dict[str, int] = {}
@@ -327,6 +342,9 @@ class RecorderManager:
             self._active_probes.clear()
             self._starting_rooms.clear()
             self._active_captures.clear()
+            self._remux_queue.clear()
+            self._queued_remux_ids.clear()
+            self._remux_worker = None
             self._monitor_heartbeat_at = 0.0
             self._monitor_error = ""
             self._room_fail_counts.clear()
@@ -551,6 +569,10 @@ class RecorderManager:
         with self._lock:
             return len(self._active_captures) + len(self._starting_rooms)
 
+    def active_post_process_count(self) -> int:
+        with self._lock:
+            return max(self._assets.active_processing_count(), len(self._queued_remux_ids))
+
     def watched_room_count(self) -> int:
         with self._lock:
             return sum(1 for task in self.tasks.values() if task.monitor_enabled or task.notify_enabled)
@@ -575,7 +597,7 @@ class RecorderManager:
         """Atomically enter shutting-down state only when no capture or post-process is active."""
         with self._lock:
             active_rec = len(self._active_captures) + len(self._starting_rooms)
-            active_post = self._assets.active_processing_count()
+            active_post = self.active_post_process_count()
             if active_rec > 0 or active_post > 0:
                 return False, active_rec, active_post
             self._shutting_down = True
@@ -602,16 +624,7 @@ class RecorderManager:
         recovered = self._assets.reconcile_on_startup(self._assets.all_directory_paths())
         pending_remux_jobs = self._assets.pop_pending_remux_jobs()
         if pending_remux_jobs:
-            t = threading.Thread(
-                target=self._run_pending_remux_jobs,
-                args=(pending_remux_jobs,),
-                name="recorder-resume-remux",
-                daemon=True,
-            )
-            with self._lock:
-                if not self._shutting_down:
-                    self._post_threads.add(t)
-                    t.start()
+            self._enqueue_remux_jobs(pending_remux_jobs, source="resume")
         if should_resume:
             self.set_monitor(True)
         return recovered
@@ -629,7 +642,7 @@ class RecorderManager:
                 )
                 tasks_list.append(item)
             active_rec = len(self._active_captures)
-            active_post = self._assets.active_processing_count()
+            active_post = self.active_post_process_count()
             return {
                 "service_id": "oba-video-recorder",
                 "protocol_version": 1,
@@ -639,6 +652,7 @@ class RecorderManager:
                 "monitor_error": self._monitor_error,
                 "active_recordings": active_rec,
                 "active_post_processes": active_post,
+                "queued_remux_ids": sorted(self._queued_remux_ids),
                 "asset_count": self._assets.count(),
                 "assets_revision": self._assets.assets_revision(),
                 "directory_count": counts["directory_count"],
@@ -1433,6 +1447,19 @@ class RecorderManager:
 
                 asset: MediaAsset | None = None
                 try:
+                    remux_pref = (
+                        current.auto_remux_mp4
+                        if current.auto_remux_mp4 is not None
+                        else self.settings.auto_remux_mp4
+                    )
+                    initial_pending_remux = (
+                        {
+                            "reencode_h264": bool(self.settings.remux_reencode_h264),
+                            "delete_raw": bool(self.settings.delete_raw_after_remux),
+                        }
+                        if (remux_pref and final_fmt.lower() in REMUXABLE_CONTAINERS)
+                        else None
+                    )
                     asset = self._assets.begin_writing_asset(
                         room_id=task_id,
                         platform=platform,
@@ -1441,6 +1468,7 @@ class RecorderManager:
                         file_path=primary_path,
                         container=final_fmt,
                         subtitle_path=srt_path,
+                        pending_remux=initial_pending_remux,
                     )
                     capture_ctx.asset_id = asset.id
                     capture_ctx.process = process
@@ -1948,8 +1976,6 @@ class RecorderManager:
 
         for ctx in captures:
             ctx.stop_requested = True
-            if shutdown:
-                ctx.skip_remux = True
             ctx.stop_event.set()
 
         if captures:
@@ -2230,6 +2256,7 @@ class RecorderManager:
         corrupted_assets = [item for item in published if item.status == "corrupted"]
 
         should_remux = False
+        keep_pending_remux = False
         reencode_h264 = False
         delete_raw = True
         preserved_hint = (
@@ -2284,19 +2311,26 @@ class RecorderManager:
                         if (not self._shutting_down and self.monitor_running and task.monitor_enabled)
                         else "idle"
                     )
-                remux_pref = task.auto_remux_mp4 if task.auto_remux_mp4 is not None else self.settings.auto_remux_mp4
-                reencode_h264 = self.settings.remux_reencode_h264
-                delete_raw = self.settings.delete_raw_after_remux
-                disk_after = self.disk_status(ctx.publish_dir or ctx.output_dir)
-                should_remux = bool(
-                    finish_exc is None
-                    and ready_assets
-                    and remux_pref
-                    and not ctx.skip_remux
-                    and not self._shutting_down
-                    and not disk_after["disk_low"]
-                    and disk_after["disk_state"] != "unavailable"
-                )
+            remux_pref = (
+                task.auto_remux_mp4
+                if (task is not None and task.auto_remux_mp4 is not None)
+                else self.settings.auto_remux_mp4
+            )
+            reencode_h264 = bool(self.settings.remux_reencode_h264)
+            delete_raw = bool(self.settings.delete_raw_after_remux)
+            keep_pending_remux = bool(
+                finish_exc is None
+                and ready_assets
+                and remux_pref
+                and not ctx.skip_remux
+            )
+            disk_after = self.disk_status(ctx.publish_dir or ctx.output_dir)
+            should_remux = bool(
+                keep_pending_remux
+                and not self._shutting_down
+                and not disk_after["disk_low"]
+                and disk_after["disk_state"] != "unavailable"
+            )
 
         if finish_exc is not None:
             err_msg = f"保存素材索引失败，原视频文件已保留（{preserved_hint}）：{finish_exc}"
@@ -2326,22 +2360,33 @@ class RecorderManager:
                 room_id=task_id,
                 asset_id=first.id,
             )
-            if should_remux:
-                remux_targets = [
-                    item.id
-                    for item in ready_assets
-                    if item.container in {"ts", "flv", "mkv"}
-                ]
-                if remux_targets:
-                    t = threading.Thread(
-                        target=self._run_remux_batch,
-                        args=(remux_targets, reencode_h264, delete_raw, task_id),
-                        daemon=True,
-                    )
-                    with self._lock:
-                        self._post_threads.add(t)
-                    t.start()
-        elif corrupted_assets or (not ctx.skip_remux and (stderr_text or (not ctx.stop_requested and returncode != 0))):
+            ready_ids = [item.id for item in ready_assets]
+            remux_targets = [
+                item.id
+                for item in ready_assets
+                if (item.container or "").strip().lower() in REMUXABLE_CONTAINERS
+            ]
+            if keep_pending_remux and remux_targets:
+                self._assets.set_assets_pending_remux(
+                    remux_targets,
+                    {
+                        "reencode_h264": reencode_h264,
+                        "delete_raw": delete_raw,
+                    },
+                )
+            else:
+                self._assets.set_assets_pending_remux(ready_ids, None)
+            if should_remux and remux_targets:
+                self._enqueue_remux_jobs(
+                    [(aid, reencode_h264, delete_raw) for aid in remux_targets],
+                    room_id=task_id,
+                    source="auto",
+                )
+        elif corrupted_assets or (
+            not ctx.skip_remux
+            and not self._shutting_down
+            and (stderr_text or (not ctx.stop_requested and returncode != 0))
+        ):
             err_msg = stderr_text[:200] if stderr_text else (
                 "录制文件损坏，无法解析有效音视频流。"
                 if corrupted_assets
@@ -2369,49 +2414,148 @@ class RecorderManager:
                     room_name=task_name,
                 )
 
+    def _enqueue_remux_jobs(
+        self,
+        jobs: list[tuple[str, bool, bool]],
+        *,
+        room_id: str = "",
+        source: str = "auto",
+    ) -> list[str]:
+        added_ids: list[str] = []
+        with self._lock:
+            if self._shutting_down:
+                return []
+            for asset_id, reencode_h264, delete_raw in jobs:
+                aid = str(asset_id or "").strip()
+                if not aid or aid in self._queued_remux_ids:
+                    continue
+                self._queued_remux_ids.add(aid)
+                self._remux_queue.append(
+                    _RemuxJob(
+                        asset_id=aid,
+                        reencode_h264=bool(reencode_h264),
+                        delete_raw=bool(delete_raw),
+                        room_id=room_id,
+                        source=source,
+                    )
+                )
+                added_ids.append(aid)
+            if added_ids and (self._remux_worker is None or not self._remux_worker.is_alive()):
+                worker = threading.Thread(
+                    target=self._remux_worker_loop,
+                    name="recorder-remux-worker",
+                    daemon=True,
+                )
+                self._remux_worker = worker
+                self._post_threads.add(worker)
+                worker.start()
+        return added_ids
+
+    def _remux_worker_loop(self) -> None:
+        current = threading.current_thread()
+        try:
+            while True:
+                with self._lock:
+                    if self._shutting_down or not self._remux_queue:
+                        if self._shutting_down:
+                            while self._remux_queue:
+                                dropped = self._remux_queue.popleft()
+                                self._queued_remux_ids.discard(dropped.asset_id)
+                        if self._remux_worker is current:
+                            self._remux_worker = None
+                        self._post_threads.discard(current)
+                        return
+                    job = self._remux_queue.popleft()
+                try:
+                    self._execute_remux_job(job)
+                finally:
+                    with self._lock:
+                        self._queued_remux_ids.discard(job.asset_id)
+        finally:
+            with self._lock:
+                if self._remux_worker is current:
+                    self._remux_worker = None
+                self._post_threads.discard(current)
+
+    def _execute_remux_job(self, job: _RemuxJob) -> None:
+        with self._lock:
+            if self._shutting_down:
+                return
+        target_dir = self._assets.get_asset_output_dir(job.asset_id)
+        if target_dir is None:
+            return
+        disk_now = self.disk_status(target_dir)
+        if disk_now["disk_low"] or disk_now["disk_state"] == "unavailable":
+            if job.source == "resume":
+                self.log("warn", f"目标磁盘 ({target_dir}) 空间不足或暂不可用，暂缓恢复未完成的 MP4 转封装任务。")
+            else:
+                self.log(
+                    "warn",
+                    f"目标磁盘 ({target_dir}) 空间不足或暂不可用，跳过自动转封装并保留原文件。",
+                    job.room_id,
+                )
+            return
+        try:
+            result = self._assets.remux_asset_to_mp4(
+                job.asset_id,
+                reencode_h264=job.reencode_h264,
+                delete_raw=job.delete_raw,
+            )
+            file_name = Path(result["file_path"]).name
+            if job.source == "resume":
+                self.log("info", f"已自动续传完成 MP4 转封装：{file_name}。")
+            elif job.source == "manual":
+                self.log("info", f"已完成批量 MP4 转封装：{file_name}。", job.room_id)
+            else:
+                self.log("info", f"已自动转封装为 MP4：{file_name}。", job.room_id)
+            self.emit_event(
+                "remux_finished",
+                "MP4 转封装完成",
+                f"{result.get('anchor_name', '')} 已生成可剪辑 MP4。",
+                room_id=job.room_id or str(result.get("room_id", "")),
+                asset_id=job.asset_id,
+            )
+        except Exception as exc:
+            if job.source == "resume":
+                self.log("warn", f"自动恢复 MP4 转封装未完成，已保留原文件：{exc}")
+            else:
+                self.log("error", f"MP4 转封装失败，已保留原文件：{exc}", job.room_id)
+
+    def enqueue_remux_batch(
+        self,
+        asset_ids: list[str],
+        *,
+        reencode_h264: bool = False,
+        delete_raw: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._shutting_down:
+                raise AssetBusyError("录制服务正在退出，无法新建转封装任务。")
+            result = self._assets.prepare_remux_batch(
+                asset_ids,
+                reencode_h264=reencode_h264,
+                delete_raw=delete_raw,
+                already_queued=set(self._queued_remux_ids),
+            )
+            queued_ids = list(result["queued_ids"])
+            if queued_ids:
+                self._enqueue_remux_jobs(
+                    [(aid, bool(reencode_h264), bool(delete_raw)) for aid in queued_ids],
+                    source="manual",
+                )
+        if queued_ids or result["already_queued_ids"] or result["skipped"]:
+            self.log(
+                "info",
+                f"批量转封装入队：新增 {len(queued_ids)} 个，已在队列 {len(result['already_queued_ids'])} 个，跳过 {len(result['skipped'])} 个。",
+            )
+        return result
+
     def resume_pending_remux_jobs(self) -> int:
         jobs = self._assets.collect_resumable_pending_remux_jobs()
         if not jobs:
             return 0
-        with self._lock:
-            if self._shutting_down:
-                return 0
-            t = threading.Thread(
-                target=self._run_pending_remux_jobs,
-                args=(jobs,),
-                name="recorder-resume-remux",
-                daemon=True,
-            )
-            self._post_threads.add(t)
-            t.start()
-        return len(jobs)
-
-    def _run_pending_remux_jobs(self, jobs: list[tuple[str, bool, bool]]) -> None:
-        try:
-            for asset_id, reencode_h264, delete_raw in jobs:
-                with self._lock:
-                    if self._shutting_down:
-                        return
-                target_dir = self._assets.get_asset_output_dir(asset_id)
-                if target_dir is None:
-                    continue
-                disk_now = self.disk_status(target_dir)
-                if disk_now["disk_low"] or disk_now["disk_state"] == "unavailable":
-                    self.log("warn", f"目标磁盘 ({target_dir}) 空间不足或暂不可用，暂缓恢复未完成的 MP4 转封装任务。")
-                    continue
-                try:
-                    result = self._assets.remux_asset_to_mp4(
-                        asset_id,
-                        reencode_h264=reencode_h264,
-                        delete_raw=delete_raw,
-                    )
-                    self.log("info", f"已自动续传完成 MP4 转封装：{Path(result['file_path']).name}。")
-                except Exception as exc:
-                    self.log("warn", f"自动恢复 MP4 转封装未完成，已保留原文件：{exc}")
-        finally:
-            current = threading.current_thread()
-            with self._lock:
-                self._post_threads.discard(current)
+        queued = self._enqueue_remux_jobs(jobs, source="resume")
+        return len(queued)
 
     def _run_remux_batch(
         self,
@@ -2425,28 +2569,15 @@ class RecorderManager:
                 with self._lock:
                     if self._shutting_down:
                         return
-                target_dir = self._assets.get_asset_output_dir(asset_id)
-                if target_dir is not None:
-                    disk_now = self.disk_status(target_dir)
-                    if disk_now["disk_low"] or disk_now["disk_state"] == "unavailable":
-                        self.log("warn", f"目标磁盘 ({target_dir}) 空间不足或暂不可用，跳过自动转封装并保留原文件。", room_id)
-                        continue
-                try:
-                    result = self._assets.remux_asset_to_mp4(
-                        asset_id,
+                self._execute_remux_job(
+                    _RemuxJob(
+                        asset_id=asset_id,
                         reencode_h264=reencode_h264,
                         delete_raw=delete_raw,
-                    )
-                    self.log("info", f"已自动转封装为 MP4：{Path(result['file_path']).name}。", room_id)
-                    self.emit_event(
-                        "remux_finished",
-                        "MP4 转封装完成",
-                        f"{result.get('anchor_name', '')} 已生成可剪辑 MP4。",
                         room_id=room_id,
-                        asset_id=asset_id,
+                        source="auto",
                     )
-                except Exception as exc:
-                    self.log("error", f"MP4 转封装失败，已保留原文件：{exc}", room_id)
+                )
         finally:
             current = threading.current_thread()
             with self._lock:

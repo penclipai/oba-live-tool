@@ -48,13 +48,15 @@ import { Textarea } from '@/components/ui/textarea'
 import { type PlaybackRate, useRecorderStore } from '@/hooks/useRecorderStore'
 import { useToast } from '@/hooks/useToast'
 import { cn } from '@/lib/utils'
-import { MoveAssetsDialog, TextPromptDialog } from './AssetDialogs'
+import { MoveAssetsDialog, RemuxOptionsPopover, TextPromptDialog } from './AssetDialogs'
 import {
   buildWritingPreviewSrc,
   buildWritingPreviewStatusUrl,
+  canRemuxAssetToMp4,
   formatAssetDateFull,
   formatBytes,
   formatDurationSec,
+  formatRemuxQueueToast,
   formatTimecode,
   isHevcCodec,
   isWritingPreviewSeekKey,
@@ -83,6 +85,8 @@ interface AssetInspectorSheetProps {
   allAssets: MediaAsset[]
   directories: AssetDirectoryInfo[]
   mediaBaseUrl: string
+  defaultDeleteRawAfterRemux?: boolean
+  queuedRemuxIds?: string[]
   onOpenChange: (open: boolean) => void
   onSelectAsset: (asset: MediaAsset) => void
   onChanged: (nextAsset?: MediaAsset | null) => Promise<void>
@@ -108,6 +112,8 @@ export function AssetInspectorSheet({
   allAssets,
   directories,
   mediaBaseUrl,
+  defaultDeleteRawAfterRemux = true,
+  queuedRemuxIds = [],
   onOpenChange,
   onSelectAsset,
   onChanged,
@@ -144,6 +150,7 @@ export function AssetInspectorSheet({
   const [permanentDeleteOpen, setPermanentDeleteOpen] = useState(false)
   const [renameOpen, setRenameOpen] = useState(false)
   const [moveOpen, setMoveOpen] = useState(false)
+  const [remuxPopoverMode, setRemuxPopoverMode] = useState<'lossless' | 'h264' | null>(null)
   const [previewNonce, setPreviewNonce] = useState(0)
   const [previewStartSec, setPreviewStartSec] = useState(0)
   const [previewReady, setPreviewReady] = useState(false)
@@ -189,6 +196,7 @@ export function AssetInspectorSheet({
     setTrimTitle('')
     setCues([])
     setPendingDeleteCommit(null)
+    setRemuxPopoverMode(null)
     setPreviewNonce(0)
     setPreviewStartSec(0)
     setPreviewReady(false)
@@ -411,7 +419,7 @@ export function AssetInspectorSheet({
       (asset.status === 'ready' && asset.file_exists) || asset.status === 'writing'
     if (!canUsePlayer) return
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (renameOpen || moveOpen || deleteOpen) return
+      if (renameOpen || moveOpen || deleteOpen || remuxPopoverMode !== null) return
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -461,6 +469,7 @@ export function AssetInspectorSheet({
     renameOpen,
     moveOpen,
     deleteOpen,
+    remuxPopoverMode,
     activeMediaEl,
     markInPoint,
     markOutPoint,
@@ -586,21 +595,32 @@ export function AssetInspectorSheet({
     }
   }
 
-  const handleRemux = async (reencodeH264: boolean) => {
-    if (!asset) return
+  const handleConfirmRemux = async ({
+    ids,
+    deleteRaw,
+    reencodeH264,
+  }: {
+    ids: string[]
+    deleteRaw: boolean
+    reencodeH264: boolean
+  }): Promise<boolean> => {
+    if (!asset || ids.length === 0) return false
     setBusyAction(reencodeH264 ? 'h264' : 'remux')
     try {
-      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.remuxAsset, {
-        id: asset.id,
+      const res = await window.ipcRenderer.invoke(IPC_CHANNELS.tasks.recorder.remuxAssets, {
+        ids,
         reencode_h264: reencodeH264,
-        delete_raw: false,
+        delete_raw: deleteRaw,
       })
-      if (!res.ok) {
-        toast.error(res.error || '格式转换失败')
-        return
+      const feedback = formatRemuxQueueToast(res)
+      if (feedback.tone === 'error') {
+        toast.error(feedback.message)
+        return false
       }
-      toast.success(reencodeH264 ? '已转为兼容性 H.264 MP4' : '已完成无损封装 MP4')
-      await onChanged(res.asset)
+      toast.success(feedback.message)
+      setRemuxPopoverMode(null)
+      await onChanged(asset)
+      return true
     } finally {
       setBusyAction(null)
     }
@@ -716,7 +736,12 @@ export function AssetInspectorSheet({
   const posterSrc = asset?.thumb_url
     ? `${mediaBaseUrl}${asset.thumb_url.replace(/^\//, '')}`
     : undefined
-  const isBusyAsset = asset ? asset.status === 'writing' || asset.status === 'processing' : false
+  const isQueuedRemux = Boolean(
+    asset && asset.status !== 'processing' && queuedRemuxIds.includes(asset.id),
+  )
+  const isBusyAsset = asset
+    ? asset.status === 'writing' || asset.status === 'processing' || isQueuedRemux
+    : false
   const isWritingPreview = asset?.status === 'writing'
   const displayDuration = isWritingPreview
     ? writingPreviewDisplayDuration(recordedDuration, previewDuration, asset?.duration_sec || 0)
@@ -1417,6 +1442,55 @@ export function AssetInspectorSheet({
                     </SheetSection>
 
                     <SheetSection icon={HardDrive} title="磁盘位置与文件管理">
+                      {asset.status === 'processing' && (
+                        <div
+                          data-testid="inspector-remux-processing-banner"
+                          className="space-y-2 rounded-lg bg-muted/50 px-3 py-2.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                              <StatusDot tone="live" pulse />
+                              正在转为 MP4
+                            </span>
+                            <span className="font-mono text-muted-foreground tabular-nums">
+                              {asset.post_progress}%
+                            </span>
+                          </div>
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-sky-500/15">
+                            <div
+                              className="h-full rounded-full bg-sky-500 transition-[width] duration-300 ease-out motion-reduce:transition-none"
+                              style={{
+                                width: `${Math.max(4, Math.min(100, asset.post_progress))}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                      {isQueuedRemux && (
+                        <div
+                          data-testid="inspector-remux-queued-banner"
+                          className={cn(inspectorBannerClass, 'bg-muted/50 text-muted-foreground')}
+                        >
+                          <div className="flex items-center gap-2">
+                            <StatusDot tone="idle" />
+                            <span>已加入 MP4 转换队列，正在等待依次处理…</span>
+                          </div>
+                        </div>
+                      )}
+                      {asset.post_error && (
+                        <div
+                          data-testid="inspector-post-error-banner"
+                          className={cn(
+                            inspectorBannerClass,
+                            'bg-red-500/10 text-red-700 dark:text-red-300',
+                          )}
+                        >
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                            <span className="break-all">上次转封装失败：{asset.post_error}</span>
+                          </div>
+                        </div>
+                      )}
                       <div className="flex items-start gap-1 rounded-md bg-muted/60 py-1 pr-1 pl-2.5">
                         <span className="min-w-0 flex-1 py-1 font-mono text-xs leading-5 break-all text-muted-foreground">
                           {asset.file_path}
@@ -1459,29 +1533,51 @@ export function AssetInspectorSheet({
                           <FolderInput className="h-3.5 w-3.5" />
                           移动到目录
                         </Button>
-                        {asset.container !== 'mp4' && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className={inspectorFileActionClass}
-                            disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
-                            onClick={() => void handleRemux(false)}
+                        {canRemuxAssetToMp4(asset, false, isQueuedRemux) && (
+                          <RemuxOptionsPopover
+                            open={remuxPopoverMode === 'lossless'}
+                            onOpenChange={open => setRemuxPopoverMode(open ? 'lossless' : null)}
+                            assets={[asset]}
+                            defaultDeleteRaw={defaultDeleteRawAfterRemux}
+                            defaultReencodeH264={false}
+                            busy={busyAction === 'remux' || busyAction === 'h264'}
+                            side="top"
+                            align="start"
+                            onConfirm={handleConfirmRemux}
                           >
-                            <FileVideo className="h-3.5 w-3.5" />
-                            无损转 MP4
-                          </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className={inspectorFileActionClass}
+                              disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                            >
+                              <FileVideo className="h-3.5 w-3.5" />
+                              无损转 MP4
+                            </Button>
+                          </RemuxOptionsPopover>
                         )}
                         {isHevcCodec(asset.codec) && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className={inspectorFileActionClass}
-                            disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
-                            onClick={() => void handleRemux(true)}
+                          <RemuxOptionsPopover
+                            open={remuxPopoverMode === 'h264'}
+                            onOpenChange={open => setRemuxPopoverMode(open ? 'h264' : null)}
+                            assets={[asset]}
+                            defaultDeleteRaw={defaultDeleteRawAfterRemux}
+                            defaultReencodeH264={true}
+                            busy={busyAction === 'remux' || busyAction === 'h264'}
+                            side="top"
+                            align="start"
+                            onConfirm={handleConfirmRemux}
                           >
-                            <Sparkles className="h-3.5 w-3.5" />
-                            转码 H.264 兼容
-                          </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className={inspectorFileActionClass}
+                              disabled={isBusyAsset || !asset.file_exists || busyAction !== null}
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                              转码 H.264 兼容
+                            </Button>
+                          </RemuxOptionsPopover>
                         )}
                       </div>
                     </SheetSection>

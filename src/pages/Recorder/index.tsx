@@ -697,6 +697,9 @@ export default function Recorder() {
               scanning={scanning}
               inspectedAssetId={inspectedAssetId}
               settingsOpen={settingsOpen}
+              defaultDeleteRawAfterRemux={status?.data?.settings?.delete_raw_after_remux ?? true}
+              defaultRemuxReencodeH264={status?.data?.settings?.remux_reencode_h264 ?? false}
+              queuedRemuxIds={status?.data?.queued_remux_ids ?? []}
               onFilterChange={setAssetFilter}
               onSelectAsset={asset => setInspectedAssetId(asset.id)}
               onRefresh={async () => {
@@ -809,6 +812,8 @@ export default function Recorder() {
         allAssets={assets}
         directories={directories}
         mediaBaseUrl={mediaBaseUrl}
+        defaultDeleteRawAfterRemux={status?.data?.settings?.delete_raw_after_remux ?? true}
+        queuedRemuxIds={status?.data?.queued_remux_ids ?? []}
         onOpenChange={open => {
           if (!open) setInspectedAssetId(null)
         }}

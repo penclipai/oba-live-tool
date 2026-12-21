@@ -8,6 +8,7 @@ import {
   ASSET_GRID_SIZE_DEFAULT,
   ASSET_GRID_SIZE_MAX,
   ASSET_GRID_SIZE_MIN,
+  AUDIO_ONLY_CONTAINERS,
   assetGridTier,
   assetPosterFit,
   buildAssetBreadcrumbs,
@@ -15,6 +16,7 @@ import {
   buildWritingPreviewSrc,
   buildWritingPreviewStatusUrl,
   canRemoveLibraryDirectory,
+  canRemuxAssetToMp4,
   clampAssetGridSize,
   deriveMonitorHealth,
   deriveRecorderSummary,
@@ -30,15 +32,20 @@ import {
   formatDirectoryFreeSpace,
   formatDurationSec,
   formatRecordingDirectorySwitchToast,
+  formatRemuxQueueToast,
   formatResolutionLabel,
   formatScanSummaryToast,
   formatTimecode,
   isHevcCodec,
   isWritingPreviewSeekKey,
+  leftoverTsBannerKey,
   parseBatchRoomLines,
   parseTimecode,
+  REMUXABLE_VIDEO_CONTAINERS,
   roomModeToFlags,
   roomWriteHealthLabel,
+  selectConvertibleAssets,
+  selectLeftoverTsAssets,
   shouldCommitWritingPreviewSeek,
   shouldResumeWritingPreviewAfterRestart,
   shouldShowUnmanagedAssetsBanner,
@@ -1333,4 +1340,252 @@ test('LAN library posters stay quiet: no persistent copy/send buttons, dock and 
   assert.ok(queueSrc.includes('font-mono'))
   assert.ok(queueSrc.includes('tabular-nums'))
   assert.ok(queueSrc.includes('StatusDot'))
+})
+
+test('remux eligibility, leftover TS selection, banner key, and queue toast helpers behave accurately', () => {
+  assert.deepEqual(Array.from(REMUXABLE_VIDEO_CONTAINERS).sort(), ['flv', 'mkv', 'mov', 'ts'])
+  assert.deepEqual(Array.from(AUDIO_ONLY_CONTAINERS).sort(), ['m4a', 'mp3'])
+
+  const makeAsset = (id, container, overrides = {}) => ({
+    id,
+    container,
+    status: 'ready',
+    file_exists: true,
+    size_bytes: 1024,
+    ...overrides,
+  })
+
+  for (const ext of ['ts', 'TS', 'flv', 'mkv', 'mov']) {
+    assert.equal(canRemuxAssetToMp4(makeAsset(ext, ext), false), true)
+    assert.equal(canRemuxAssetToMp4(makeAsset(ext, ext), true), true)
+  }
+  for (const ext of ['mp4', 'webm']) {
+    assert.equal(canRemuxAssetToMp4(makeAsset(ext, ext), false), false)
+    assert.equal(canRemuxAssetToMp4(makeAsset(ext, ext), true), true)
+  }
+  for (const ext of ['mp3', 'm4a', 'MP3', '']) {
+    assert.equal(canRemuxAssetToMp4(makeAsset(ext, ext), false), false)
+    assert.equal(canRemuxAssetToMp4(makeAsset(ext, ext), true), false)
+  }
+
+  assert.equal(canRemuxAssetToMp4(makeAsset('writing', 'ts', { status: 'writing' }), true), false)
+  assert.equal(
+    canRemuxAssetToMp4(makeAsset('processing', 'ts', { status: 'processing' }), true),
+    false,
+  )
+  assert.equal(canRemuxAssetToMp4(makeAsset('missing', 'ts', { file_exists: false }), true), false)
+  assert.equal(
+    canRemuxAssetToMp4(makeAsset('corrupted', 'ts', { status: 'corrupted' }), false),
+    true,
+  )
+
+  const mixed = [
+    makeAsset('ts-b', 'ts'),
+    makeAsset('ts-a', 'TS'),
+    makeAsset('flv-1', 'flv'),
+    makeAsset('mp4-1', 'mp4'),
+    makeAsset('webm-1', 'webm'),
+    makeAsset('mp3-1', 'mp3'),
+    makeAsset('ts-writing', 'ts', { status: 'writing' }),
+    makeAsset('ts-proc', 'ts', { status: 'processing' }),
+    makeAsset('ts-missing', 'ts', { file_exists: false }),
+  ]
+
+  assert.deepEqual(
+    selectConvertibleAssets(mixed, false).map(a => a.id),
+    ['ts-b', 'ts-a', 'flv-1'],
+  )
+  assert.deepEqual(
+    selectConvertibleAssets(mixed, true).map(a => a.id),
+    ['ts-b', 'ts-a', 'flv-1', 'mp4-1', 'webm-1'],
+  )
+
+  const queuedSet = new Set(['ts-b'])
+  assert.equal(canRemuxAssetToMp4(mixed[0], false, true), false)
+  assert.equal(canRemuxAssetToMp4(mixed[0], true, true), false)
+  assert.deepEqual(
+    selectConvertibleAssets(mixed, false, queuedSet).map(a => a.id),
+    ['ts-a', 'flv-1'],
+  )
+  assert.deepEqual(
+    selectLeftoverTsAssets(mixed, queuedSet).map(a => a.id),
+    ['ts-a'],
+  )
+
+  const leftoverTs = selectLeftoverTsAssets(mixed)
+  assert.deepEqual(
+    leftoverTs.map(a => a.id),
+    ['ts-b', 'ts-a'],
+  )
+  assert.equal(leftoverTsBannerKey(leftoverTs), 'ts-a|ts-b')
+  assert.deepEqual(
+    leftoverTs.map(a => a.id),
+    ['ts-b', 'ts-a'],
+    'leftoverTsBannerKey must not mutate the input array',
+  )
+
+  assert.deepEqual(
+    formatRemuxQueueToast({
+      ok: false,
+      queuedIds: [],
+      alreadyQueuedIds: [],
+      skipped: [],
+      error: '队列已关闭',
+    }),
+    { tone: 'error', message: '队列已关闭' },
+  )
+  const queuedToast = formatRemuxQueueToast({
+    ok: true,
+    queuedIds: ['1', '2', '3'],
+    alreadyQueuedIds: [],
+    skipped: [],
+  })
+  assert.equal(queuedToast.tone, 'success')
+  assert.match(queuedToast.message, /3 项/)
+  assert.match(queuedToast.message, /后台转换中/)
+
+  const mixedQueuedToast = formatRemuxQueueToast({
+    ok: true,
+    queuedIds: ['1'],
+    alreadyQueuedIds: ['2'],
+    skipped: [{ id: '3', reason: 'already_mp4' }],
+  })
+  assert.equal(mixedQueuedToast.tone, 'success')
+  assert.match(mixedQueuedToast.message, /1 项/)
+  assert.match(mixedQueuedToast.message, /已在队列/)
+  assert.match(mixedQueuedToast.message, /跳过 1 项/)
+
+  const alreadyToast = formatRemuxQueueToast({
+    ok: true,
+    queuedIds: [],
+    alreadyQueuedIds: ['1', '2'],
+    skipped: [{ id: '3', reason: 'busy' }],
+  })
+  assert.equal(alreadyToast.tone, 'info')
+  assert.match(alreadyToast.message, /2 项/)
+  assert.match(alreadyToast.message, /跳过/)
+
+  const skippedOnlyToast = formatRemuxQueueToast({
+    ok: true,
+    queuedIds: [],
+    alreadyQueuedIds: [],
+    skipped: [{ id: '1', reason: 'already_mp4' }],
+  })
+  assert.equal(skippedOnlyToast.tone, 'info')
+  assert.match(skippedOnlyToast.message, /跳过 1 项/)
+})
+
+test('useRecorderStore.pollOnce refreshes assets live while active_post_processes > 0 without refetching directories', async () => {
+  let activePostProcesses = 1
+  let progress = 20
+  let listAssetsCalls = 0
+  let listDirsCalls = 0
+
+  const { useRecorderStore } = loadRecorderStore(async channel => {
+    if (channel === 'recorderStatus') {
+      return {
+        serviceRunning: true,
+        data: {
+          asset_count: 1,
+          active_post_processes: activePostProcesses,
+          active_recordings: 0,
+          assets_revision: 3,
+          directory_count: 1,
+          missing_asset_count: 0,
+          settings: { save_dir: 'D:/rec' },
+        },
+      }
+    }
+    if (channel === 'recorderListDirectories') {
+      listDirsCalls += 1
+      return { ok: true, directories: [{ id: 'default', path: 'D:/rec', asset_count: 1 }] }
+    }
+    if (channel === 'recorderListAssets') {
+      listAssetsCalls += 1
+      return {
+        ok: true,
+        assets: [
+          {
+            id: 'ts-1',
+            status: activePostProcesses > 0 ? 'processing' : 'ready',
+            container: activePostProcesses > 0 ? 'ts' : 'mp4',
+            post_progress: progress,
+          },
+        ],
+      }
+    }
+    throw new Error(channel)
+  })
+
+  // First poll: fingerprint changes -> refreshes both assets and directories
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(listAssetsCalls, 1)
+  assert.equal(listDirsCalls, 1)
+  assert.equal(useRecorderStore.getState().assets[0].post_progress, 20)
+
+  // Second poll: same fingerprint while active_post_processes > 0 -> refreshes assets only
+  progress = 72
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(listAssetsCalls, 2)
+  assert.equal(listDirsCalls, 1)
+  assert.equal(useRecorderStore.getState().assets[0].post_progress, 72)
+
+  // Third poll: active_post_processes drops to 0 -> fingerprint changes -> refreshes both
+  activePostProcesses = 0
+  progress = 100
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(listAssetsCalls, 3)
+  assert.equal(listDirsCalls, 2)
+  assert.equal(useRecorderStore.getState().assets[0].container, 'mp4')
+
+  // Fourth poll: idle unchanged fingerprint -> refreshes neither
+  await useRecorderStore.getState().pollOnce()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(listAssetsCalls, 3)
+  assert.equal(listDirsCalls, 2)
+})
+
+test('MP4 conversion UX surfaces stay wired across dialog, library, inspector, and page', () => {
+  const recorderDir = path.join(repoRoot, 'src/pages/Recorder')
+  const dialogsSrc = fs.readFileSync(path.join(recorderDir, 'AssetDialogs.tsx'), 'utf8')
+  const assetLibSrc = fs.readFileSync(path.join(recorderDir, 'AssetLibrary.tsx'), 'utf8')
+  const inspectorSrc = fs.readFileSync(path.join(recorderDir, 'AssetInspectorSheet.tsx'), 'utf8')
+  const indexSrc = fs.readFileSync(path.join(recorderDir, 'index.tsx'), 'utf8')
+
+  assert.ok(dialogsSrc.includes('data-testid="remux-options-popover"'))
+  assert.ok(dialogsSrc.includes('id="remux-delete-raw-switch"'))
+  assert.ok(dialogsSrc.includes('id="remux-reencode-h264-switch"'))
+  assert.ok(dialogsSrc.includes('data-testid="remux-popover-confirm"'))
+  assert.ok(dialogsSrc.includes('开始转换'))
+
+  assert.ok(assetLibSrc.includes('data-testid="leftover-ts-banner"'))
+  assert.ok(assetLibSrc.includes('data-testid="leftover-ts-remux-btn"'))
+  assert.ok(assetLibSrc.includes('data-testid="leftover-ts-options-btn"'))
+  assert.ok(assetLibSrc.includes('data-testid="remux-activity-strip"'))
+  assert.ok(assetLibSrc.includes('data-testid="asset-batch-remux-btn"'))
+  assert.ok(assetLibSrc.includes("key: 'remux'"))
+  assert.ok(assetLibSrc.includes('asset-row-processing-'))
+  assert.ok(assetLibSrc.includes('asset-row-queued-'))
+  assert.ok(assetLibSrc.includes('asset-row-writing-'))
+  assert.ok(assetLibSrc.includes('asset-card-queued-'))
+  assert.match(
+    assetLibSrc,
+    /<td className="hidden pr-2 pl-1 @lg:table-cell">[\s\S]*?asset-row-processing-\$\{asset\.id\}[\s\S]*?asset\.post_progress/,
+  )
+  assert.ok(assetLibSrc.includes('IPC_CHANNELS.tasks.recorder.remuxAssets'))
+
+  assert.ok(inspectorSrc.includes('RemuxOptionsPopover'))
+  assert.ok(inspectorSrc.includes('IPC_CHANNELS.tasks.recorder.remuxAssets'))
+  assert.ok(inspectorSrc.includes('canRemuxAssetToMp4(asset, false, isQueuedRemux)'))
+  assert.ok(inspectorSrc.includes('inspector-post-error-banner'))
+  assert.ok(inspectorSrc.includes('inspector-remux-queued-banner'))
+  assert.ok(inspectorSrc.includes('inspector-remux-processing-banner'))
+  assert.equal(inspectorSrc.includes('IPC_CHANNELS.tasks.recorder.remuxAsset,'), false)
+
+  assert.ok(indexSrc.includes('defaultDeleteRawAfterRemux'))
+  assert.ok(indexSrc.includes('defaultRemuxReencodeH264'))
+  assert.ok(indexSrc.includes('queuedRemuxIds'))
 })

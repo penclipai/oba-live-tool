@@ -154,7 +154,7 @@ async function runPollCycle(getState: () => RecorderStoreState) {
 function assetFingerprint(status: RecorderServiceStatus | null): string {
   const data = status?.data
   if (!data) return ''
-  return `${data.asset_count}:${data.active_post_processes}:${data.active_recordings}:${data.directory_count ?? 0}:${data.missing_asset_count ?? 0}:${data.settings?.save_dir ?? ''}:${data.assets_revision ?? 0}`
+  return `${data.asset_count}:${data.active_post_processes}:${(data.queued_remux_ids ?? []).join(',')}:${data.active_recordings}:${data.directory_count ?? 0}:${data.missing_asset_count ?? 0}:${data.settings?.save_dir ?? ''}:${data.assets_revision ?? 0}`
 }
 
 export const useRecorderStore = create<RecorderStoreState>()(
@@ -331,10 +331,14 @@ export const useRecorderStore = create<RecorderStoreState>()(
           }
           get().setStatus(next)
           const fp = assetFingerprint(next)
-          if (next.serviceRunning && fp !== lastAssetFingerprint) {
-            lastAssetFingerprint = fp
+          const fingerprintChanged = fp !== lastAssetFingerprint
+          const postProcessing = (next.data?.active_post_processes ?? 0) > 0
+          if (next.serviceRunning && (fingerprintChanged || postProcessing)) {
+            if (fingerprintChanged) {
+              lastAssetFingerprint = fp
+              void get().refreshDirectories()
+            }
             void get().refreshAssets()
-            void get().refreshDirectories()
           }
           return next
         } catch {

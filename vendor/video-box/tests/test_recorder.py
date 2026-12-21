@@ -5485,6 +5485,461 @@ class RecorderAuditRegressionTests(unittest.TestCase):
             finally:
                 manager.stop_all(wait=True, timeout=2.0, shutdown=True)
 
+    def test_crash_mid_recording_with_pending_remux_recovers_and_converts_to_mp4(self) -> None:
+        publish_dir = self._data_dir / "recordings" / "CrashRoom"
+        publish_dir.mkdir(parents=True, exist_ok=True)
+        assets1 = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        session_dir = assets1.create_capture_session_dir(publish_dir, "crash01")
+        seg0 = self._make_media(session_dir / "crash_seg_000.ts", fmt="ts", duration=2.0)
+        seg1 = self._make_media(session_dir / "crash_seg_001.ts", fmt="ts", duration=2.0)
+
+        writing = assets1.begin_writing_asset(
+            room_id="r_crash",
+            platform="自定义直播源",
+            anchor_name="CrashAnchor",
+            title="crash_live",
+            file_path=seg0,
+            container="ts",
+            pending_remux={"reencode_h264": False, "delete_raw": True},
+        )
+        self.assertEqual(
+            {"reencode_h264": False, "delete_raw": True},
+            assets1.get_asset(writing.id)["pending_remux"],
+        )
+
+        # Simulate abrupt process death without finish_writing_asset, then fresh startup
+        assets2 = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        cookies2 = PlatformCookieStore(self._data_dir / "config")
+        manager2 = RecorderManager(
+            self._data_dir,
+            assets2,
+            cookies2,
+            lambda _u, _q, _c, _p: server_module.ResolveResult(ok=False, is_live=False, error="offline", error_code="offline"),
+            lambda: self.ffmpeg,
+            lambda _u: "自定义直播源",
+        )
+        try:
+            manager2.reconcile_on_startup()
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                cur_assets = assets2.list_assets()
+                if (
+                    len(cur_assets) == 2
+                    and all(
+                        a["status"] == "ready"
+                        and a["container"] == "mp4"
+                        and not a.get("pending_remux")
+                        and not a.get("raw_path")
+                        for a in cur_assets
+                    )
+                ):
+                    break
+                time.sleep(0.15)
+            cur_assets = assets2.list_assets()
+            self.assertEqual(2, len(cur_assets))
+            for item in cur_assets:
+                self.assertEqual("ready", item["status"])
+                self.assertEqual("mp4", item["container"])
+                self.assertIsNone(item.get("pending_remux"))
+                self.assertEqual("", item["raw_path"])
+                mp4_path = Path(item["file_path"])
+                self.assertTrue(mp4_path.is_file())
+                self.assertFalse(mp4_path.with_suffix(".ts").exists())
+                probed = assets2.probe_media(mp4_path)
+                self.assertGreater(probed["duration_sec"], 0.5)
+            self.assertFalse(session_dir.exists())
+            self.assertFalse(seg0.exists())
+            self.assertFalse(seg1.exists())
+        finally:
+            manager2.stop_all(wait=True, timeout=4.0, shutdown=True)
+
+    def test_truncated_crash_ts_remuxes_cleanly_to_valid_mp4(self) -> None:
+        assets = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        full_ts = self._make_media(self._data_dir / "recordings" / "full_src.ts", fmt="ts", duration=3.0)
+        raw_bytes = full_ts.read_bytes()
+        # Cut mid-188-byte MPEG-TS packet to simulate power-loss truncation
+        cut_len = int(len(raw_bytes) * 0.72)
+        if cut_len % 188 == 0:
+            cut_len -= 73
+        self.assertNotEqual(0, cut_len % 188)
+        truncated_ts = self._data_dir / "recordings" / "truncated_crash.ts"
+        truncated_ts.write_bytes(raw_bytes[:cut_len])
+        full_ts.unlink()
+
+        asset = assets.begin_writing_asset(
+            room_id="r_trunc",
+            platform="自定义直播源",
+            anchor_name="TruncAnchor",
+            title="trunc",
+            file_path=truncated_ts,
+            container="ts",
+        )
+        assets.finish_writing_asset(asset.id, [truncated_ts])
+
+        remuxed = assets.remux_asset_to_mp4(asset.id, reencode_h264=False, delete_raw=True)
+        self.assertEqual("ready", remuxed["status"])
+        self.assertEqual("mp4", remuxed["container"])
+        self.assertIsNone(remuxed.get("pending_remux"))
+        mp4_path = Path(remuxed["file_path"])
+        self.assertTrue(mp4_path.is_file())
+        self.assertFalse(truncated_ts.exists())
+        probed = assets.probe_media(mp4_path)
+        self.assertTrue(probed["has_video"])
+        self.assertGreater(probed["duration_sec"], 0.5)
+
+    def test_imported_ts_remux_keep_raw_populates_raw_path_and_scan_never_duplicates(self) -> None:
+        assets = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        imported_ts = self._make_media(self._data_dir / "recordings" / "ImportedAnchor" / "imported.ts", fmt="ts", duration=2.0)
+
+        scan1 = assets.scan_directories(prune_missing=True)
+        self.assertEqual(1, scan1["scan"]["added"])
+        listed1 = assets.list_assets()
+        self.assertEqual(1, len(listed1))
+        self.assertEqual("", listed1[0]["raw_path"])
+        self.assertEqual("ts", listed1[0]["container"])
+
+        remuxed = assets.remux_asset_to_mp4(listed1[0]["id"], reencode_h264=False, delete_raw=False)
+        self.assertEqual("mp4", remuxed["container"])
+        self.assertEqual(str(imported_ts.resolve()), str(Path(remuxed["raw_path"]).resolve()))
+        self.assertTrue(imported_ts.is_file())
+        self.assertTrue(Path(remuxed["file_path"]).is_file())
+
+        scan2 = assets.scan_directories(prune_missing=True)
+        self.assertEqual(0, scan2["scan"]["added"])
+        listed2 = assets.list_assets()
+        self.assertEqual(1, len(listed2))
+        self.assertEqual(remuxed["id"], listed2[0]["id"])
+        self.assertEqual("mp4", listed2[0]["container"])
+        self.assertEqual(str(imported_ts.resolve()), str(Path(listed2[0]["raw_path"]).resolve()))
+
+    def test_batch_remux_queue_http_route_dedup_skip_reasons_delete_raw_and_shutdown(self) -> None:
+        server_module.configure_data_dir(str(self._data_dir))
+        proxy_srv, proxy_base = _start_server()
+        try:
+            rec_dir = self._data_dir / "recordings" / "BatchRoom"
+            ts1 = self._make_media(rec_dir / "batch_1.ts", fmt="ts", duration=2.0)
+            ts2 = self._make_media(rec_dir / "batch_2.ts", fmt="ts", duration=2.0)
+            mov1 = self._make_media(rec_dir / "batch_3.mov", fmt="mov", duration=1.5)
+            mp4_existing = self._make_media(rec_dir / "already.mp4", fmt="mp4", duration=1.5)
+            mp3_audio = rec_dir / "audio_only.mp3"
+            subprocess.run(
+                [
+                    self.ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-c:a",
+                    "libmp3lame",
+                    str(mp3_audio),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            missing_ts = self._make_media(rec_dir / "vanished.ts", fmt="ts", duration=1.0)
+            corrupted_ts = self._make_media(rec_dir / "salvage.ts", fmt="ts", duration=1.5)
+
+            server_module.ASSET_STORE.scan_directories(prune_missing=True)
+            by_name = {Path(a["file_path"]).name: a for a in server_module.ASSET_STORE.list_assets()}
+            id_ts1 = by_name["batch_1.ts"]["id"]
+            id_ts2 = by_name["batch_2.ts"]["id"]
+            id_mov1 = by_name["batch_3.mov"]["id"]
+            id_mp4 = by_name["already.mp4"]["id"]
+            id_mp3 = by_name["audio_only.mp3"]["id"]
+            id_missing = by_name["vanished.ts"]["id"]
+            id_corrupted = by_name["salvage.ts"]["id"]
+
+            missing_ts.unlink()
+            with server_module.ASSET_STORE._lock:
+                server_module.ASSET_STORE._assets[id_corrupted].status = "corrupted"
+                server_module.ASSET_STORE._save_locked()
+
+            # Invalid payloads must return HTTP 400
+            for bad_payload in ({}, {"ids": []}, {"ids": "not-a-list"}, {"ids": [123]}):
+                req = Request(
+                    f"{proxy_base}/api/recorder/assets/remux-batch",
+                    data=json.dumps(bad_payload).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(HTTPError) as bad_err:
+                    urlopen(req, timeout=5)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, bad_err.exception.status)
+                bad_err.exception.close()
+
+            # Hold worker on first job so second batch request observes already_queued_ids
+            gate_started = threading.Event()
+            release_gate = threading.Event()
+            orig_remux = server_module.ASSET_STORE.remux_asset_to_mp4
+
+            def gated_remux(aid: str, **kwargs):
+                if aid == id_ts1 and not gate_started.is_set():
+                    gate_started.set()
+                    release_gate.wait(timeout=5.0)
+                return orig_remux(aid, **kwargs)
+
+            with patch.object(server_module.ASSET_STORE, "remux_asset_to_mp4", side_effect=gated_remux):
+                res1 = _post_json(
+                    f"{proxy_base}/api/recorder/assets/remux-batch",
+                    {
+                        "ids": [
+                            id_ts1,
+                            id_ts1,
+                            id_ts2,
+                            id_mov1,
+                            id_corrupted,
+                            id_mp4,
+                            id_mp3,
+                            id_missing,
+                            "does-not-exist",
+                        ],
+                        "reencode_h264": False,
+                        "delete_raw": True,
+                    },
+                )
+                self.assertTrue(res1["ok"])
+                self.assertEqual([id_ts1, id_ts2, id_mov1, id_corrupted], res1["queued_ids"])
+                self.assertEqual([], res1["already_queued_ids"])
+                skip_map = {item["id"]: item["reason"] for item in res1["skipped"]}
+                self.assertEqual(
+                    {
+                        id_mp4: "already_mp4",
+                        id_mp3: "unsupported_container",
+                        id_missing: "file_missing",
+                        "does-not-exist": "not_found",
+                    },
+                    skip_map,
+                )
+
+                self.assertTrue(gate_started.wait(timeout=5.0))
+                snap_while_queued = server_module.RECORDER.snapshot()
+                self.assertEqual(
+                    sorted([id_ts1, id_ts2, id_mov1, id_corrupted]),
+                    snap_while_queued["queued_remux_ids"],
+                )
+                res2 = _post_json(
+                    f"{proxy_base}/api/recorder/assets/remux-batch",
+                    {"ids": [id_ts1, id_ts2, id_mp4]},
+                )
+                self.assertTrue(res2["ok"])
+                self.assertEqual([], res2["queued_ids"])
+                self.assertEqual([id_ts1, id_ts2], res2["already_queued_ids"])
+                self.assertEqual([{"id": id_mp4, "reason": "already_mp4"}], res2["skipped"])
+                release_gate.set()
+
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    cur = [server_module.ASSET_STORE.get_asset(aid) for aid in (id_ts1, id_ts2, id_mov1, id_corrupted)]
+                    if all(
+                        a["status"] == "ready"
+                        and a["container"] == "mp4"
+                        and not a.get("pending_remux")
+                        and not a.get("raw_path")
+                        for a in cur
+                    ):
+                        break
+                    time.sleep(0.15)
+
+            for aid, orig_raw in ((id_ts1, ts1), (id_ts2, ts2), (id_mov1, mov1), (id_corrupted, corrupted_ts)):
+                final = server_module.ASSET_STORE.get_asset(aid)
+                self.assertEqual("ready", final["status"])
+                self.assertEqual("mp4", final["container"])
+                self.assertIsNone(final.get("pending_remux"))
+                self.assertEqual("", final["raw_path"])
+                self.assertFalse(orig_raw.exists())
+                mp4_file = Path(final["file_path"])
+                self.assertTrue(mp4_file.is_file())
+                probed = server_module.ASSET_STORE.probe_media(mp4_file)
+                self.assertGreater(probed["duration_sec"], 0.5)
+
+            self.assertEqual([], server_module.RECORDER.snapshot()["queued_remux_ids"])
+            self.assertTrue(mp4_existing.is_file())
+            self.assertTrue(mp3_audio.is_file())
+
+            # Shutdown rejects new batch remux requests with HTTP 409
+            server_module.RECORDER.stop_all(wait=True, timeout=3.0, shutdown=True)
+            req_shutdown = Request(
+                f"{proxy_base}/api/recorder/assets/remux-batch",
+                data=json.dumps({"ids": [id_mp4], "reencode_h264": True}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(HTTPError) as shut_err:
+                urlopen(req_shutdown, timeout=5)
+            self.assertEqual(HTTPStatus.CONFLICT, shut_err.exception.status)
+            body = json.loads(shut_err.exception.read().decode("utf-8"))
+            self.assertEqual("录制服务正在退出，无法新建转封装任务。", body["error"])
+            shut_err.exception.close()
+
+            with self.assertRaises(AssetBusyError):
+                server_module.RECORDER.enqueue_remux_batch([id_mp4], reencode_h264=True)
+        finally:
+            server_module.RECORDER.stop_all(wait=True, timeout=3.0, shutdown=False)
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+
+    def test_publish_journal_and_shutdown_preserve_pending_remux_while_toggle_off_clears(self) -> None:
+        from local_proxy.recorder import _ActiveCapture
+
+        # Part A: Crash mid-finish_writing_asset (publish_journal exists with pending_remux) -> restart auto-remuxes
+        publish_dir = self._data_dir / "recordings" / "JournalRoom"
+        publish_dir.mkdir(parents=True, exist_ok=True)
+        assets1 = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        session_a = assets1.create_capture_session_dir(publish_dir, "jremux")
+        staged_a = self._make_media(session_a / "journal_remux.ts", fmt="ts", duration=2.0)
+        writing_a = assets1.begin_writing_asset(
+            room_id="r_journal",
+            platform="自定义直播源",
+            anchor_name="JournalAnchor",
+            title="journal_live",
+            file_path=staged_a,
+            container="ts",
+            pending_remux={"reencode_h264": False, "delete_raw": True},
+        )
+        orig_save = assets1._save_locked
+        with patch.object(assets1, "_save_locked", side_effect=OSError("simulated crash on index save")):
+            with self.assertRaises(OSError):
+                assets1.finish_writing_asset(
+                    writing_a.id,
+                    [staged_a],
+                    publish_dir=publish_dir,
+                    session_dir=session_a,
+                )
+        assets1._save_locked = orig_save  # type: ignore[method-assign]
+        self.assertEqual(1, len(assets1._publish_journal))
+
+        assets2 = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        cookies2 = PlatformCookieStore(self._data_dir / "config")
+        manager2 = RecorderManager(
+            self._data_dir,
+            assets2,
+            cookies2,
+            lambda _u, _q, _c, _p: server_module.ResolveResult(ok=False, is_live=False, error="offline", error_code="offline"),
+            lambda: self.ffmpeg,
+            lambda _u: "自定义直播源",
+        )
+        try:
+            manager2.reconcile_on_startup()
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                cur_a = assets2.get_asset(writing_a.id)
+                if cur_a["container"] == "mp4" and cur_a["status"] == "ready" and not cur_a.get("pending_remux"):
+                    break
+                time.sleep(0.15)
+            cur_a = assets2.get_asset(writing_a.id)
+            self.assertEqual("mp4", cur_a["container"])
+            self.assertEqual("ready", cur_a["status"])
+            self.assertIsNone(cur_a.get("pending_remux"))
+            self.assertEqual("", cur_a["raw_path"])
+            self.assertTrue(Path(cur_a["file_path"]).is_file())
+            self.assertEqual(0, len(assets2._publish_journal))
+
+            # Part B: Disabling auto_remux_mp4 mid-recording clears pending_remux on finish
+            manager2.update_settings({"auto_remux_mp4": False, "delete_raw_after_remux": True})
+            rid = manager2.add_tasks([{"room_url": "https://live.example.com/toggle-off", "monitor_enabled": False}])["snapshot"]["tasks"][0]["id"]
+            session_b = assets2.create_capture_session_dir(publish_dir, "toggleoff")
+            staged_b = self._make_media(session_b / "toggle_off.ts", fmt="ts", duration=1.5)
+            writing_b = assets2.begin_writing_asset(
+                room_id=rid,
+                platform="自定义直播源",
+                anchor_name="ToggleAnchor",
+                title="toggle",
+                file_path=staged_b,
+                container="ts",
+                pending_remux={"reencode_h264": False, "delete_raw": True},
+            )
+            fake_proc_b = SimpleNamespace(poll=lambda: 0, returncode=0, stdin=None, stderr=None)
+            ctx_b = _ActiveCapture(
+                room_id=rid,
+                generation=0,
+                asset_id=writing_b.id,
+                process=fake_proc_b,  # type: ignore[arg-type]
+                output_dir=session_b,
+                publish_dir=publish_dir,
+                session_dir=session_b,
+                single_file=staged_b,
+                started_mono=time.monotonic(),
+                stop_requested=True,
+            )
+            with manager2._lock:
+                manager2._active_captures[rid] = ctx_b
+            manager2._watch_capture_worker(rid, ctx_b)
+            got_b = assets2.get_asset(writing_b.id)
+            self.assertEqual("ts", got_b["container"])
+            self.assertEqual("ready", got_b["status"])
+            self.assertIsNone(got_b.get("pending_remux"))
+
+            # Part C: Graceful shutdown during capture preserves pending_remux without starting remux now
+            manager2.update_settings({"auto_remux_mp4": True, "delete_raw_after_remux": True})
+            session_c = assets2.create_capture_session_dir(publish_dir, "shutkeep")
+            staged_c = self._make_media(session_c / "shut_keep.ts", fmt="ts", duration=1.5)
+            writing_c = assets2.begin_writing_asset(
+                room_id=rid,
+                platform="自定义直播源",
+                anchor_name="ShutAnchor",
+                title="shut",
+                file_path=staged_c,
+                container="ts",
+                pending_remux={"reencode_h264": False, "delete_raw": True},
+            )
+            fake_proc_c = SimpleNamespace(poll=lambda: 0, returncode=0, stdin=None, stderr=None)
+            ctx_c = _ActiveCapture(
+                room_id=rid,
+                generation=0,
+                asset_id=writing_c.id,
+                process=fake_proc_c,  # type: ignore[arg-type]
+                output_dir=session_c,
+                publish_dir=publish_dir,
+                session_dir=session_c,
+                single_file=staged_c,
+                started_mono=time.monotonic(),
+                stop_requested=True,
+            )
+            with manager2._lock:
+                manager2._shutting_down = True
+                manager2._active_captures[rid] = ctx_c
+            manager2._watch_capture_worker(rid, ctx_c)
+            got_c = assets2.get_asset(writing_c.id)
+            self.assertEqual("ts", got_c["container"])
+            self.assertEqual("ready", got_c["status"])
+            self.assertEqual({"reencode_h264": False, "delete_raw": True}, got_c.get("pending_remux"))
+        finally:
+            manager2.stop_all(wait=True, timeout=4.0, shutdown=True)
+
+        # Fresh restart converts Part C's TS to MP4 while leaving Part B's TS untouched
+        assets3 = AssetStore(self._data_dir, lambda: self.ffmpeg, lambda: self.ffprobe)
+        cookies3 = PlatformCookieStore(self._data_dir / "config")
+        manager3 = RecorderManager(
+            self._data_dir,
+            assets3,
+            cookies3,
+            lambda _u, _q, _c, _p: server_module.ResolveResult(ok=False, is_live=False, error="offline", error_code="offline"),
+            lambda: self.ffmpeg,
+            lambda _u: "自定义直播源",
+        )
+        try:
+            manager3.reconcile_on_startup()
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                cur_c = assets3.get_asset(writing_c.id)
+                if cur_c["container"] == "mp4" and cur_c["status"] == "ready" and not cur_c.get("pending_remux"):
+                    break
+                time.sleep(0.15)
+            cur_c = assets3.get_asset(writing_c.id)
+            self.assertEqual("mp4", cur_c["container"])
+            self.assertIsNone(cur_c.get("pending_remux"))
+            self.assertTrue(Path(cur_c["file_path"]).is_file())
+            cur_b = assets3.get_asset(writing_b.id)
+            self.assertEqual("ts", cur_b["container"])
+            self.assertIsNone(cur_b.get("pending_remux"))
+        finally:
+            manager3.stop_all(wait=True, timeout=4.0, shutdown=True)
+
 
 if __name__ == "__main__":
     unittest.main()
